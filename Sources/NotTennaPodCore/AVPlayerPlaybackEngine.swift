@@ -6,6 +6,9 @@ public enum PlaybackSourceError: Error, Equatable, Sendable { case missingMedia,
 
 @MainActor
 public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
+    /// How a remote episode reaches AVPlayer: the app's progressive source (bytes identification left undecided), or
+    /// an HLS playlist on its own address (identification's verdict), directly or through the relay under a proxy.
+    public enum RemoteRoute: Sendable { case progressive, nativePlaylist }
     public var onEvent: (@MainActor (PlaybackEngineEvent) -> Void)?
     public var reading: PlaybackEngineReading? {
         if let reclaimedRelay, let generation, let commandID { return reclaimedReading(reclaimedRelay, generation: generation, commandID: commandID) }
@@ -33,6 +36,7 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
     private let urlResolver: PlaybackURLResolver?
     private let proxyClient: (@Sendable () -> ProxyNetworkEnvironment.Client)?
     private let userAgent: String
+    private let remoteRoute: RemoteRoute
     private var activeProxy = PodcastProxy()
     private var credentialTask: Task<Void, Never>?
     private var authentication: PlaybackHTTPAuthentication?
@@ -84,6 +88,24 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
     private var nativeLoadID: UUID?
     private var remoteURL: URL?
     private var inspectingNativeFailure = false
+    /// HLS (the native-playlist route): how long AVPlayer may wait for media that a failed request in its error log
+    /// was for, before playback ends as a failure. AVPlayer itself waits indefinitely for a segment that answers 404,
+    /// and ends unrecoverable HLS loads on its own after 30–35 s (a server that stopped answering: 30.7 s; a segment cut
+    /// off: 33 s; a live playlist turning 404: 35 s); the same 30 s bound makes every unrecoverable segment failure end
+    /// alike, while a wait that recovers within it, or one for media no failed request was for, is only buffering.
+    var nativeStallLimit: Duration = .seconds(30)
+    /// When the current wait for media began: set as AVPlayer starts waiting, at a seek's start and end, and cleared as
+    /// it plays or pauses.
+    private var nativeStallSince: ContinuousClock.Instant?
+    /// AVPlayer's failed requests for this item. AVPlayer loads an HLS item's segments in order, so a request that
+    /// failed was for media at or after the frontier (the end of the media loaded around the playhead) when it was
+    /// logged; it is resolved once media past that point has loaded.
+    private struct NativeLoadError { let frontier: Double; let reason: String; var resolved = false }
+    private var nativeLoadErrors: [NativeLoadError] = []
+    private var nativeErrorsSeen = 0
+    /// The longest duration the HLS item has shown: when segments fail, AVPlayer may shorten the item to the media it
+    /// has and end it there.
+    private var nativeLongestDuration = 0.0
     private var deferredHTTPFailure: String?
     private var deferredNativeInterruption: Error?
 
@@ -94,9 +116,10 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
                 urlResolver: PlaybackURLResolver? = nil,
                 proxyClient: (@Sendable () -> ProxyNetworkEnvironment.Client)? = nil,
                 userAgent: String = HTTPUserAgent.unversioned,
+                remote: RemoteRoute = .progressive,
                 configureAudioSession: (@MainActor () throws -> Void)? = nil) {
         self.init(muted: muted, source: source, localDocument: localDocument, credentials: credentials, urlResolver: urlResolver,
-            proxyClient: proxyClient, userAgent: userAgent, configureAudioSession: configureAudioSession, sessionOwner: .shared)
+            proxyClient: proxyClient, userAgent: userAgent, remote: remote, configureAudioSession: configureAudioSession, sessionOwner: .shared)
     }
 
     init(muted: Bool = false,
@@ -106,6 +129,7 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
          urlResolver: PlaybackURLResolver? = nil,
          proxyClient: (@Sendable () -> ProxyNetworkEnvironment.Client)? = nil,
          userAgent: String = HTTPUserAgent.unversioned,
+         remote: RemoteRoute = .progressive,
          configureAudioSession: (@MainActor () throws -> Void)? = nil,
          sessionOwner: AudioSessionOwner) {
         session = AudioSessionActivationController(owner: sessionOwner)
@@ -114,7 +138,7 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
         self.source = source
         self.credentials = credentials
         self.urlResolver = urlResolver
-        self.proxyClient = proxyClient; self.userAgent = userAgent
+        self.proxyClient = proxyClient; self.userAgent = userAgent; self.remoteRoute = remote
         self.makeHTTPSource = {
             try ProgressiveHTTPMediaSource(url: $0, unknownLengthHandling: .nativePlayback,
                 userAgent: userAgent, onFailure: $1)
@@ -206,6 +230,10 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
         if ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
             remoteURL = url
             authentication = PlaybackHTTPAuthentication(url: url, credentials: credentials)
+            if remoteRoute == .nativePlaylist {
+                installNativeURL(url, playlist: true, generation: generation, loadID: loadID, speed: requestedSpeed)
+                return
+            }
             let failed: @Sendable (Error) -> Void = { [weak self] error in
                 Task { @MainActor in self?.httpFailed(error, generation: generation, loadID: loadID) }
             }
@@ -257,7 +285,10 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
                 Task { @MainActor in self?.refresh(generation: generation, loadID: loadID) }
             },
             player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor in self?.refresh(generation: generation, loadID: loadID) }
+                Task { @MainActor in
+                    self?.nativeWaitChanged(generation: generation, loadID: loadID)
+                    self?.refresh(generation: generation, loadID: loadID)
+                }
             }
         ]
         notifications = [NotificationCenter.default.addObserver(
@@ -273,6 +304,13 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
             }
         }]
         if nativeRelay != nil { notifications.append(observeRelayErrors(item: item, generation: generation, loadID: loadID)) }
+        if remoteRoute == .nativePlaylist {
+            notifications.append(NotificationCenter.default.addObserver(
+                forName: AVPlayerItem.newErrorLogEntryNotification, object: item, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.nativeErrorsLogged(generation: generation, loadID: loadID) }
+            })
+        }
     }
 
     public func play(commandID: UUID) {
@@ -369,6 +407,7 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
 
     private func retireNativePlayer() {
         stopTimer()
+        nativeLoadErrors = []; nativeErrorsSeen = 0; nativeLongestDuration = 0
         inspectingNativeFailure = false
         observations.removeAll()
         for observer in notifications { NotificationCenter.default.removeObserver(observer) }
@@ -386,6 +425,7 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
     private func refresh(generation: UUID, loadID: UUID) {
         guard generation == self.generation, nativeLoadID == loadID, !failed, !ended,
               let player = nativePlayer, let item = player.currentItem else { return }
+        if remoteRoute == .nativePlaylist, item.duration.isNumeric { nativeLongestDuration = max(nativeLongestDuration, item.duration.seconds) }
         if item.status == .failed || player.status == .failed {
             if Self.isServicesReset(item.error ?? player.error) { closeAfterServicesReset(); return }
             let message = (item.error ?? player.error)?.localizedDescription ?? "Playback failed"
@@ -399,7 +439,7 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
                     let snapshot = await source.snapshot()
                     guard let self, self.generation == generation, self.nativeLoadID == loadID, !self.failed else { return }
                     self.inspectingNativeFailure = false
-                    if snapshot.requiresNativePlayback { self.useNativeURL(generation: generation, loadID: loadID, playlist: snapshot.requiresNativePlaylist) }
+                    if snapshot.requiresNativePlayback { self.useNativeURL(generation: generation, loadID: loadID) }
                     else { self.fail(snapshot.failure ?? message) }
                 }
             } else { fail(message) }
@@ -414,8 +454,9 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
         if !prepared {
             if seekID == nil { beginSeek() }
         } else if seekID == nil {
-            // A player paused by the system (not while it waits for the session to be activated).
-            if wantsPlayback, activationRequest == nil, player.timeControlStatus == .paused {
+            // A player paused by the system (not while it waits for the session to be activated). The system sets its
+            // rate to 0; a paused status read with a rate still set is stale (play was just called), not a pause.
+            if wantsPlayback, activationRequest == nil, player.timeControlStatus == .paused, player.rate == 0 {
                 wantsPlayback = false
                 stopTimer()
             }
@@ -440,13 +481,12 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
 
     private func httpFailed(_ error: Error, generation: UUID, loadID: UUID) {
         guard self.generation == generation, nativeLoadID == loadID, !failed, !ended else { return }
-        if (error as? StreamingAudioTypeError) == .requiresNativePlaylist
-            || error is ProgressiveHTTPMediaSource.NativeRoutingReason {
-            useNativeURL(generation: generation, loadID: loadID, playlist: (error as? StreamingAudioTypeError) == .requiresNativePlaylist)
-        } else { fail(error.localizedDescription) }
+        if error is ProgressiveHTTPMediaSource.NativeRoutingReason { useNativeURL(generation: generation, loadID: loadID) }
+        else { fail(error.localizedDescription) }
     }
 
-    private func useNativeURL(generation: UUID, loadID: UUID, playlist: Bool) {
+    /// The progressive source met a response of unknown length: AVPlayer plays it on its own address, through the relay.
+    private func useNativeURL(generation: UUID, loadID: UUID) {
         guard self.generation == generation, nativeLoadID == loadID, !prepared,
               let url = remoteURL, let source = httpSource else { return }
         let speed = nativePlayer?.defaultRate ?? 1
@@ -456,7 +496,7 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
         source.cancel()
         seekID = nil
         retireNativePlayer()
-        installNativeURL(url, playlist: playlist, generation: generation, loadID: replacement, speed: speed)
+        installNativeURL(url, playlist: false, generation: generation, loadID: replacement, speed: speed)
     }
 
     private func installNativeURL(_ url: URL, playlist: Bool, generation: UUID, loadID: UUID, speed: Float) {
@@ -541,12 +581,14 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
         guard !failed else { return }
         let id = UUID()
         seekID = id
+        restartNativeWait()
         publishState(force: true)
         observeEnd(item: item, generation: generation, seekID: id)
         player.seek(to: CMTime(value: target, timescale: 1_000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor in
                 guard let self, self.generation == generation, self.seekID == id, !self.failed else { return }
                 self.seekID = nil
+                self.restartNativeWait()
                 // A newer target that was not issued yet is sought now; this completion settles only its own.
                 if let newer = self.pendingPosition, newer != target { self.beginSeek(); return }
                 self.pendingPosition = nil
@@ -570,6 +612,14 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
             MainActor.assumeIsolated {
                 guard let self, self.generation == generation, self.endSeekID == seekID,
                       self.prepared, !self.failed, !self.ended, self.seekID == nil, var reading = self.reading else { return }
+                // AVPlayer ends an HLS item where its playable media stops: segments that cannot be decoded, or a run
+                // of failed segments up to the end (the item then shows a shorter duration), end it early, without an
+                // error. That is a failure, not the episode's end.
+                if self.remoteRoute == .nativePlaylist, let item = self.nativePlayer?.currentItem,
+                   Self.endsEarly(at: item.currentTime(), of: item.duration, longest: self.nativeLongestDuration) {
+                    self.fail("Playback stopped: part of the episode could not be played.")
+                    return
+                }
                 self.ended = true
                 self.wantsPlayback = false
                 self.stopTimer()
@@ -700,6 +750,7 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
                 }
                 if self.resumeDeferredNativeStreamIfNeeded() { return }
                 self.failIfRetryBufferIsUnavailable()
+                self.failIfNativeStallIsUnrecoverable()
                 guard !self.failed else { return }
                 self.noteRelayProgress(reaching: nil)
                 self.onEvent?(.position(reading))
@@ -709,7 +760,85 @@ public final class AVPlayerPlaybackEngine: PlaybackVolumeControlling {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func stopTimer() { timer?.invalidate(); timer = nil }
+    private func stopTimer() { timer?.invalidate(); timer = nil; nativeStallSince = nil }
+
+    /// The bounded wait for HLS media (`nativeStallLimit`), checked on the position timer, which runs only while the
+    /// person wants playback (a pause, an end, a failure, a replacement or an unload stop it). The wait is counted from
+    /// its own start (`nativeWaitChanged`, `restartNativeWait`), and ends playback only when a failed request was for
+    /// the media it waits for.
+    private func failIfNativeStallIsUnrecoverable() {
+        guard remoteRoute == .nativePlaylist, !failed, let player = nativePlayer, let item = player.currentItem,
+              activationRequest == nil, player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+        let now = ContinuousClock.now
+        guard let since = nativeStallSince else { nativeStallSince = now; return }
+        guard now - since >= nativeStallLimit, let cause = nativeWaitCause(player, item) else { return }
+        fail("Playback stopped: part of the episode could not be loaded (\(cause)).")
+    }
+
+    /// AVPlayer started or stopped waiting for media: every wait starts the bound afresh; playing or a pause ends it.
+    private func nativeWaitChanged(generation: UUID, loadID: UUID) {
+        guard generation == self.generation, nativeLoadID == loadID, remoteRoute == .nativePlaylist, let player = nativePlayer else { return }
+        if player.timeControlStatus != .waitingToPlayAtSpecifiedRate { nativeStallSince = nil }
+        else if nativeStallSince == nil { nativeStallSince = .now }
+    }
+    /// A seek starts or lands: what follows is a new wait, if any.
+    private func restartNativeWait() {
+        nativeStallSince = nativePlayer?.timeControlStatus == .waitingToPlayAtSpecifiedRate ? .now : nil
+    }
+
+    /// The end of the media loaded around the playhead (the playhead itself where none is loaded there).
+    private func nativeFrontier(_ player: AVPlayer, _ item: AVPlayerItem) -> Double {
+        let position = player.currentTime().seconds
+        for range in item.loadedTimeRanges.map(\.timeRangeValue)
+        where range.start.seconds - 0.1 <= position && position <= range.end.seconds + 0.1 {
+            return max(position, range.end.seconds)
+        }
+        return position
+    }
+
+    private func nativeErrorsLogged(generation: UUID, loadID: UUID) {
+        guard generation == self.generation, nativeLoadID == loadID, let player = nativePlayer, let item = player.currentItem,
+              let events = item.errorLog()?.events, events.count > nativeErrorsSeen else { return }
+        let frontier = nativeFrontier(player, item)
+        for event in events[nativeErrorsSeen...] { nativeLoadErrors.append(.init(frontier: frontier, reason: Self.describe(event))) }
+        nativeErrorsSeen = events.count
+    }
+
+    /// Media a failed request covers at most: Apple's HLS authoring guidelines recommend 6-second segments.
+    private static let failedRequestSeconds = 10.0
+    /// The failed request the current wait is stuck behind, if any: one logged at the wait's frontier, or before it
+    /// within the run of requests that failed there (n requests failed at one frontier cover at most n × 10 s of media
+    /// after it), whose media has not loaded since. An old failure whose media later loaded, or one for media elsewhere,
+    /// is not this wait's.
+    private func nativeWaitCause(_ player: AVPlayer, _ item: AVPlayerItem) -> String? {
+        let ranges = item.loadedTimeRanges.map(\.timeRangeValue)
+        for index in nativeLoadErrors.indices where !nativeLoadErrors[index].resolved {
+            let past = nativeLoadErrors[index].frontier + 0.5
+            if ranges.contains(where: { $0.start.seconds <= past && past <= $0.end.seconds }) { nativeLoadErrors[index].resolved = true }
+        }
+        let frontier = nativeFrontier(player, item)
+        let open = nativeLoadErrors.filter { !$0.resolved }
+        return open.first { error in
+            let run = open.filter { abs($0.frontier - error.frontier) <= 0.5 }.count
+            return error.frontier - 0.5 <= frontier && frontier < error.frontier + Double(run) * Self.failedRequestSeconds
+        }?.reason
+    }
+
+    /// The reason AVPlayer's error log gives, e.g. "HTTP 404: File Not Found".
+    nonisolated static func describe(_ event: AVPlayerItemErrorLogEvent) -> String {
+        if let comment = event.errorComment, let range = comment.range(of: "error \(event.errorStatusCode) - ") {
+            return String(comment[range.upperBound...].prefix { $0 != ")" })
+        }
+        return event.errorComment ?? "\(event.errorDomain) error \(event.errorStatusCode)"
+    }
+
+    /// An end of playable media short of the item's duration (the longest it has shown) by more than 2 s or 1 %
+    /// (whichever is longer: declared segment durations may round), for an item of known duration.
+    nonisolated static func endsEarly(at position: CMTime, of duration: CMTime, longest: Double = 0) -> Bool {
+        let total = max(duration.isNumeric ? duration.seconds : 0, longest)
+        guard position.isNumeric, total > 0 else { return false }
+        return total - position.seconds > max(2, total / 100)
+    }
 
     static func milliseconds(_ time: CMTime, fallback: Int64) -> Int64 {
         guard time.isNumeric else { return fallback }

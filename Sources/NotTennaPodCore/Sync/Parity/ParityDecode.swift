@@ -21,6 +21,12 @@ enum ParityDecode {
     /// (an unknown declared charset, or a declaration whose end it cannot find). Decoding counts its steps against the
     /// parse's cancellation, if any.
     static func decodeDocument(_ data: [UInt8], work: ParityCancellation? = nil) throws -> [UInt8]? {
+        try decodeDocumentReporting(data, work: work)?.text
+    }
+
+    /// `decodeDocument`, and whether the document was read as UTF-8 by every reading: no byte-order mark or a UTF-8
+    /// one, no declared encoding or exactly UTF-8 (any case; no alias), and valid UTF-8 bytes (no replacement made).
+    static func decodeDocumentReporting(_ data: [UInt8], work: ParityCancellation? = nil) throws -> (text: [UInt8], utf8: Bool)? {
         var bom = ""
         var body = data[...]
         for (mark, encoding) in byteOrderMarks where data.starts(with: mark) {
@@ -61,7 +67,11 @@ enum ParityDecode {
         default:
             encoding = declared.isEmpty ? "UTF-8" : declared
         }
-        return try decodeCharset(body, name: encoding, work: work)
+        if (bom.isEmpty || bom == "UTF-8") && (declared.isEmpty || declared == "UTF-8") && encoding == "UTF-8" {
+            let valid = try isValidUTF8(body, work: work)
+            return (valid ? Array(body) : try decodeUTF8(body, work: work), valid)
+        }
+        return try decodeCharset(body, name: encoding, work: work).map { ($0, false) }
     }
 
     /// XmlStreamReader.getXmlProlog: the declaration up to the first '>' within 4096 bytes read with the guessed
@@ -230,7 +240,7 @@ enum ParityDecode {
     }
 
     /// Whether b is UTF-8, checked in chunks that end before a character's continuation bytes, each counted.
-    private static func isValidUTF8(_ b: ArraySlice<UInt8>, work: ParityCancellation?) throws -> Bool {
+    static func isValidUTF8(_ b: ArraySlice<UInt8>, work: ParityCancellation?) throws -> Bool {
         guard let work else { return String(validating: b, as: UTF8.self) != nil }
         var start = b.startIndex
         while start < b.endIndex {
@@ -266,8 +276,13 @@ struct ParityCharset {
     private static let html: [[UInt8]: Int] = Dictionary(ParityCharsetTables.htmlLabels.map { (Array($0.0.utf8), $0.1) },
                                                          uniquingKeysWith: { first, _ in first })
 
+    /// Charset names Android's Java charsets know and the tables do not, each with the name the tables know; each was
+    /// confirmed on the device (the server's androidCharsetAliases; rule-t29-declaration-encoding-digit.xml).
+    private static let androidAliases: [String: String] = ["8859-1": "ISO-8859-1"]
+
     static func lookup(_ name: String) -> ParityCharset? {
-        let trimmed = GoStrings.trimSpace(name)
+        var trimmed = GoStrings.trimSpace(name)
+        if let alias = androidAliases[trimmed.uppercased()] { trimmed = alias }
         if let index = iana[Array(trimmed.utf8)] ?? iana[Array(GoStrings.toLower(trimmed).utf8)] { return encodings[index] }
         if let index = html[Array(GoStrings.toLower(trimmed).utf8)] { return encodings[index] }
         return nil

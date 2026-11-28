@@ -4,30 +4,28 @@ import Foundation
 /// library it is exactly the store's transaction. In a server library (one with an `ntp_library` row) it captures
 /// what the body changed and, before COMMIT, records the facts in one savepoint of the same transaction.
 extension FeedLibraryStore {
-    static func loadServerContext(_ database: LibrarySQLite) throws -> ServerLibraryContext? {
-        guard let row = try database.rows("SELECT library_id, account_id, namespace, install_id, main_author FROM ntp_library WHERE id = 1").first else {
-            return nil
-        }
-        let values = row.map { value -> String? in if case .text(let text) = value { text } else { nil } }
-        guard values.count == 5, let library = values[0], let account = values[1], let namespace = values[2],
-              let install = values[3], let author = values[4] else { throw ServerRecordingError.corruptState("ntp_library") }
-        return ServerLibraryContext(libraryID: library, accountID: account, namespace: namespace, installID: install, mainAuthor: author)
+    /// The server library's identity, read from its `ntp_library` row where it is used, inside the transaction that needs
+    /// it: a fork, an author's rotation or an installation transition changes it (PROTOCOL §6.10, §6.11). Inside a recorded
+    /// write's body, the copy its seam read at the start of the same transaction (`ChangeCapture.context`). Throws in a
+    /// library without the row.
+    func serverLibraryContext() throws -> ServerLibraryContext {
+        if let context = activeCapture?.context { return context }
+        return try ServerLibraryContext.read(database)
     }
 
-    /// True for a server library (PROTOCOL §15.4).
-    public var isServerLibrary: Bool { serverContext != nil }
-
-    /// First attachment's step 1 (PROTOCOL §15.4): makes this new, empty library a server library. The main author is the
-    /// installation (`A = T`, PROTOCOL §15.4).
-    func initializeServerLibrary(_ identity: ServerLibraryIdentity, now: Date = Date()) throws {
-        guard serverContext == nil else { throw ServerRecordingError.alreadyAServerLibrary }
+    /// First attachment's step 1 (PROTOCOL §15.4): makes the new, empty library at `url`, which no store has open, a server
+    /// library. The main author is the installation (`A = T`, PROTOCOL §15.4). A library that already is one is left as it
+    /// is (an attachment retried); one with podcasts is refused.
+    static func initializeServerLibrary(at url: URL, _ identity: ServerLibraryIdentity, now: Date = Date()) throws {
         for (name, value) in [("account_id", identity.accountID), ("namespace", identity.namespace), ("install_id", identity.installID)] {
             guard ContractIdentity.isUUID(value) else { throw ServerRecordingError.corruptState("\(name) is not a UUID") }
         }
         let created = try milliseconds(now)
+        let database = try LibrarySQLite(url: url)
+        defer { try? database.close() }
         try database.transaction {
-            guard try database.scalar("SELECT count(*) FROM ntp_library") == 0,
-                  try database.scalar("SELECT count(*) FROM feeds") == 0 else { throw ServerRecordingError.alreadyAServerLibrary }
+            guard try database.scalar("SELECT count(*) FROM ntp_library") == 0 else { return }
+            guard try database.scalar("SELECT count(*) FROM feeds") == 0 else { throw ServerRecordingError.alreadyAServerLibrary }
             func text(_ value: String?) -> LibrarySQLValue { value.map(LibrarySQLValue.text) ?? .null }
             try database.execute("INSERT INTO ntp_library(id, library_id, server_url, server_id, account_id, namespace, username, install_id, device_marker, main_author, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                  [.text(identity.libraryID), text(identity.serverURL), text(identity.serverID), .text(identity.accountID),
@@ -38,16 +36,16 @@ extension FeedLibraryStore {
             try ServerExchangeTables.create(database)
             for statement in ServerExchangeTables.indexes { try database.execute(statement) }
             // Its identity and Cast tag are its library ID (schema 20, PROTOCOL §15.2).
-            try adoptServerIdentity(identity.libraryID)
+            try database.adoptServerIdentity(identity.libraryID)
         }
-        serverContext = try Self.loadServerContext(database)
+        try database.close()
     }
 
     /// Runs `body` as one store transaction declaring `intent` (PROTOCOL §15.2).
     func write<T>(_ intent: ServerIntent, durable: Bool = true, now: Date? = nil, _ body: () throws -> T) throws -> T {
-        guard let context = serverContext else { return try database.transaction(durable: durable, body) }
+        guard isServerLibrary else { return try database.transaction(durable: durable, body) }
         let capture = ChangeCapture(clientTime: ServerActionClock.time(of: now ?? Date()))
-        do { return try recordedWrite(intent, capture: capture, context: context, durable: durable, body) }
+        do { return try recordedWrite(intent, capture: capture, durable: durable, body) }
         catch let error as ServerRecordingError {
             // A cut refused because its flush found listening too large for the server (PROTOCOL §6.13) changed nothing; that
             // listening stays refused and listed under Needs attention, in a transaction of its own.
@@ -59,23 +57,24 @@ extension FeedLibraryStore {
         }
     }
 
-    private func recordedWrite<T>(_ intent: ServerIntent, capture: ChangeCapture, context: ServerLibraryContext, durable: Bool,
-                                  _ body: () throws -> T) throws -> T {
+    private func recordedWrite<T>(_ intent: ServerIntent, capture: ChangeCapture, durable: Bool, _ body: () throws -> T) throws -> T {
         let result = try database.transaction(durable: durable) { () throws -> T in
+            let context = try serverLibraryContext()
+            capture.context = context
             // Earlier owed adds are recorded before this action takes its capture and changes anything, so each
             // recorder sees only its own action's changes; one bounded step, owed adds first.
             // Playback writes never replay.
             if intent.replaysOwedFacts {
-                _ = try replayOwedStep(context)
+                let adds = try replayOwedStep(context).adds
                 // The sync log says so once this write commits (PROTOCOL §15.5); a rolled-back write replayed nothing.
-                if owedStepAdds > 0 { let adds = owedStepAdds; capture.afterCommit.append { $0.noteOwedReplayed(adds) } }
+                if adds > 0 { capture.afterCommit.append { $0.noteOwedReplayed(adds) } }
             }
             capture.queueBefore = try queueEpisodeIDs()
             activeCapture = capture
             defer { activeCapture = nil }
             // The restart export (PROTOCOL §8.2): what an earlier opening journaled is exported before anything of this one.
             let time = try milliseconds(capture.clientTime)
-            if intent != .remote, playbackRestartPending { try journalRestartExport(now: time) }
+            if intent != .remote, serverState.playbackRestartPending { try journalRestartExport(now: time) }
             let value = try body()
             // Flush before cuts (PROTOCOL §8.2).
             if intent == .historyRemove || intent == .historyClear || intent == .statisticsReset { try journalFlushOpenSessions(now: time) }
@@ -85,10 +84,12 @@ extension FeedLibraryStore {
             activeCapture = nil
             // Listening no exported fact carries yet is marked with the save itself.
             if intent == .playbackSave || intent == .playbackEnd { try markLocalPlayback(capture, intent: intent) }
-            let writer = ServerOutboxWriter(database: database, context: context, failAfter: recorderFailureInjection, factBound: factBoundOverride)
+            let writer = outboxWriter(context)
             do {
                 try database.savepoint { try record(intent, capture: capture, writer: writer) }
+#if NTP_TEST_SEAMS
                 recorderWrites = writer.writes
+#endif
 #if DEBUG
                 if let observer = ServerDebugHooks.observer, !writer.exported.isEmpty {
                     let exported = writer.exported
@@ -96,7 +97,9 @@ extension FeedLibraryStore {
                 }
 #endif
             } catch {
+#if NTP_TEST_SEAMS
                 recorderWrites = writer.writes
+#endif
                 // The sync log reports it (PROTOCOL §15.5); the rollback below keeps the library unchanged.
                 if case ServerRecordingError.unmappedChange = error { noteServerDiagnostic("unmapped", "\(error)") }
                 // A playback write never fails because of sync: the savepoint rolled back as a whole and the write
@@ -112,7 +115,7 @@ extension FeedLibraryStore {
             }
             return value
         }
-        if intent != .remote { playbackRestartPending = false }
+        if intent != .remote { serverState.playbackRestartPending = false }
         for work in capture.afterCommit { work(self) }
         return result
     }
@@ -129,7 +132,7 @@ extension FeedLibraryStore {
     /// `saveEpisode`: reports the episode before and after. Outside the seam a server library refuses a write
     /// that changes a synced field.
     func captureEpisodeWrite(_ episode: LibraryEpisode, feedID: Int64, before: LibraryEpisode? = nil) throws {
-        guard serverContext != nil else { return }
+        guard isServerLibrary else { return }
         if let capture = activeCapture {
             try capture.noteEpisode(episode.id, feedID: feedID, before: try before ?? loadEpisode(episode.id), after: episode)
         } else if let stored = try before ?? loadEpisode(episode.id), SyncedEpisode(stored) != SyncedEpisode(episode) {
@@ -138,7 +141,7 @@ extension FeedLibraryStore {
     }
 
     func captureHeaderWrite(_ header: LibraryFeed) throws {
-        guard serverContext != nil else { return }
+        guard isServerLibrary else { return }
         if let capture = activeCapture {
             try capture.noteFeed(header.id, before: try storedHeader(header.id), after: header)
         } else if let stored = try storedHeader(header.id), SyncedFeed(stored) != SyncedFeed(header) {
@@ -147,13 +150,13 @@ extension FeedLibraryStore {
     }
 
     func captureQueueWrite(_ order: [Int64]) throws {
-        guard serverContext != nil, activeCapture == nil else { return }
+        guard isServerLibrary, activeCapture == nil else { return }
         if try queueEpisodeIDs() != order { throw ServerRecordingError.writeOutsideSeam }
     }
 
     /// Before a feed's row (and with it its episodes, queue entries and credential) is deleted.
     func captureFeedDeletion(_ feed: LibraryFeed) throws {
-        guard serverContext != nil else { return }
+        guard isServerLibrary else { return }
         guard let capture = activeCapture else { throw ServerRecordingError.writeOutsideSeam }
         // The feed was read in this transaction, so its values are the stored ones.
         var header = feed; header.episodes = []
@@ -164,13 +167,13 @@ extension FeedLibraryStore {
 
     /// Before an episode's row is deleted (a refresh removing it).
     func captureEpisodeDeletion(_ episode: LibraryEpisode, feedID: Int64) throws {
-        guard serverContext != nil else { return }
+        guard isServerLibrary else { return }
         guard let capture = activeCapture else { throw ServerRecordingError.writeOutsideSeam }
         try capture.noteEpisode(episode.id, feedID: feedID, before: try loadEpisode(episode.id) ?? episode, after: nil)
     }
 
     func captureCredentialWrite(feedID: Int64, credential: UUID) throws {
-        guard serverContext != nil else { return }
+        guard isServerLibrary else { return }
         guard let capture = activeCapture else { throw ServerRecordingError.writeOutsideSeam }
         capture.noteCredential(feedID: feedID, before: try feedCredentialID(feedID: feedID), after: credential)
     }
@@ -251,6 +254,18 @@ enum SyncedChange: Hashable, Comparable, CustomStringConvertible {
 }
 
 extension FeedLibraryStore {
+    /// The recorder's writer in this store's transaction. In test builds it carries the injected failure (unless
+    /// `injectsFailure` is off: a write that never fails for sync's sake) and the test's fact bound.
+    func outboxWriter(_ context: ServerLibraryContext, injectsFailure: Bool = true) -> ServerOutboxWriter {
+        let writer = ServerOutboxWriter(database: database, context: context)
+#if NTP_TEST_SEAMS
+        if injectsFailure { writer.failAfter = recorderFailureInjection }
+        writer.boundOverride = factBoundOverride
+#endif
+        return writer
+    }
+
+#if NTP_TEST_SEAMS
     /// Test failure injection (PROTOCOL §15.2): the recorder fails right after its `after`th write; nil turns it off.
     func injectRecorderFailure(after: Int?) { recorderFailureInjection = after }
 
@@ -259,4 +274,5 @@ extension FeedLibraryStore {
 
     /// Test-only: facts over `bytes` are too large to number, as if the server advertised that bound; nil restores it.
     func setServerFactBoundForTesting(_ bytes: Int?) { factBoundOverride = bytes }
+#endif
 }

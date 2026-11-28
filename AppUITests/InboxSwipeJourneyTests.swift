@@ -62,7 +62,9 @@ final class InboxSwipeJourneyTests: XCTestCase {
         XCTAssertLessThanOrEqual(max(search.frame.maxY, filter.frame.maxY, more.frame.maxY), row("target", app).frame.minY)
     }
 
-    @MainActor func testAllEpisodesToolbarCompositionAcrossRotation() { toolbarCompositionAcrossRotation() }
+    /// The left-to-right composition across a delivered scene resize is `AllEpisodesFilterViewTests`
+    /// (`actualAllToolbarRetainsFilterAndRowsAcrossDeliveredSceneResize`, iPhone, iPad and Duo). This is the only test
+    /// that launches the app in a right-to-left language, as a person gets right-to-left.
     @MainActor func testAllEpisodesToolbarCompositionAcrossRotationRightToLeft() {
         requestsRTL = true
         toolbarCompositionAcrossRotation()
@@ -127,7 +129,7 @@ final class InboxSwipeJourneyTests: XCTestCase {
         app.terminate(); app.launch(); XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10)); episodes(app)
         XCTAssertTrue(target.waitForExistence(timeout: 5)); XCTAssertTrue(app.buttons["allEpisodesFiltered"].exists)
         swipeLeftAcrossRow(target)
-        XCTAssertTrue(undo.waitForExistence(timeout: 2)); XCTAssertFalse(target.exists)
+        XCTAssertTrue(undo.waitUntilExists(timeout: 2)); XCTAssertFalse(target.exists)
         XCTAssertFalse(app.buttons["inboxSwipeConfirm"].exists)
         XCTAssertTrue(undo.waitForNonExistence(timeout: 5))
         app.terminate(); app.launch(); XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10)); episodes(app)
@@ -135,7 +137,7 @@ final class InboxSwipeJourneyTests: XCTestCase {
         app.buttons["allEpisodesFilter"].tap()
         XCTAssertTrue(app.buttons["feedFilterReset"].waitForExistence(timeout: 5)); app.buttons["feedFilterReset"].tap()
         app.buttons["feedFilterConfirm"].tap()
-        XCTAssertTrue(target.waitForExistence(timeout: 5))
+        XCTAssertTrue(target.waitUntilExists(timeout: 5))
         XCTAssertFalse(app.buttons["allEpisodesFiltered"].exists)
     }
     @MainActor func testActualVoiceOverUndoFromControlledLiveOffer() throws {
@@ -164,7 +166,7 @@ final class InboxSwipeJourneyTests: XCTestCase {
         app.buttons["inboxSwipeChange-left"].tap()
         app.buttons["inboxSwipeChoice-REMOVE_FROM_INBOX"].tap()
         app.buttons["inboxSwipeConfirm"].tap()
-        XCTAssertTrue(app.buttons["inboxSwipeConfirm"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["inboxSwipeConfirm"].waitUntilGone(timeout: 5))
         XCTAssertTrue(target.exists && survivor.exists)
         try voiceOver.enable(); XCTAssertTrue(voiceOver.isEnabled)
         let initialSpeech = try voiceOver.currentSpeech().utterance
@@ -172,7 +174,7 @@ final class InboxSwipeJourneyTests: XCTestCase {
         // The fixture now removes the target from the inbox through the real recipient, once.
         print("VOICEOVER_UNDO_READY \(libraryID)")
         let undo = app.buttons["inboxSwipeUndo"], message = app.staticTexts["Removed from inbox"]
-        guard message.waitForExistence(timeout: 5) else {
+        guard message.waitUntilExists(timeout: 5) else {
             throw NSError(domain: "InboxSwipeAccessibilitySetup", code: 3,
                 userInfo: [NSLocalizedDescriptionKey: "No live message after VoiceOver-active controlled recipient admission"])
         }
@@ -203,7 +205,7 @@ final class InboxSwipeJourneyTests: XCTestCase {
         // VoiceOver double-tap activates its selected control. The independent
         // probe must also show the same real offer/focus and exact saved result.
         undo.doubleTap()
-        XCTAssertTrue(target.waitForExistence(timeout: 5)); XCTAssertTrue(survivor.exists)
+        XCTAssertTrue(target.waitUntilExists(timeout: 5)); XCTAssertTrue(survivor.exists)
         XCTAssertTrue(undo.waitForNonExistence(timeout: 5))
         print("VOICEOVER_UNDO_ACTIVATED \(libraryID)")
         try voiceOver.disable(); XCTAssertFalse(voiceOver.isEnabled)

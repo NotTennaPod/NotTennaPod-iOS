@@ -73,11 +73,17 @@ struct FeedEpisodeFilterTests {
         }
         var feed = LibraryFeed(id: 1, source: "fixture://feed", metadata: .init(format: .rss), episodes: episodes)
         feed.episodeSortOrderCode = 3; feed.episodeFilterValues = ["queued"]
-        #expect(feed.filteredDisplayEpisodes(queuedIDs: [1, 2]).map(\.id) == [2, 1])
-        #expect(feed.filteredDisplayEpisodes(queuedIDs: [3]).map(\.id) == [3])
-        #expect(feed.filteredDisplayEpisodes(queuedIDs: []).isEmpty)
+        // The podcast's list as its page opens it (an `EpisodeListIndex` of its `.feed` spec), and the frozen full read.
+        func shown(_ queued: Set<Int64>) -> [(String, [Int64])] {
+            let index = EpisodeListIndex(spec: .feed(feed, globalSort: .dateNewest), candidates: feed.episodes.map { (feed: feed, episode: $0) },
+                                         queued: queued)
+            return [("shipped", index.allIDs), ("reference", FullReloadReference.filteredDisplayEpisodes(feed, queuedIDs: queued).map(\.id))]
+        }
+        for (label, ids) in shown([1, 2]) { #expect(ids == [2, 1], "\(label)") }
+        for (label, ids) in shown([3]) { #expect(ids == [3], "\(label)") }
+        for (label, ids) in shown([]) { #expect(ids.isEmpty, "\(label)") }
         feed.episodeFilterValues = nil
-        #expect(feed.filteredDisplayEpisodes(queuedIDs: []).map(\.id) == [2, 3, 1])
+        for (label, ids) in shown([]) { #expect(ids == [2, 3, 1], "\(label)") }
         #expect(feed.episodes == episodes)
     }
 

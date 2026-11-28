@@ -4,8 +4,53 @@ import Foundation
 /// Automatic download's selection as it was before keyed reads (iOS `1ca0d10`), copied verbatim from
 /// `AutomaticDownloadPolicy.swift` (`candidates`, `settledReleases`, `cleanupCandidates`, `newestFirst`), only renamed into
 /// this namespace. The keyed selection (`AutomaticDownloadPolicy` over the derived keys) must equal these over a
-/// full `snapshot()`. `FullReloadReferencePinTests` fails when this file changes.
+/// full `snapshot()`. `FullReloadReferencePinTests` fails when this file changes. The episode filter (`Filter`) is the
+/// copy of `AutomaticDownloadFilter.Matcher`'s episode form, its term parser and Java's trim as they were when this reference was frozen,
+/// so a change of the app's filter never changes this reference with it; Android's executed rows check the app's filter.
 enum AutomaticDownloadReference {
+    struct Filter {
+        private let filter: AutomaticDownloadFilter
+        private let locale: Locale
+        private let included: [String], excluded: [String]
+        init(_ filter: AutomaticDownloadFilter, locale: Locale) {
+            self.filter = filter; self.locale = locale
+            // Java trim removes only UTF-16 units <= U+0020.
+            func normalized(_ raw: String) -> String {
+                let scalars = raw.unicodeScalars
+                let start = scalars.firstIndex { $0.value > 0x20 } ?? scalars.endIndex
+                let end = scalars.lastIndex { $0.value > 0x20 }.map { scalars.index(after: $0) } ?? start
+                return String(scalars[start..<end]).lowercased(with: locale)
+            }
+            included = Self.terms(filter.include).map(normalized)
+            excluded = Self.terms(filter.exclude).map(normalized)
+        }
+        func includes(_ episode: LibraryEpisode) -> Bool {
+            let minimumDurationSeconds = filter.minimumDurationSeconds
+            if included.isEmpty && excluded.isEmpty && minimumDurationSeconds < 0 { return true }
+            if minimumDurationSeconds >= 0, let media = episode.details.media,
+               media.durationMilliseconds > 0, Int(media.durationMilliseconds / 1000) < minimumDurationSeconds { return false }
+            let title = (episode.details.title ?? "").lowercased(with: locale)
+            // Literal matching avoids treating canonically equivalent spellings as the same text.
+            func matches(_ term: String) -> Bool {
+                term.isEmpty || (title as NSString).range(of: term, options: .literal).location != NSNotFound
+            }
+            if excluded.contains(where: matches) { return false }
+            if included.contains(where: matches) { return true }
+            if filter.include.isEmpty && !filter.exclude.isEmpty { return true }
+            // Source permits a duration-qualified item even without an include match.
+            return minimumDurationSeconds >= 0
+        }
+        // Java Pattern's default \s is ASCII; ICU's default is Unicode. Immutable, safe to share.
+        private static let termPattern = try! NSRegularExpression(
+            pattern: #"([^\"][^\x09-\x0D ]*|\"[^\n\r\u0085\u2028\u2029]+?\")[\x09-\x0D ]*"#)
+        static func terms(_ value: String) -> [String] {
+            let string = value as NSString
+            return termPattern.matches(in: value, range: NSRange(location: 0, length: string.length)).map {
+                string.substring(with: $0.range(at: 1)).replacingOccurrences(of: "\"", with: "")
+            }
+        }
+    }
+
     /// `releases`: in a server library, the discovery ledger's pending releases take the place of NEW episodes
     /// (PROTOCOL §9.9, §9.10: automatic download no longer needs the Inbox); nil in a standalone library.
     static func candidates(feeds: [LibraryFeed], queue: [LibraryEpisode], preferences: AutomaticDownloadPreferences,
@@ -17,10 +62,10 @@ enum AutomaticDownloadReference {
                 releases.map { $0.contains(episode.id) && episode.userState.playState != .played } ?? (episode.userState.playState == .new)
             }.sorted(by: newestFirst)
         var result: [LibraryEpisode] = [], seen = Set<Int64>()
-        var matchers: [Int64: AutomaticDownloadFilter.Matcher] = [:]
+        var matchers: [Int64: Filter] = [:]
         for episode in new {
             guard let feed = owners[episode.id], feed.autoDownload == .enabled || (feed.autoDownload == .global && preferences.global) else { continue }
-            let matcher = matchers[feed.id] ?? AutomaticDownloadFilter.Matcher(feed.automaticDownloadFilter, locale: locale)
+            let matcher = matchers[feed.id] ?? Filter(feed.automaticDownloadFilter, locale: locale)
             matchers[feed.id] = matcher
             guard matcher.includes(episode), seen.insert(episode.id).inserted else { continue }
             result.append(episode)

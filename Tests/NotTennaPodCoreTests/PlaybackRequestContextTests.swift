@@ -110,9 +110,12 @@ import Testing
         print("PC_I2_LOOPBACK hls proxy=\(proxyEnabled) origin=\(origin.url) foreign=\(foreign.url)")
         defer { origin.stop(); print("PC_I2_LOOPBACK stopped hls \(origin.url)") }
         let configuration = proxyEnabled ? PodcastProxy(kind: .http, host: "127.0.0.1", port: origin.url.port!, username: "proxy", password: "captured") : .init()
-        let client = ProxyNetworkEnvironment.Client(configuration: configuration)
         let url = proxyEnabled ? URL(string: "http://origin-context.invalid/feed")! : origin.url
-        let engine = AVPlayerPlaybackEngine(muted: true, credentials: { _ in login }, proxyClient: { client }, userAgent: userAgent)
+        let root = URL.temporaryDirectory.appendingPathComponent("hls-context-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        // The app's routing: identification finds the playlist (after the transient status, when there is one), and
+        // AVPlayer plays it on its own address, through the relay when a proxy is configured.
+        let engine = HLSRouteTests.appEngine(root: root, login: login, proxy: configuration, userAgent: userAgent)
         defer { engine.unload() }
         var failures: [String] = []
         engine.onEvent = { if case .failed(_, let message) = $0 { failures.append(message) } }
@@ -124,7 +127,7 @@ import Testing
         engine.seek(to: 5000, commandID: UUID())
         try await wait { (engine.reading?.sample.positionMilliseconds ?? 0) > 5500 || !failures.isEmpty }
         #expect(failures.isEmpty && (engine.reading?.sample.positionMilliseconds ?? 0) > 5500)
-        #expect((engine.nativeRelay != nil) == proxyEnabled)
+        #expect((engine.avPlayer?.nativeRelay != nil) == proxyEnabled)
         #expect(rejectedInitialRequest.withLock { $0 } == (initialStatus != nil))
         let requests = proxyEnabled ? origin.requests.filter { $0.headers["proxy-authorization"] == proxyAuthorization } : origin.requests + foreign.requests
         #expect(requests.allSatisfy { $0.headers["user-agent"] == userAgent })
@@ -137,21 +140,26 @@ import Testing
         #expect(engine.reading?.sample.status == .paused)
     }
 
+    /// Media3's rule: every HTTP failure but an invalid position (416) is retried three times, after 0, 1 and 2 s
+    /// (recorded here instead of waited; `ProgressiveRetryRuleTests` checks the real wait), then fails with its status.
     @Test(arguments: [404, 429, 503, 416, 407])
     func unpreparedHTTPFailuresHaveBoundedRetriesAndKeepTypedStatus(status: Int) async throws {
         let server = try await LoopbackHTTPServer.start { _ in .init(status: status) }
         print("PC_I2_LOOPBACK status=\(status) \(server.url)")
         defer { server.stop(); print("PC_I2_LOOPBACK stopped status \(server.url)") }
-        let failures = Mutex<[Int]>([])
-        let source = try ProgressiveHTTPMediaSource(url: server.url, onFailure: { error in
-            if case MediaDownloadError.httpStatus(let code) = error { failures.withLock { $0.append(code) } }
-        })
+        let failures = Mutex<[Int]>([]), delays = Mutex<[Int64]>([])
+        let source = try PlaybackTestWaits.with(retryWait: { delay in delays.withLock { $0.append(delay) } }) {
+            try ProgressiveHTTPMediaSource(url: server.url, onFailure: { error in
+                if case MediaDownloadError.httpStatus(let code) = error { failures.withLock { $0.append(code) } }
+            })
+        }
         let player = AVPlayer(playerItem: AVPlayerItem(asset: source.asset))
         player.isMuted = true
         defer { player.replaceCurrentItem(with: nil); source.cancel() }
         try await wait { failures.withLock { !$0.isEmpty } }
         #expect(failures.withLock { $0 } == [status])
-        #expect(server.requests.count == ([416, 407].contains(status) ? 1 : 4))
+        #expect(server.requests.count == (status == 416 ? 1 : 4))
+        #expect(!PlaybackTestWaits.injected || delays.withLock { $0 } == (status == 416 ? [] : [0, 1000, 2000]))
         let state = await source.snapshot()
         #expect(!state.completed && state.activeTransfers == 0 && state.pendingRetries == 0)
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))

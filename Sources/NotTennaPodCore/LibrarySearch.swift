@@ -37,12 +37,8 @@ extension FeedLibraryStore {
             } else {
                 conditions.append("json_extract(\(feedRecord), '$.subscriptionState') = \(archived ? 2 : 0)")
             }
-            // Podcasts no list shows: a pinned removal (PROTOCOL §15.4), and in a server library a hidden podcast or
-            // staged episode.
-            let hidden = hiddenFeedsCondition("f.id")
-            if let hidden {
-                conditions.append(serverContext == nil ? hidden : hidden + " AND e.id NOT IN (SELECT episode_id FROM ntp_hidden_episodes)")
-            }
+            // Podcasts and episodes no list shows (`LibraryVisibility`).
+            conditions.append(LibraryVisibility.feedShown("f.id") + " AND " + LibraryVisibility.episodeShown("e.id"))
             for word in words {
                 conditions.append("(json_extract(\(episodeRecord), '$.details.title') LIKE ? OR json_extract(\(episodeRecord), '$.details.description') LIKE ?)")
                 bindings += [.text("%\(word)%"), .text("%\(word)%")]
@@ -59,7 +55,7 @@ extension FeedLibraryStore {
                 let fields = ["$.metadata.title", "$.customTitle", "$.metadata.author", "$.metadata.description"]
                 let predicate = "(" + fields.map { "json_extract(\(feedRecord), '\($0)') LIKE ?" }.joined(separator: " OR ") + ")"
                 let sql = "SELECT f.record FROM feeds f WHERE json_extract(\(feedRecord), '$.subscriptionState') = \(archived ? 2 : 0) AND "
-                    + (hidden.map { $0 + " AND " } ?? "")
+                    + LibraryVisibility.feedShown("f.id") + " AND "
                     + Array(repeating: predicate, count: words.count).joined(separator: " AND ") + " ORDER BY f.title ASC, f.id LIMIT 300"
                 let values = words.flatMap { Array(repeating: LibrarySQLValue.text("%\($0)%"), count: fields.count) }
                 result.feeds = try database.rows(sql, values).map { row in

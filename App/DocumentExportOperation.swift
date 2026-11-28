@@ -46,17 +46,6 @@ import NotTennaPodCore
     private var resuming = false
     private var generation = 0
 
-    /// Source `dateStampFilename`: US-locale yyyy-MM-dd at picker launch, independent of the
-    /// later document `dateCreated` clock.
-    static func suggestedName(now: Date, timeZone: TimeZone) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        return "nottennapod-feeds-\(formatter.string(from: now)).opml"
-    }
-
     /// `name` overrides the OPML file name for other source exports sharing this flow (database backup).
     init(stagingRoot: URL, now: Date = Date(), timeZone: TimeZone = .current, name: String? = nil,
          payload: @escaping @Sendable () async throws -> Data, write: @escaping Writer = DocumentExportOperation.coordinatedWrite,
@@ -64,7 +53,8 @@ import NotTennaPodCore
         self.payload = payload; self.write = write; self.journal = journal; self.grant = grant
         stageDirectory = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: stageDirectory, withIntermediateDirectories: true)
-        stagedFile = stageDirectory.appendingPathComponent(name ?? Self.suggestedName(now: now, timeZone: timeZone))
+        // Named at picker launch (source `dateStampFilename`), independent of the later document `dateCreated` clock.
+        stagedFile = stageDirectory.appendingPathComponent(name ?? ExportFileName.opml(at: now, timeZone: timeZone))
         do {
             try Data().write(to: stagedFile, options: .withoutOverwriting)
             // Recorded before the picker is presented: should the app end before the picked location reaches it, the
@@ -278,15 +268,8 @@ import NotTennaPodCore
     @inline(__always) nonisolated private static func probe(_ step: PublicationStep) {}
 #endif
 
-    struct IncompleteWrite: LocalizedError, Equatable {
-        let expected: Int64, actual: Int64
-        var errorDescription: String? {
-            let format = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
-            return "Unable to write entire database. Expected to write \(format(expected)), but wrote \(format(max(0, actual)))."
-        }
-    }
     nonisolated static func verifyWrittenSize(expected: Int64, actual: Int64) throws {
-        guard expected == actual else { throw IncompleteWrite(expected: expected, actual: actual) }
+        guard expected == actual else { throw IncompleteDatabaseWrite(expected: expected, actual: actual) }
     }
 }
 

@@ -54,7 +54,13 @@ import Testing
 
         /// Feeds and episodes lists show (not hidden as a whole, not pinned), and every episode.
         func shownFeeds() throws -> [Int64] {
-            try rows("SELECT id FROM feeds f WHERE " + LibraryReader.listedFeedCondition("f.id") + " AND json_extract(CAST(record AS TEXT), '$.subscriptionState') = 0 ORDER BY id")
+            try rows("SELECT id FROM feeds f WHERE " + LibraryVisibility.feedShown("f.id") + " AND json_extract(CAST(record AS TEXT), '$.subscriptionState') = 0 ORDER BY id")
+        }
+        /// Shown feeds without a staged episode. A refresh merges into the episodes lists show (`loadFeed`,
+        /// `LibraryVisibility`), and this sequence's model of a refresh knows no staged episode (only sync stages one).
+        func refreshableFeeds() throws -> [Int64] {
+            try rows("SELECT id FROM feeds f WHERE " + LibraryVisibility.feedShown("f.id") + " AND json_extract(CAST(record AS TEXT), '$.subscriptionState') = 0"
+                     + " AND NOT EXISTS (SELECT 1 FROM ntp_hidden_episodes h WHERE h.feed_id = f.id) ORDER BY id")
         }
         func episodes(of feed: Int64? = nil) throws -> [Int64] {
             try rows("SELECT id FROM episodes" + (feed.map { " WHERE feed_id = \($0) AND id NOT IN (SELECT episode_id FROM ntp_hidden_episodes)" } ?? "") + " ORDER BY id")
@@ -94,7 +100,7 @@ import Testing
     /// `corrupt_sequence_metadata`: a trigger dropping an episode's show notes whenever its key's publication date
     /// changes (the derived data stays coherent). The sequence fails by name, at the canonical check of the step that
     /// changed a date (a metadata edit, or a refresh changing an episode).
-    static let corruptSequenceMetadata = "CREATE TRIGGER corrupt_sequence_metadata AFTER UPDATE OF pub_ms ON episode_list_keys WHEN NEW.pub_ms IS NOT OLD.pub_ms BEGIN UPDATE episodes SET record = CAST(json_remove(CAST(record AS TEXT), '$.details.description') AS BLOB) WHERE id = NEW.id; END"
+    static let corruptSequenceMetadata = "CREATE TRIGGER corrupt_sequence_metadata AFTER UPDATE OF pub_ref ON episode_list_keys WHEN NEW.pub_ref IS NOT OLD.pub_ref BEGIN UPDATE episodes SET record = CAST(json_remove(CAST(record AS TEXT), '$.details.description') AS BLOB) WHERE id = NEW.id; END"
 
     @Test func theSequenceRejectsShowNotesLostOnAMetadataChange() async throws {
         let outcome = try await Self.run(seed: 0x5EED_0D1_0001, episodes: 1_000, feeds: 25, steps: 420) { url in
@@ -162,7 +168,7 @@ import Testing
                 }
                 ran = true
             case .refreshAdd, .refreshChange, .refreshRemove, .refreshUnchanged:
-                guard let feedID = run.pick(try run.shownFeeds()), let feed = try before.feed(feedID) else { break }
+                guard let feedID = run.pick(try run.refreshableFeeds()), let feed = try before.feed(feedID) else { break }
                 let saved = try before.episodeIDs(feed: feedID).compactMap { try before.episode($0) }
                 var items = saved.map(\.details)
                 // Each refresh at its own time, later than the ones before.

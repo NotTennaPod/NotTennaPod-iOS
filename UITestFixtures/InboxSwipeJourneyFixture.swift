@@ -126,7 +126,7 @@ enum InboxSwipeJourneyFixture {
               let controller = controller(), controller.presentedViewController == nil,
               controller.view.window != nil,
               let configuration = controller.inboxSwipeConfiguration(.left, episodeID: target.id),
-              configuration.inboxAction == .removeInbox, configuration.removes else {
+              configuration.action == .removeInbox, configuration.removes else {
             throw NSError(domain: "InboxSwipeAccessibilitySetup", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "VoiceOver, NEW target, mounted route or configured real recipient missing"])
         }

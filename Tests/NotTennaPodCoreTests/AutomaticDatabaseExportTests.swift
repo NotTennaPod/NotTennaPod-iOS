@@ -72,9 +72,32 @@ import Testing
     let now = Date(timeIntervalSince1970: 2_000_000_000)  // 2033-05-18 03:33:20 GMT
 
     @Test func filenameUsesTheLocalDateAtRunTimeWithASCIIDigits() {
-        #expect(AutomaticDatabaseExport.filename(at: now, timeZone: gmt) == "NotTennaPodBackup-2033-05-18.db")
-        #expect(AutomaticDatabaseExport.filename(at: now, timeZone: TimeZone(identifier: "Pacific/Kiritimati")!) == "NotTennaPodBackup-2033-05-18.db")
-        #expect(AutomaticDatabaseExport.filename(at: now, timeZone: TimeZone(identifier: "America/Adak")!) == "NotTennaPodBackup-2033-05-17.db")
+        #expect(ExportFileName.database(at: now, timeZone: gmt) == "NotTennaPodBackup-2033-05-18.db")
+        #expect(ExportFileName.database(at: now, timeZone: TimeZone(identifier: "Pacific/Kiritimati")!) == "NotTennaPodBackup-2033-05-18.db")
+        #expect(ExportFileName.database(at: now, timeZone: TimeZone(identifier: "America/Adak")!) == "NotTennaPodBackup-2033-05-17.db")
+    }
+
+    /// The day in a name is the date the export starts, in the given zone, by the Gregorian calendar in ASCII digits, whatever
+    /// the device's calendar and locale: each expectation is computed here with an explicit calendar, locale and zone, at
+    /// instants on both sides of a day boundary east and west of UTC (no device setting is touched).
+    @Test func theDatedNameIsTheGregorianDayInTheGivenZone() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "en_US_POSIX")
+        for (seconds, zone) in [(1_767_310_200.0, "UTC"), (1_767_310_200, "Pacific/Kiritimati"), (1_767_310_200, "America/Adak"),
+                                (1_767_310_200, "Asia/Kathmandu"), (1_767_225_599, "UTC"), (1_767_225_600, "UTC")] {
+            let instant = Date(timeIntervalSince1970: seconds), timeZone = try #require(TimeZone(identifier: zone))
+            calendar.timeZone = timeZone
+            let day = calendar.dateComponents([.year, .month, .day], from: instant)
+            let expected = String(format: "%04d-%02d-%02d", day.year!, day.month!, day.day!)
+            #expect(ExportFileName.database(at: instant, timeZone: timeZone) == "NotTennaPodBackup-\(expected).db", "\(zone) \(seconds)")
+        }
+        #expect(ExportFileName.database(at: Date(timeIntervalSince1970: 1_767_310_200), timeZone: try #require(TimeZone(identifier: "Pacific/Kiritimati")))
+                == "NotTennaPodBackup-2026-01-02.db", "23:30 UTC on 1 January is 13:30 on 2 January at UTC+14")
+        // The other exports' names (LibraryViewController, DocumentExportOperation), from the same day.
+        let instant = Date(timeIntervalSince1970: 1_767_310_200), adak = try #require(TimeZone(identifier: "America/Adak"))
+        #expect(ExportFileName.opml(at: instant, timeZone: adak) == "nottennapod-feeds-2026-01-01.opml")
+        #expect(ExportFileName.html(favorites: false, at: instant, timeZone: adak) == "nottennapod-feeds-2026-01-01.html")
+        #expect(ExportFileName.html(favorites: true, at: instant, timeZone: adak) == "nottennapod-favorites-2026-01-01.html")
     }
 
     @Test func backupNamePatternIsTheSourceRegex() {
@@ -172,21 +195,6 @@ import Testing
         #expect(try folder.list().map(\.name) == ["sub"])
         try FileManager.default.removeItem(at: directory)
         #expect(throws: AutomaticDatabaseExport.Failure.openFolder) { _ = try folder.list() }
-    }
-
-    @Test func realBackupPayloadIsTheAndroidFormat() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AutomaticExportPublish-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let library = try AndroidDatabaseRestore.read(AndroidDatabaseRestoreTests.fixtures.appendingPathComponent("emulator-parity-library.db"), staging: directory.appendingPathComponent("s"))
-        let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
-        try await store.installRestoredLibrary(library, carrying: try await store.restoreCarryOver())
-        let data = try await AndroidDatabaseBackup.data(library: store, speeds: .init()) { _ in nil }
-        let file = directory.appendingPathComponent("out.db"); try data.write(to: file)
-        let db = try BackupSQLite(url: file, create: false); defer { try? db.close() }
-        #expect(try db.integer("PRAGMA user_version") == 3_110_000)
-        #expect(try db.integer("SELECT count(*) FROM Feeds") == 16 && db.integer("SELECT count(*) FROM Queue") == 9)
-        try await store.close()
     }
 
     // MARK: - A run that may end at any point
@@ -344,7 +352,7 @@ import Testing
                                                       staging: directory.appendingPathComponent("s"))
         let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
         try await store.installRestoredLibrary(library, carrying: try await store.restoreCarryOver())
-        let data = try await AndroidDatabaseBackup.data(library: store, speeds: .init()) { _ in nil }
+        let data = try await DatabaseExportPayload.data(store, root: directory)
         try await store.close()
         #expect(AutomaticDatabaseExport.isCompleteDatabase(header: data.prefix(100), size: Int64(data.count)))
         #expect(!AutomaticDatabaseExport.isCompleteDatabase(header: data.prefix(100), size: Int64(data.count / 2)))

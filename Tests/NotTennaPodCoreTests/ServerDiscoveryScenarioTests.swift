@@ -54,7 +54,7 @@ import Testing
     /// A subscription as the app makes it: the feed fetched with the app's parser, then inserted (`podcast.subscribe`),
     /// and the server's own first fetch waited for.
     static func subscribe(_ phone: ExchangePhone, _ url: String) async throws -> LibraryFeed {
-        guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: url)) else { throw HarnessError.server("no feed at \(url)") }
+        guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: url, parity: true)) else { throw HarnessError.server("no feed at \(url)") }
         let feed = try await phone.store.insert(fetched)
         try await Agreement.waitForCatalog(phone, feedID: feed.id)
         return feed

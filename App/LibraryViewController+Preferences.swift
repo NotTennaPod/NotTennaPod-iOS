@@ -185,7 +185,7 @@ extension LibraryViewController {
             if key == "prefGlobalDefaultSortedOrder" { self?.showGlobalFeedSort(); return }
             // Settings → Swipe actions: every row opens its screen's dialog (`SwipePreferencesFragment`).
             if let row = SwipeActionsSettingsRow(rawValue: key) {
-                if let screen = row.screen { self?.showInboxSwipeSettings(screen) } else { self?.showDownloadsSwipeSettings() }
+                self?.showInboxSwipeSettings(row.screen)
                 return
             }
             self?.showGlobalDownloadPreference(key)
@@ -287,7 +287,7 @@ extension LibraryViewController {
                 case .gpodder:
                     // Device class is only a default caption; it never selects a layout.
                     let model = self.traitCollection.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
-                    let flow = GpodderAuthenticationFlow(accounts: presentation.accounts, deviceModel: model)
+                    let flow = GpodderAuthenticationFlow(accounts: presentation.accounts, deviceModel: model, text: .app)
                     self.present(GpodderAuthenticationController(flow: flow, onSync: { [weak self] in
                         guard let epoch = flow.connectedEpoch else { return }
                         Task { [weak self] in
@@ -306,7 +306,7 @@ extension LibraryViewController {
 
     private func showNextcloudAuthorization(_ presentation: SynchronizationSettingsPresentation,
                                             restoring session: NextcloudAuthenticationSession? = nil) {
-        let flow = NextcloudAuthenticationFlow(accounts: presentation.accounts) { url in
+        let flow = NextcloudAuthenticationFlow(accounts: presentation.accounts, text: .app) { url in
             await UIApplication.shared.open(url)
         }
         let dialog = NextcloudAuthenticationController(flow: flow, restoring: session)
@@ -344,5 +344,13 @@ extension LibraryViewController {
             try? restoration.clear()
             showError(URLError(.cannotOpenFile))
         }
+    }
+}
+
+extension SynchronizationAuthenticationText {
+    /// The login dialogs' wording from the app's strings.
+    @MainActor static var app: SynchronizationAuthenticationText {
+        .init(usernameCharacters: Appearance.text("gpodnetsync_username_characters_error"),
+              deviceName: Appearance.text("gpodnetauth_device_name_default"), failed: Appearance.text("sync_status_error"))
     }
 }

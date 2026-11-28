@@ -51,11 +51,13 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         /// without one, from a task started before libraries had identities, belongs to the library
         /// whose folder its path names.
         var library: String?
+        /// A continuation identified by a strong Last-Modified date (`entityTag` empty): `MediaDownloadRepresentation`.
+        var lastModified: String? = nil
 
         /// The same request at the same destination; a missing library on either side names the folder's library.
         func sameTransfer(as other: TaskRecord) -> Bool {
             destination == other.destination && base == other.base && resource == other.resource && entityTag == other.entityTag
-                && total == other.total && (library == nil || other.library == nil || library == other.library)
+                && lastModified == other.lastModified && total == other.total && (library == nil || other.library == nil || library == other.library)
         }
     }
 
@@ -257,6 +259,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
     /// The completion handler `finishEvents` calls once (host tests set it without a session).
     func expectEvents(_ completion: @escaping @Sendable () -> Void) { state.withLock { $0.eventsCompletion = completion } }
 
+#if DEBUG || NTP_TEST_SEAMS
     /// Test isolation only: ends this session and its tasks.
     public func invalidate() {
         let session = state.withLock { state -> URLSession? in
@@ -265,6 +268,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         }
         session?.invalidateAndCancel()
     }
+#endif
 
     // MARK: - Reconciliation
 
@@ -278,24 +282,14 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
     /// (and its connections), and a restarted `EpisodeDownloadWorker` whose media no longer exists
     /// returns `Result.failure()` without a request (EpisodeDownloadWorker.java:58–62).
     ///
-    /// Tasks of active downloads (`activeDestinations`, read after the task list) and of transfers this
-    /// process is running are kept, so the job's next attempt adopts them and resume keeps working.
-    /// Returns the number of cancelled tasks.
-    @discardableResult
-    public func reconcile(activeDestinations: @Sendable () async throws -> [URL]) async throws -> Int {
-        try await reconcile(ownership: { .init(destinations: try await activeDestinations()) })
-    }
-
-    /// The same, with transfers of every library on the device (PROTOCOL §15.4): a transfer of an inactive
-    /// library is never cancelled as an orphan.
+    /// Tasks of active downloads (`ownership`, read after the task list) and of transfers this
+    /// process is running are kept, so the job's next attempt adopts them and resume keeps working. Transfers of
+    /// every library on the device count (PROTOCOL §15.4): a transfer of an inactive library is never cancelled as an
+    /// orphan. Returns the number of cancelled tasks.
     @discardableResult
     public func reconcile(ownership: @Sendable () async throws -> BackgroundTransferOwnership) async throws -> Int {
         let tasks: [any ReconciledTransfer] = await activate().allTasks
         return try await reconcile(listed: tasks, ownership: ownership)
-    }
-
-    func reconcile(_ tasks: [any ReconciledTransfer], activeDestinations: @Sendable () async throws -> [URL]) async throws -> Int {
-        try await reconcile(listed: tasks, ownership: { .init(destinations: try await activeDestinations()) })
     }
 
     func reconcile(listed tasks: [any ReconciledTransfer], ownership: @Sendable () async throws -> BackgroundTransferOwnership) async throws -> Int {
@@ -381,7 +375,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         let library = state.withLock { $0.libraries[files.directory.deletingLastPathComponent().standardizedFileURL.path] }
         let record = TaskRecord(destination: key, base: resume ? offset : 0, resource: resume ? representation?.resource : nil,
                                 entityTag: resume ? representation?.entityTag : nil, total: resume ? representation?.total : nil,
-                                library: library)
+                                library: library, lastModified: resume ? representation?.lastModified : nil)
         // A task finished while the app was not running is listed until its events are delivered. Its record is
         // resolved onto its library's current folder here, under the move lock, and an adopted task's description is
         // rewritten at once: adoption never depends on a later normalization.
@@ -431,9 +425,9 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
                         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
                         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                         if url.scheme?.lowercased() == "http" { request.setValue("1", forHTTPHeaderField: "Upgrade-Insecure-Requests") }
-                        if resume, let tag = record.entityTag {
+                        if resume, let validator = representation?.validator {
                             request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
-                            request.setValue(tag, forHTTPHeaderField: "If-Range")
+                            request.setValue(validator.value, forHTTPHeaderField: "If-Range")
                         }
                         task = session.downloadTask(with: request)
                     }
@@ -559,14 +553,17 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
             let total = try? totalOf(contentRange: contentRange)
             guard let total = total ?? nil else { held.removeAll(); return .restartFull }
             let base = record.base
+            let continued = record.resource.map { MediaDownloadRepresentation(resource: $0, entityTag: record.entityTag ?? "", total: total,
+                                                                             lastModified: record.lastModified) }
             if base > 0 {
-                guard let tag = record.entityTag, let resource = record.resource, response.header("ETag") == tag,
-                      response.url == resource, record.total.map({ $0 == total }) ?? true,
+                guard let continued, continued.isValid, response.header(continued.validator.header) == continued.validator.value,
+                      response.url == continued.resource, record.total.map({ $0 == total }) ?? true,
                       size(of: input.destination) == base else { held.removeAll(); return .restartFull }
             }
             guard base + bodySize <= total else { held.removeAll(); throw MediaDownloadError.wrongSize(expected: total, received: base + bodySize) }
-            let identity = base > 0 ? MediaDownloadRepresentation(resource: record.resource!, entityTag: record.entityTag!, total: total)
-                : response.url.flatMap { url in response.header("ETag").map { MediaDownloadRepresentation(resource: url, entityTag: $0, total: total) } }
+            let identity = base > 0 ? continued
+                : response.url.flatMap { MediaDownloadRepresentation.of(resource: $0, entityTag: response.header("ETag"),
+                    lastModified: response.header("Last-Modified"), date: response.header("Date"), total: total) }
             let valid = identity.flatMap { $0.isValid ? $0 : nil }
             if base > 0 {
                 let available = try capacity(input.destination)
@@ -591,9 +588,9 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
             held.removeAll(); throw MediaDownloadError.wrongSize(expected: expected, received: bodySize)
         }
         var identity: MediaDownloadRepresentation?
-        if identityEncoded, let url = response.url, let tag = response.header("ETag") {
-            let candidate = MediaDownloadRepresentation(resource: url, entityTag: tag, total: bodySize)
-            identity = candidate.isValid ? candidate : nil
+        if identityEncoded, let url = response.url {
+            identity = MediaDownloadRepresentation.of(resource: url, entityTag: response.header("ETag"),
+                lastModified: response.header("Last-Modified"), date: response.header("Date"), total: bodySize)
         }
         try await replace(input.destination, with: held) { try await input.acceptRepresentation?(identity) }
         let size = size(of: input.destination)
@@ -908,6 +905,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         catch where SavedState.isUnavailable(error) { throw SavedStateUnavailable(error) }
     }
 
+#if NTP_TEST_SEAMS
     /// Host tests: waits for `task`'s outcome at `destination`, as a running attempt does.
     func waitForOutcome(of task: Int, at destination: URL) async throws {
         let key = Files(destination: destination).key
@@ -916,11 +914,15 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
                                                       base: 0, capacity: { _ in .max }, destination: destination) }
         }
     }
-    func isWaiting(at destination: URL) -> Bool { state.withLock { $0.waiters[Files(destination: destination).key] != nil } }
 
     /// What the deferred records hold, for host tests.
     var deferredTasks: Set<Int> { state.withLock { Set($0.deferred.keys) } }
     func unclaimedOutcome(_ key: String) -> Result<Void, any Error>? { state.withLock { $0.unclaimed[key] } }
+#endif
+#if DEBUG || NTP_TEST_SEAMS
+    /// Tests: whether an attempt waits for its transfer's outcome at `destination`.
+    func isWaiting(at destination: URL) -> Bool { state.withLock { $0.waiters[Files(destination: destination).key] != nil } }
+#endif
 
     static func record(of description: String?) -> TaskRecord? {
         description.flatMap { try? JSONDecoder().decode(TaskRecord.self, from: Data($0.utf8)) }

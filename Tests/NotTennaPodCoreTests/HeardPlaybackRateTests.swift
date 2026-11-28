@@ -5,7 +5,7 @@ import Testing
 @testable import NotTennaPodCore
 
 /// The speed and skip-silence a person hears
-/// on the everyday route. A downloaded episode goes through the app's own routing
+/// on the everyday route. A downloaded (or streamed) episode goes through the app's own routing
 /// (`ApplicationPlaybackEngine`, `PCMPlaybackFactory`), its MP3/ADTS/MP4 decoders, the
 /// speed/silence processors, volume stage and native sample-buffer renderer, driven by
 /// `PlaybackCoordinator` commands. Only the renderer is wrapped, to keep a copy of the PCM
@@ -50,6 +50,76 @@ import Testing
             // The seek lands where asked: the new output starts at 18 s of content.
             let landing = try #require(harness.contentAtOutputStart(phase: "2.0 after seek"))
             #expect(abs(landing - 18) <= 0.25, "seek to 18 s is heard from \(landing) s")
+            harness.expectShownPositionFollowsHeard()
+        }
+    }
+
+    // MARK: Native and typed-demux routes at high speed
+
+    /// The speed heard at the high speeds, and a seek, on the routes `PCMPlaybackFactory` selects: a streamed M4A with
+    /// one AAC track plays through the native source its downloaded copy uses, and a QuickTime file (`ticks.mov`, the same
+    /// AAC remuxed into `ftyp qt  `) through the typed demux, downloaded and streamed, with the production renderer queue;
+    /// and a FLAC (`ticks.flac`, the native packet producer) and an Ogg Opus (`ticks.opus`, the FFmpeg packet producer),
+    /// downloaded and streamed, so every packet producer is heard at these speeds.
+    /// The ticks are found in the PCM itself, so silence or the wrong audio cannot pass.
+    @Test(arguments: [("ticks.m4a", true), ("ticks.mov", false), ("ticks.mov", true),
+                      ("ticks.flac", false), ("ticks.flac", true), ("ticks.opus", false), ("ticks.opus", true)])
+    func highSpeedsAndASeekAreHeardOnTheChangedRoutes(file: String, streamed: Bool) async throws {
+        try await withDownloadedEpisode(file, durationMilliseconds: 30_000, speed: 1.75, skipSilence: false, marker: .ticks,
+                                        streamed: streamed, productionQueue: true) { harness in
+            try await harness.player.select(episodeID: 1)
+            try await harness.waitUntilAudible()
+            try await harness.observe(3, phase: "1.75 start")
+            try await harness.player.setSpeed(3, alsoGlobal: true)
+            try await harness.observe(3, phase: "3.0 up")
+            try await harness.player.seek(to: 15_000)
+            try await harness.waitUntilAudible(transport: 1)
+            try await harness.observe(3, phase: "3.0 after seek")
+            harness.report("\(file) \(streamed ? "streamed" : "downloaded")")
+            #expect(harness.recorders.count == 2 && harness.recorders.allSatisfy { $0.recordingProblem == nil })
+            try harness.expectHeardRate(phase: "1.75 start", speed: 1.75, settle: 0.3)
+            try harness.expectHeardRate(phase: "3.0 up", speed: 3, settle: 1)
+            try harness.expectHeardRate(phase: "3.0 after seek", speed: 3, settle: 0.3)
+            let landing = try #require(harness.contentAtOutputStart(phase: "3.0 after seek"))
+            #expect(abs(landing - 15) <= 0.25, "seek to 15 s is heard from \(landing) s")
+            harness.expectShownPositionFollowsHeard()
+        }
+    }
+
+    // MARK: Prefixed elementary episodes
+
+    /// The speed heard at the high speeds, and a seek, for episodes whose first frame comes after other bytes: an MP3 with ten
+    /// zero bytes between its ID3 tag and its first frame (as Buzzsprout writes them), an ADTS file after 1 KiB of zeros,
+    /// and an FLAC file after an ID3 tag (`ticks.flac`, the same signal in FLAC), downloaded and streamed, with
+    /// the production renderer queue. The prefixed ADTS file is unseekable, as on Android (`PrefixedElementaryRouteTests`),
+    /// so it is heard at both speeds without the seek.
+    @Test(arguments: ["ticks.mp3", "ticks.aac", "ticks.flac"], [false, true])
+    func prefixedElementaryEpisodesAreHeardAtHighSpeedsAndASeek(file: String, streamed: Bool) async throws {
+        let (tag, frames) = try ElementaryIdentificationTests.mp3()
+        let clean = try ElementaryIdentificationTests.fixture(file)
+        let media = file == "ticks.mp3" ? tag + Data(count: 10) + frames : file == "ticks.aac" ? Data(count: 1024) + clean : tag + clean
+        try await withDownloadedEpisode(file, durationMilliseconds: 30_000, speed: 1.75, skipSilence: false, marker: .ticks,
+                                        streamed: streamed, productionQueue: true, replacing: media) { harness in
+            try await harness.player.select(episodeID: 1)
+            try await harness.waitUntilAudible()
+            try await harness.observe(3, phase: "1.75 start")
+            try await harness.player.setSpeed(3, alsoGlobal: true)
+            try await harness.observe(3, phase: "3.0 up")
+            let seeks = file != "ticks.aac"
+            if seeks {
+                try await harness.player.seek(to: 15_000)
+                try await harness.waitUntilAudible(transport: 1)
+                try await harness.observe(3, phase: "3.0 after seek")
+            }
+            harness.report("prefixed \(file) \(streamed ? "streamed" : "downloaded")")
+            #expect(harness.recorders.count == (seeks ? 2 : 1) && harness.recorders.allSatisfy { $0.recordingProblem == nil })
+            try harness.expectHeardRate(phase: "1.75 start", speed: 1.75, settle: 0.3)
+            try harness.expectHeardRate(phase: "3.0 up", speed: 3, settle: 1)
+            if seeks {
+                try harness.expectHeardRate(phase: "3.0 after seek", speed: 3, settle: 0.3)
+                let landing = try #require(harness.contentAtOutputStart(phase: "3.0 after seek"))
+                #expect(abs(landing - 15) <= 0.25, "seek to 15 s is heard from \(landing) s")
+            }
             harness.expectShownPositionFollowsHeard()
         }
     }
@@ -115,7 +185,7 @@ import Testing
         let owner = PCMPlaybackFactory(cacheDirectory: root.appendingPathComponent("cache"), makeTransport: {
             let transport = SampleBufferPCMOutputTests.Transport(); transports.append(transport); return transport
         })
-        let session = try await owner.make(.local(media)).make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: true))
+        let session = try await owner.selected(media).make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: true))
         defer { session.close() }
         let output = try #require(transports.first)
         try await session.prepare(); try session.play()
@@ -344,23 +414,40 @@ import Testing
 #endif
     }
 
-    /// A fresh, isolated library with one downloaded episode, played through the app route.
+    /// A fresh, isolated library with one episode, played through the app route: downloaded, or `streamed` from a
+    /// loopback server that answers ranges. `productionQueue`: the renderer queue the app uses (one second).
     private func withDownloadedEpisode(_ file: String, durationMilliseconds: Int32, speed: Float, skipSilence: Bool,
-                                       marker: Marker, _ body: (Harness) async throws -> Void) async throws {
+                                       marker: Marker, streamed: Bool = false, productionQueue: Bool = false,
+                                       replacing bytesOfTheFile: Data? = nil,
+                                       _ body: (Harness) async throws -> Void) async throws {
         let root = URL.temporaryDirectory.appendingPathComponent("heard-rate-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let media = root.appendingPathComponent("episode-download." + (file as NSString).pathExtension)
-        try FileManager.default.copyItem(at: fixture(file), to: media)
+        if let bytesOfTheFile { try bytesOfTheFile.write(to: media) } else { try FileManager.default.copyItem(at: fixture(file), to: media) }
+        let bytes = try Data(contentsOf: media)
+        let server = try await LoopbackHTTPServer.start { request in
+            if let range = request.headers["range"], let offset = Int(range.dropFirst(6).split(separator: "-")[0]) {
+                guard offset < bytes.count else { return .init(status: 416, headers: ["Content-Range": "bytes */\(bytes.count)"]) }
+                return .init(status: 206, headers: ["Content-Range": "bytes \(offset)-\(bytes.count - 1)/\(bytes.count)"],
+                    body: Data(bytes.dropFirst(offset)))
+            }
+            return .init(body: bytes)
+        }
+        defer { server.stop() }
+        let address = streamed ? server.url.absoluteString : "https://example.test/\(file)"
         let store = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
         _ = try await store.insert(FetchedFeed(feed: .init(format: .rss, title: "Heard", episodes: [
-            .init(identifier: "one", title: "Episode", media: .init(url: "https://example.test/\(file)", size: 0,
+            .init(identifier: "one", title: "Episode", media: .init(url: address, size: 0,
                 durationMilliseconds: durationMilliseconds))]),
             source: "https://example.test/feed", responseURL: URL(string: "https://example.test/feed")!,
             validator: nil, permanentRedirectURL: nil))
-        try await store.updateEpisode(id: 1) { $0.userState.isDownloaded = true; $0.userState.localFileURL = media.path }
+        if !streamed {
+            try await store.updateEpisode(id: 1) { $0.userState.isDownloaded = true; $0.userState.localFileURL = media.path }
+        }
         let recorders = RecorderList()
         let factories = PCMPlaybackFactory(cacheDirectory: root.appendingPathComponent("streaming-cache", isDirectory: true),
+            minimumQueuedSeconds: productionQueue ? PCMRecoveryFactory.productionQueuedSeconds : 0,
             makeTransport: { let recorder = HeardAudioRecorder(); recorders.values.append(recorder); return recorder })
         let engine = ApplicationPlaybackEngine(muted: true, source: AVPlayerPlaybackEngine.mediaURL,
             localAccess: LocalPlaybackAccess(store: store), factories: factories, makePCMEngine: { factory, url in

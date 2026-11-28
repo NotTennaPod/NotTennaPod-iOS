@@ -190,7 +190,7 @@ extension FeedLibraryStore {
 
     /// A unit projector's plan with its queue marked as needing projection, after projecting an empty scope.
     func projectStaleQueueForTesting() throws -> (stale: Bool, queue: [Int64]?) {
-        let context = try #require(serverContext)
+        let context = try serverLibraryContext()
         let projector = try unitProjector(context: context, now: 0)
         projector.plan.queueStale = true
         try database.transaction(write: false) { try projector.project(ServerProjectionScope()) }

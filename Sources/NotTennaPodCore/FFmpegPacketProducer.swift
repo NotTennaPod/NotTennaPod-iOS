@@ -4,12 +4,22 @@ import Foundation
 /// Independent demux execution and retained encoded samples. Each producer owns its input;
 /// read leases can retire consumers independently. The source owner retains this
 /// producer; dropping/stopping it cancels loading and every pending consumer.
+/// The lifecycle is `EncodedPacketLoader`'s; this type keeps the demux, its seeks and the Ogg timestamp rules, and
+/// adapts the loader's blocking read to the asynchronous readers: a read that can be served returns at once; a read
+/// that must wait is admitted (its slot reserved) in the same critical section, then waits on the lease's own queue.
 final class FFmpegPacketProducer: Sendable {
-    enum Failure: Error { case concurrentRead, invalidPosition }
+    enum Failure: Error { case invalidPosition }
+    fileprivate typealias Loader = EncodedPacketLoader<FFmpegEncodedPacket>
     let configuration: FFmpegStreamConfiguration
     let sourceFailure: PCMSourceFailure
     let bufferState: PCMBufferState
-    private let worker: Worker
+    private let loader: Loader
+    /// Kept for the failure check after the load has ended: a source that fails while its cached packets are still
+    /// being read must stop those reads (the loader releases its own reference when the load exits).
+    private let input: (any MediaByteInput)?
+    private let sourceID = UUID()
+    /// Waiting reads that use no lease (`next()`) block here.
+    private let readQueue = DispatchQueue(label: "AntennaPod.FFmpegPacketRead")
     struct Snapshot: Sendable {
         let sourceID: UUID
         let unread, retained: Int
@@ -20,6 +30,11 @@ final class FFmpegPacketProducer: Sendable {
         let speed: Float
         let reading, waitingForBudget, waitingConsumer, ended, cancelled, exited: Bool
     }
+#if NTP_TEST_SEAMS
+    /// Host tests hold an asynchronous read between its admission (its slot reserved) and its blocking wait, to check
+    /// the transition. Runs outside the loader's lock; nil (production) adds nothing.
+    @TaskLocal static var admissionGate: (@Sendable () async -> Void)? = nil
+#endif
 
     static func open(url: URL? = nil, input: (any MediaByteInput)? = nil,
                      startMicroseconds: Int64 = 0, timing: FFmpegAudioReader.Timing = .media3,
@@ -28,23 +43,32 @@ final class FFmpegPacketProducer: Sendable {
                      targetBytes: Int64 = PlaybackLoadControl.audioTargetBytes) async throws -> FFmpegPacketProducer {
         guard targetBytes > 0, startMicroseconds >= 0 else { throw PlaybackLoadControl.Failure.invalidInput }
         try Task.checkCancellation()
-        let worker = Worker(url: url, input: input, targetBytes: targetBytes, start: startMicroseconds,
-            timing: timing, useContainerDuration: useContainerDuration, sourceSeekable: sourceSeekable,
+        let state = Demuxing(url: url, start: startMicroseconds, timing: timing, useContainerDuration: useContainerDuration,
             sourceDurationMicroseconds: sourceDurationMicroseconds, sourceSeekPoint: sourceSeekPoint)
-        worker.start()
+        // The input may be a lease over a shared cache. Retiring this producer
+        // must never finish the source signal observed by a later generation.
+        let loader = Loader(input: input, targetBytes: targetBytes, positionMicroseconds: startMicroseconds, durationMicroseconds: nil,
+            sourceSeekable: sourceSeekable, estimatesDurationAtEnd: timing == .media3)
+        loader.start(label: "AntennaPod.FFmpegDemuxProducer", state: state) { state, loading in try state.produce(loading) }
         do {
             let configuration = try await withTaskCancellationHandler {
-                try await worker.prepare()
-            } onCancel: { worker.cancel() }
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FFmpegStreamConfiguration?, any Error>) in
+                    DispatchQueue(label: "AntennaPod.FFmpegDemuxPreparation").async {
+                        continuation.resume(with: Result { try loader.awaitPrepared(nil) { state.configuration } })
+                    }
+                }
+            } onCancel: { loader.stop() }
+            guard let configuration else { throw FFmpegAudioReader.Failure.invalidFormat }
             try Task.checkCancellation()
-            return FFmpegPacketProducer(worker: worker, configuration: configuration)
-        } catch { worker.cancel(); await worker.waitForExit(); throw error }
+            return FFmpegPacketProducer(loader: loader, input: input, configuration: configuration)
+        } catch { loader.stop(); await loader.waitForExit(); throw error }
     }
 
-    private init(worker: Worker, configuration: FFmpegStreamConfiguration) {
-        self.worker = worker; self.configuration = configuration; sourceFailure = worker.sourceFailure; bufferState = worker.bufferState
+    private init(loader: Loader, input: (any MediaByteInput)?, configuration: FFmpegStreamConfiguration) {
+        self.loader = loader; self.input = input; self.configuration = configuration
+        sourceFailure = loader.sourceFailure; bufferState = loader.bufferState
     }
-    deinit { worker.cancel() }
+    deinit { loader.stop() }
 
     func makeReadLease() -> ReadLease { ReadLease(owner: self) }
 
@@ -54,287 +78,108 @@ final class FFmpegPacketProducer: Sendable {
         let configuration: FFmpegStreamConfiguration
         let sourceFailure: PCMSourceFailure
         let bufferState: PCMBufferState
-        private let worker: Worker
-        private let cancellation = ReadCancellation()
+        private let loader: Loader
+        private let lease: Loader.Lease
+        private let input: (any MediaByteInput)?
+        /// This lease's waiting read blocks here, never on the loader's queue or the reader's executor.
+        private let queue = DispatchQueue(label: "AntennaPod.FFmpegReadLease")
         fileprivate init(owner: FFmpegPacketProducer) {
-            worker = owner.worker; configuration = owner.configuration
-            sourceFailure = owner.sourceFailure; bufferState = owner.bufferState
+            loader = owner.loader; lease = owner.loader.makeLease(); configuration = owner.configuration
+            sourceFailure = owner.sourceFailure; bufferState = owner.bufferState; input = owner.input
         }
         deinit { cancel() }
-        func cancel() { cancellation.cancel(); worker.cancelRead(cancellation) }
-        func checkFailure() throws {
-            if cancellation.cancelled { throw CancellationError() }
-            try worker.checkFailure()
-        }
+        func cancel() { lease.cancel() }
+        func checkFailure() throws { try loader.checkFailure(lease, source: input) }
         func next() async throws -> FFmpegEncodedPacket? {
             try Task.checkCancellation()
             try checkFailure()
+            let loader = loader, lease = lease, queue = queue
             let packet = try await withTaskCancellationHandler {
-                try await worker.next(cancellation: cancellation)
-            } onCancel: { self.cancel() }
+                try await FFmpegPacketProducer.read(loader, lease, on: queue)
+            } onCancel: { lease.cancel() }
             try Task.checkCancellation()
             try checkFailure()
             return packet
         }
         func seekWithinBuffer(to positionMicroseconds: Int64) throws -> Bool {
             try checkFailure()
-            return try worker.seekWithinBuffer(to: positionMicroseconds, cancellation: cancellation)
+            guard positionMicroseconds >= 0 else { throw Failure.invalidPosition }
+            // Opus and Vorbis use the previous-keyframe mode, not the all-sync
+            // audio mode.
+            return try loader.seek(to: positionMicroseconds, by: lease, dependency: nil)
         }
         func updatePlayback(positionMicroseconds: Int64, speed: Float) throws {
             try checkFailure()
-            try worker.updatePlayback(positionMicroseconds: positionMicroseconds, speed: speed, cancellation: cancellation)
+            guard positionMicroseconds >= 0, speed.isFinite, speed > 0 else { throw Failure.invalidPosition }
+            try loader.updatePlayback(positionMicroseconds: positionMicroseconds, speed: speed, by: lease)
         }
-    }
-
-    private final class ReadCancellation: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = false
-        var cancelled: Bool { lock.withLock { value } }
-        func cancel() { lock.withLock { value = true } }
     }
 
     func next() async throws -> FFmpegEncodedPacket? {
         try Task.checkCancellation()
-        let packet = try await withTaskCancellationHandler { try await worker.next() } onCancel: { worker.cancel() }
+        let loader = loader, queue = readQueue
+        let packet = try await withTaskCancellationHandler {
+            try await Self.read(loader, nil, on: queue)
+        } onCancel: { loader.stop() }
         try Task.checkCancellation()
-        try worker.checkFailure()
+        try loader.checkFailure(nil, source: input)
         return packet
     }
     func updatePlayback(positionMicroseconds: Int64, speed: Float) throws {
-        try worker.updatePlayback(positionMicroseconds: positionMicroseconds, speed: speed)
+        guard positionMicroseconds >= 0, speed.isFinite, speed > 0 else { throw Failure.invalidPosition }
+        try loader.updatePlayback(positionMicroseconds: positionMicroseconds, speed: speed)
     }
-    func snapshot() -> Snapshot { worker.snapshot() }
-    func stop() { worker.cancel() }
-    func cancel() async { worker.cancel(); await worker.waitForExit() }
+    func snapshot() -> Snapshot {
+        loader.snapshot { core in
+            Snapshot(sourceID: sourceID, unread: core.unread, retained: core.retained, firstIndex: core.firstIndex,
+                readIndex: core.readIndex, writeIndex: core.writeIndex, startTimeMicroseconds: core.startTimeMicroseconds,
+                allocatedBytes: core.allocatedBytes, bufferedThroughMicroseconds: core.largestQueuedMicroseconds,
+                playbackPositionMicroseconds: core.positionMicroseconds, speed: core.speed, reading: core.reading,
+                waitingForBudget: core.waitingForBudget, waitingConsumer: core.waitingConsumer,
+                ended: core.ended, cancelled: core.cancelled, exited: core.exited)
+        }
+    }
+    func stop() { loader.stop() }
+    func cancel() async { loader.stop(); await loader.waitForExit() }
 
-    /// The condition protects queue/control/continuations. Only run() accesses the native
-    /// demux context, which is destroyed there after the final native read returns.
-    private final class Worker: @unchecked Sendable {
-        private let sourceID = UUID()
-        let sourceFailure: PCMSourceFailure
-        let bufferState: PCMBufferState
-        private let condition = NSCondition()
-        private let execution = DispatchQueue(label: "AntennaPod.FFmpegDemuxProducer")
+    /// The asynchronous read: admission in one critical section, inline (a packet, the end or an error returns at
+    /// once, and a second read is rejected before anything is dispatched); only a reserved read hops to `queue` to
+    /// wait. The caller's cancellation handler retires the reservation, which ends the wait without consuming.
+    private static func read(_ loader: Loader, _ lease: Loader.Lease?, on queue: DispatchQueue) async throws -> FFmpegEncodedPacket? {
+        switch try loader.admit(lease, { first, _ in first }) {
+        case .served(let packet): return packet
+        case .reserved(let token):
+#if NTP_TEST_SEAMS
+            if let gate = admissionGate { await gate() }
+#endif
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FFmpegEncodedPacket?, any Error>) in
+                queue.async { continuation.resume(with: Result { try loader.wait(token, lease) { first, _ in first } }) }
+            }
+        }
+    }
+
+    /// The demux's loading state. Only the parse loop touches the native demux context, which is destroyed there
+    /// after the final native read returns. It holds no reference to the producer.
+    fileprivate final class Demuxing: @unchecked Sendable {
+        typealias Loading = Loader.Loading
         private let url: URL?
-        private let input: (any MediaByteInput)?
-        private let targetBytes: Int64
         private let initialPosition: Int64
         private let timing: FFmpegAudioReader.Timing
         private let useContainerDuration: Bool
-        private let sourceSeekable: Bool?
         private let initialSourceDuration: Int64?
         private let sourceSeekPoint: MatroskaTimeline.SeekPoint?
-        private var queue = EncodedAudioQueue<FFmpegEncodedPacket>()
-        private var configuration: FFmpegStreamConfiguration?
-        private var preparation: CheckedContinuation<FFmpegStreamConfiguration, any Error>?
-        private struct ReadRequest {
-            let continuation: CheckedContinuation<FFmpegEncodedPacket?, any Error>
-            let cancellation: ReadCancellation?
-            func resume(returning packet: FFmpegEncodedPacket?) {
-                if cancellation?.cancelled == true { continuation.resume(throwing: CancellationError()) }
-                else { continuation.resume(returning: packet) }
-            }
-            func resume(throwing error: any Error) { continuation.resume(throwing: error) }
-        }
-        private var pendingRead: ReadRequest?
-        private var exitWaiters: [CheckedContinuation<Void, Never>] = []
-        private var failureObserver: Task<Void, Never>?
-        private var retryObserver: Task<Void, Never>?
-        private var error: (any Error)?
-        private var cancelled = false, ended = false, exited = false, reading = false, waiting = false
-        private var checkBudget = true
-        private var playbackPosition: Int64 = 0
-        private var speed: Float = 1
-        private var durationMicroseconds: Int64?
+        /// Under the loader's lock.
+        fileprivate private(set) var configuration: FFmpegStreamConfiguration?
 
-        init(url: URL?, input: (any MediaByteInput)?, targetBytes: Int64,
-             start: Int64, timing: FFmpegAudioReader.Timing, useContainerDuration: Bool, sourceSeekable: Bool?, sourceDurationMicroseconds: Int64?,
-             sourceSeekPoint: MatroskaTimeline.SeekPoint?) {
-            self.url = url; self.input = input; self.targetBytes = targetBytes
-            self.initialPosition = start; self.timing = timing; playbackPosition = start
-            self.useContainerDuration = useContainerDuration
-            self.sourceSeekable = sourceSeekable
-            initialSourceDuration = sourceDurationMicroseconds
-            self.sourceSeekPoint = sourceSeekPoint
-            // The input may be a lease over a shared cache. Retiring this producer
-            // must never finish the source signal observed by a later generation.
-            sourceFailure = PCMSourceFailure()
-            bufferState = PCMBufferState(sourceRetry: input?.sourceRetry)
+        init(url: URL?, start: Int64, timing: FFmpegAudioReader.Timing, useContainerDuration: Bool,
+             sourceDurationMicroseconds: Int64?, sourceSeekPoint: MatroskaTimeline.SeekPoint?) {
+            self.url = url; initialPosition = start; self.timing = timing; self.useContainerDuration = useContainerDuration
+            initialSourceDuration = sourceDurationMicroseconds; self.sourceSeekPoint = sourceSeekPoint
         }
-        func start() {
-            if let retry = input?.sourceRetry {
-                let changes = retry.events()
-                retryObserver = Task { [weak self] in
-                    for await _ in changes {
-                        guard !Task.isCancelled else { return }
-                        self?.retryChanged()
-                    }
-                }
-            }
-            if let failure = input?.sourceFailure {
-                let events = failure.events()
-                failureObserver = Task { [weak self] in
-                    for await error in events {
-                        guard !Task.isCancelled else { return }
-                        self?.fail(error)
-                    }
-                }
-            }
-            execution.async { self.run() }
-        }
-        func prepare() async throws -> FFmpegStreamConfiguration {
-            try await withCheckedThrowingContinuation { continuation in
-                condition.lock()
-                let result: Result<FFmpegStreamConfiguration, any Error>?
-                if let error { result = .failure(error) }
-                else if cancelled { result = .failure(CancellationError()) }
-                else if let configuration { result = .success(configuration) }
-                else { preparation = continuation; result = nil }
-                condition.unlock()
-                if let result { continuation.resume(with: result) }
-            }
-        }
-        func next(cancellation: ReadCancellation? = nil) async throws -> FFmpegEncodedPacket? {
-            try await withCheckedThrowingContinuation { continuation in
-                condition.lock()
-                let result: Result<FFmpegEncodedPacket?, any Error>?
-                if cancellation?.cancelled == true { result = .failure(CancellationError()) }
-                else if let error { result = .failure(error) }
-                else if cancelled { result = .failure(CancellationError()) }
-                else if pendingRead != nil { result = .failure(Failure.concurrentRead) }
-                else if let packet = queue.next()?.packet { result = .success(packet) }
-                else if ended { result = .success(nil) }
-                else {
-                    pendingRead = ReadRequest(continuation: continuation, cancellation: cancellation); result = nil
-                    // Wake a loader held by the budget: a starving reader can release it.
-                    condition.broadcast()
-                }
-                publishBufferState()
-                condition.unlock()
-                if let result { continuation.resume(with: result) }
-            }
-        }
-        func cancelRead(_ cancellation: ReadCancellation) {
-            condition.lock()
-            let pending = pendingRead?.cancellation === cancellation ? pendingRead : nil
-            if pending != nil { pendingRead = nil }
-            condition.unlock()
-            pending?.resume(throwing: CancellationError())
-        }
-        func seekWithinBuffer(to position: Int64, cancellation: ReadCancellation) throws -> Bool {
-            guard position >= 0 else { throw Failure.invalidPosition }
-            condition.lock(); defer { condition.unlock() }
-            if cancellation.cancelled { throw CancellationError() }
-            if let error { throw error }
-            if cancelled { throw CancellationError() }
-            guard pendingRead == nil else { throw Failure.concurrentRead }
-            // The current codec boundary handles Opus/Vorbis. Both use the
-            // original previous-keyframe mode, not the all-sync audio mode.
-            let found = queue.seek(to: position, allowTimeBeyondBuffer: ended)
-            if found {
-                playbackPosition = position
-                checkBudget = true
-                publishBufferState()
-                condition.broadcast()
-            }
-            return found
-        }
-        func updatePlayback(positionMicroseconds: Int64, speed: Float, cancellation: ReadCancellation? = nil) throws {
-            guard positionMicroseconds >= 0, speed.isFinite, speed > 0 else { throw Failure.invalidPosition }
-            condition.lock(); defer { condition.unlock() }
-            if cancellation?.cancelled == true { throw CancellationError() }
-            if let error { throw error }
-            if cancelled { throw CancellationError() }
-            playbackPosition = positionMicroseconds; self.speed = speed
-            queue.retainBackBuffer(at: positionMicroseconds)
-            publishBufferState()
-            checkBudget = true
-            condition.broadcast()
-        }
-        func checkFailure() throws {
-            // Forwarding an AsyncStream error can be scheduled after this consumer.
-            // Validate the input synchronously before exposing an already-queued packet.
-            do { try input?.checkFailure() } catch { fail(error) }
-            condition.lock(); defer { condition.unlock() }
-            if let error { throw error }
-            if cancelled { throw CancellationError() }
-        }
-        func snapshot() -> Snapshot {
-            condition.lock(); defer { condition.unlock() }
-            return Snapshot(sourceID: sourceID, unread: queue.unreadCount, retained: queue.retainedCount,
-                firstIndex: queue.firstIndex, readIndex: queue.readIndex, writeIndex: queue.writeIndex,
-                startTimeMicroseconds: queue.startTimeMicroseconds,
-                allocatedBytes: queue.allocatedBytes,
-                bufferedThroughMicroseconds: queue.largestQueuedTimestampMicroseconds,
-                playbackPositionMicroseconds: playbackPosition, speed: speed,
-                reading: reading, waitingForBudget: waiting, waitingConsumer: pendingRead != nil,
-                ended: ended, cancelled: cancelled, exited: exited)
-        }
-        func cancel() {
-            condition.lock()
-            guard !cancelled else { condition.unlock(); return }
-            cancelled = true
-            bufferState.finish()
-            queue.reset()
-            let preparation = self.preparation, pendingRead = self.pendingRead
-            self.preparation = nil; self.pendingRead = nil
-            let observer = failureObserver; failureObserver = nil
-            condition.broadcast(); condition.unlock()
-            observer?.cancel()
-            retryObserver?.cancel()
-            input?.cancel()
-            sourceFailure.finish()
-            preparation?.resume(throwing: CancellationError())
-            pendingRead?.resume(throwing: CancellationError())
-        }
-        func waitForExit() async {
-            await withCheckedContinuation { continuation in
-                condition.lock()
-                if exited { condition.unlock(); continuation.resume() }
-                else { exitWaiters.append(continuation); condition.unlock() }
-            }
-        }
-        private func fail(_ error: any Error) {
-            condition.lock()
-            guard self.error == nil, !cancelled else { condition.unlock(); return }
-            self.error = error
-            bufferState.finish()
-            queue.reset()
-            let preparation = self.preparation, pendingRead = self.pendingRead
-            self.preparation = nil; self.pendingRead = nil
-            condition.broadcast(); condition.unlock()
-            sourceFailure.fail(error)
-            retryObserver?.cancel()
-            input?.cancel()
-            preparation?.resume(throwing: error)
-            pendingRead?.resume(throwing: error)
-        }
-        /// Called with condition held, so control and demux updates publish in order.
-        /// Buffer notifications are bounded and cannot execute arbitrary observer code here.
-        private func publishBufferState() {
-            bufferState.update(.init(bufferedThroughMicroseconds: queue.largestQueuedTimestampMicroseconds,
-                allocatedBytes: queue.allocatedBytes, targetBytes: targetBytes,
-                isLoading: !waiting && !ended, isFinalBuffered: ended,
-                isWaitingForSamples: pendingRead != nil,
-                isWaitingForSource: pendingRead != nil && input?.isWaitingForData == true,
-                isUsable: !cancelled && error == nil, durationMicroseconds: durationMicroseconds,
-                sourceSeekable: sourceSeekable))
-        }
-        private func retryChanged() {
-            condition.lock(); defer { condition.unlock() }
-            guard !cancelled, error == nil else { return }
-            publishBufferState(); bufferState.notifySourceRetryChange()
-        }
-        private func run() {
+
+        func produce(_ loading: Loading) throws {
             // Local ownership guarantees that even cancellation never frees a format in use.
-            do { try produce() } catch { fail(error) }
-            condition.lock()
-            reading = false; waiting = false; exited = true
-            let waiters = exitWaiters; exitWaiters.removeAll()
-            condition.unlock()
-            for waiter in waiters { waiter.resume() }
-        }
-        private func produce() throws {
+            let input = loading.input
             if initialPosition > 0 { input?.prepareForSeek() }
             let demux = try FFmpegDemuxContext(url: url, byteInput: input)
             guard let descriptor = demux.configuration else { throw FFmpegAudioReader.Failure.invalidFormat }
@@ -349,104 +194,59 @@ final class FFmpegPacketProducer: Sendable {
                 if sourceTime > 0 {
                     let timestamp = av_rescale_q_rnd(sourceTime, AVRational(num: 1, den: 1_000_000), descriptor.timeBase, AV_ROUND_DOWN)
                     guard timestamp >= 0 else { throw FFmpegAudioReader.Failure.invalidSeek }
+                    // Opus and Vorbis timestamps are their granules (less Opus's pre-skip). Start FFmpeg's search from
+                    // the page Media3's seeker finds: without range support a step back across the file is a request
+                    // that reads from the beginning again.
+                    if descriptor.containerName == "ogg", [AV_CODEC_ID_OPUS, AV_CODEC_ID_VORBIS].contains(descriptor.codecID),
+                       let input, input.supportsRandomAccess,
+                       let bracket = try OggSeekBracket.lowerBound(input: input, target: timestamp) {
+                        demux.addSeekBracket(position: bracket.position, timestamp: bracket.timestamp, target: timestamp)
+                    }
                     try demux.seekBackward(to: timestamp)
                 }
             }
-            condition.lock()
-            guard !cancelled, error == nil else { condition.unlock(); return }
-            configuration = descriptor
-            durationMicroseconds = useContainerDuration ? descriptor.durationMicroseconds : initialSourceDuration
-            publishBufferState()
-            let preparation = self.preparation; self.preparation = nil
-            condition.unlock()
-            preparation?.resume(returning: descriptor)
-            var checkPosition = demux.inputPosition ?? 0
+            guard !loading.isStopped else { return }
+            loading.update { facts in
+                configuration = descriptor
+                facts.durationMicroseconds = useContainerDuration ? descriptor.durationMicroseconds : initialSourceDuration
+            }
+            loading.setLoadCheckOrigin(demux.inputPosition ?? 0)
             var firstPacket = true
             while true {
-                condition.lock()
-                while !cancelled && error == nil && checkBudget {
-                    do {
-                        if try queue.shouldContinueLoadingPreparedAudio(at: playbackPosition, speed: speed, targetBytes: targetBytes) {
-                            checkBudget = false; waiting = false; publishBufferState(); break
-                        }
-                    } catch { condition.unlock(); throw error }
-                    // The half-second safeguard measures from the heard position, but decoded audio
-                    // not yet heard (decoder, speed processing and output packet assembly) can itself
-                    // exceed half a second: large output packets, low sample rates or high speed.
-                    // If the reader has consumed every loaded sample and is waiting, playback can
-                    // only advance with more input, so waiting for playback progress would stall it
-                    // permanently. Load on demand, one packet per waiting read, keeping the budget
-                    // check for the next decision.
-                    if pendingRead != nil && queue.unreadCount == 0 {
-                        waiting = false; publishBufferState(); break
-                    }
-                    waiting = true
-                    publishBufferState()
-                    condition.wait()
-                    waiting = false
-                }
-                guard !cancelled, error == nil else { condition.unlock(); return }
-                reading = true
-                condition.unlock()
+                guard try loading.awaitBudget() else { return }
+                loading.setReading(true)
                 let packet = try demux.next()
                 let inputPosition = demux.inputPosition
-                condition.lock()
-                reading = false
-                guard !cancelled, error == nil else { condition.unlock(); return }
-                let pendingRead = self.pendingRead
-                if let packet {
-                    var timestamp = packet.presentationTimestamp
-                    if timing == .media3, descriptor.codecID == AV_CODEC_ID_OPUS, descriptor.sampleRate > 0 {
-                        timestamp = Int64(clamping: Int128(timestamp) + Int128(av_rescale_q(Int64(descriptor.initialPadding),
-                            AVRational(num: 1, den: descriptor.sampleRate), descriptor.timeBase)))
-                    }
-                    var time = av_rescale_q(timestamp, descriptor.timeBase, AVRational(num: 1, den: 1_000_000))
-                    if firstPacket, initialPosition == 0, timing == .media3,
-                       descriptor.codecID == AV_CODEC_ID_VORBIS, descriptor.containerName == "ogg", time < 0 {
-                        // StreamReader starts currentGranule at zero; VorbisReader's
-                        // first audio packet contributes zero granules. Keep this
-                        // overlap/preroll packet at queue time zero so an exact-zero
-                        // seek selects it before the next packet at the same time.
-                        // Native packet timestamps/data remain intact for decoding.
-                        time = 0
-                    }
-                    firstPacket = false
-                    do { try queue.append(packet, encodedByteCount: packet.encodedByteCount,
-                        timestampMicroseconds: time, isKeyframe: packet.isKeyframe) }
-                    catch { condition.unlock(); throw error }
-                    // A byte-coordinate identity survives parser recreation and cached
-                    // packet replay. Do not clear a retry merely by re-reading old PCM.
-                    let identity = packet.bytePosition >= 0 ? packet.bytePosition : inputPosition
-                    if let identity, identity >= 0 {
-                        input?.sourceRetry?.recordSamples(1, durationKnown: durationMicroseconds != nil,
-                            extractedThrough: identity == Int64.max ? identity : identity + 1)
-                    }
-                    self.pendingRead = nil
-                    // Cancellation marks the scope before acquiring this condition.
-                    // Do not consume a packet for a read already known to be retired.
-                    let canDeliver = pendingRead != nil && pendingRead?.cancellation?.cancelled != true
-                    let delivery = canDeliver ? queue.next()?.packet : nil
-                    publishBufferState()
-                    // Media3 requests another load decision after >1 MiB of extractor input.
-                    if let inputPosition, Int128(inputPosition) > Int128(checkPosition) + 1_048_576 {
-                        checkPosition = inputPosition; checkBudget = true
-                    }
-                    condition.unlock()
-                    pendingRead?.resume(returning: delivery)
-                } else {
-                    ended = true; self.pendingRead = nil
-                    if durationMicroseconds == nil, timing == .media3 {
-                        // ProgressiveMediaPeriod.onLoadCompleted: unknown duration is
-                        // resolved only at EOF, with the original 10-ms final-sample estimate.
-                        durationMicroseconds = queue.largestQueuedTimestampMicroseconds.map {
-                            Int64(clamping: Int128($0) + 10_000)
-                        } ?? 0
-                    }
-                    publishBufferState()
-                    condition.unlock()
-                    pendingRead?.resume(returning: nil)
+                loading.setReading(false)
+                guard let packet else {
+                    _ = try loading.enqueue { _, report in report.ended = true }
                     return
                 }
+                var timestamp = packet.presentationTimestamp
+                if timing == .media3, descriptor.codecID == AV_CODEC_ID_OPUS, descriptor.sampleRate > 0 {
+                    timestamp = Int64(clamping: Int128(timestamp) + Int128(av_rescale_q(Int64(descriptor.initialPadding),
+                        AVRational(num: 1, den: descriptor.sampleRate), descriptor.timeBase)))
+                }
+                var time = av_rescale_q(timestamp, descriptor.timeBase, AVRational(num: 1, den: 1_000_000))
+                if firstPacket, initialPosition == 0, timing == .media3,
+                   descriptor.codecID == AV_CODEC_ID_VORBIS, descriptor.containerName == "ogg", time < 0 {
+                    // StreamReader starts currentGranule at zero; VorbisReader's
+                    // first audio packet contributes zero granules. Keep this
+                    // overlap/preroll packet at queue time zero so an exact-zero
+                    // seek selects it before the next packet at the same time.
+                    // Native packet timestamps/data remain intact for decoding.
+                    time = 0
+                }
+                firstPacket = false
+                // A byte-coordinate identity survives parser recreation and cached
+                // packet replay. Do not clear a retry merely by re-reading old PCM.
+                let identity = packet.bytePosition >= 0 ? packet.bytePosition : inputPosition
+                guard try loading.enqueue({ append, report in
+                    try append(packet, packet.encodedByteCount, time, packet.isKeyframe)
+                    if let identity, identity >= 0 { report.extractedThrough = identity == Int64.max ? identity : identity + 1 }
+                    else { report.recordsProgress = false }
+                    report.inputPosition = inputPosition
+                }) else { return }
             }
         }
     }

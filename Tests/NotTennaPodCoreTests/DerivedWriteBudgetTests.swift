@@ -2,10 +2,9 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-/// What derived data costs each write (schema 21): key rows and counts rows written, index operations (the column groups'
-/// SET lists, counted by EXPLAIN), and the details generation. A position-only save writes one key row with no index
-/// operation and no counts row; a real listening checkpoint maintains only the history and last-played indexes it
-/// changes; bulk paths stay within one key row per episode and one counts row per feed.
+/// What derived data costs each write (schema 21, narrowed by schema 23): key rows written, index operations (the column
+/// groups' SET lists, counted by EXPLAIN), and the details generation. A position-only save writes no key row; a real
+/// listening checkpoint maintains only the history-entry index; bulk paths stay within one key row per episode.
 @Suite(.serialized) struct DerivedWriteBudgetTests {
     /// The log of derived writes on the store's own connection (TEMP triggers, this connection only).
     struct Log: Equatable, CustomStringConvertible {
@@ -13,25 +12,23 @@ import Testing
         /// Updated key rows by the set of indexes their statement maintained.
         var keyUpdates: [String] = []
         var keyRows: Set<Int64> = []
-        var countWrites = 0
-        var countRows: Set<Int64> = []
         var sequenceWrites = 0
         var detailsBumps = 0
         /// Rows the log itself wrote (they count in `total_changes()` too).
         var entries = 0
-        /// Derived rows written: key inserts, deletes and updates, and counts writes.
-        var derivedWrites: Int { keyInserts + keyDeletes + keyUpdates.count + countWrites }
+        /// Derived rows written: key inserts, deletes and updates.
+        var derivedWrites: Int { keyInserts + keyDeletes + keyUpdates.count }
         /// Index operations (an IdxDelete and an IdxInsert per maintained index of each updated row, an IdxInsert or
         /// IdxDelete per index of each inserted or deleted row).
         var indexOperations = 0
         var description: String {
             let updates = Dictionary(keyUpdates.map { ($0, 1) }, uniquingKeysWith: +).sorted { $0.key < $1.key }.map { "\($0.key) ×\($0.value)" }
-            return "inserts \(keyInserts), deletes \(keyDeletes), updates [\(updates.joined(separator: ", "))], key rows \(keyRows.count), counts writes \(countWrites) rows \(countRows.count), index operations \(indexOperations), sequence \(sequenceWrites), details \(detailsBumps)"
+            return "inserts \(keyInserts), deletes \(keyDeletes), updates [\(updates.joined(separator: ", "))], key rows \(keyRows.count), index operations \(indexOperations), sequence \(sequenceWrites), details \(detailsBumps)"
         }
     }
 
     static let groupColumns: [String: [String]] = Dictionary(uniqueKeysWithValues: LibrarySchema21.columnGroups.map { ($0.name, $0.columns) }
-        + [("metadata+", ["feed_id", "pub_ref", "pub_ms", "has_media", "duration", "feed_eligible"]), ("hidden", ["hidden"]), ("eligible", ["feed_eligible"])])
+        + [("hidden", ["hidden"])])
 
     /// The indexes an UPDATE setting `columns` maintains, from SQLite's own program (EXPLAIN).
     static func maintainedIndexes(_ database: LibrarySQLite, _ columns: [String]) throws -> [String] {
@@ -49,9 +46,6 @@ import Testing
             var statements = [
                 "CREATE TEMP TRIGGER IF NOT EXISTS log_key_insert AFTER INSERT ON main.episode_list_keys BEGIN INSERT INTO temp.derived_log VALUES ('key_insert', NEW.id, NULL, NULL); END",
                 "CREATE TEMP TRIGGER IF NOT EXISTS log_key_delete AFTER DELETE ON main.episode_list_keys BEGIN INSERT INTO temp.derived_log VALUES ('key_delete', OLD.id, NULL, NULL); END",
-                "CREATE TEMP TRIGGER IF NOT EXISTS log_counts_insert AFTER INSERT ON main.feed_list_counts BEGIN INSERT INTO temp.derived_log VALUES ('counts', NEW.feed_id, NULL, NULL); END",
-                "CREATE TEMP TRIGGER IF NOT EXISTS log_counts_update AFTER UPDATE ON main.feed_list_counts BEGIN INSERT INTO temp.derived_log VALUES ('counts', NEW.feed_id, NULL, NULL); END",
-                "CREATE TEMP TRIGGER IF NOT EXISTS log_counts_delete AFTER DELETE ON main.feed_list_counts BEGIN INSERT INTO temp.derived_log VALUES ('counts', OLD.feed_id, NULL, NULL); END",
                 "CREATE TEMP TRIGGER IF NOT EXISTS log_sequence AFTER UPDATE ON main.library_change_sequence BEGIN INSERT INTO temp.derived_log VALUES ('sequence', NEW.id, NULL, NULL); END",
                 "CREATE TEMP TRIGGER IF NOT EXISTS log_details AFTER UPDATE OF details_generation ON main.feed_changes WHEN OLD.details_generation IS NOT NEW.details_generation BEGIN INSERT INTO temp.derived_log VALUES ('details', NEW.feed_id, NULL, NULL); END",
             ]
@@ -82,7 +76,6 @@ import Testing
                     else { updates.append((id, image, [row[2].text ?? ""])) }
                 case "key_insert": log.keyInserts += 1; log.keyRows.insert(id); log.indexOperations += Int(all)
                 case "key_delete": log.keyDeletes += 1; log.keyRows.insert(id); log.indexOperations += Int(all)
-                case "counts": log.countWrites += 1; log.countRows.insert(id)
                 case "sequence": log.sequenceWrites += 1
                 case "details": log.detailsBumps += 1
                 default: break
@@ -102,27 +95,28 @@ import Testing
         }
     }
 
-    /// Each column group's SET list maintains only its own indexes (EXPLAIN); the state, favorite and download indexes
-    /// are apart from the history ones.
+    /// Each column group's SET list maintains only the indexes its readers need (EXPLAIN):
+    /// none for the unindexed values, the downloads and NEW ones for the state, the history entries alone for the
+    /// history, the three lookups, and the NEW index alone for a parent change; the history entries (every listening
+    /// save) share none with another group.
     @Test func eachColumnGroupMaintainsOnlyItsOwnIndexes() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
         let maintained = try await store.withDatabaseForTesting { database in
             try Dictionary(uniqueKeysWithValues: Self.groupColumns.map { ($0.key, try Self.maintainedIndexes(database, $0.value)) })
         }
-        #expect(maintained["listening"] == [])
-        #expect(maintained["state"] == ["episode_list_keys_downloaded", "episode_list_keys_favorite", "episode_list_keys_inbox_date",
-                                        "episode_list_keys_inbox_duration", "episode_list_keys_new", "episode_list_keys_surprise"])
-        #expect(maintained["history"] == ["episode_list_keys_classics", "episode_list_keys_history", "episode_list_keys_history_any"])
-        #expect(maintained["lookup"] == ["episode_list_keys_file_name", "episode_list_keys_guid", "episode_list_keys_media_url"])
-        #expect(maintained["metadata+"]?.contains("episode_list_keys_by_feed") == true && maintained["metadata+"]?.contains("episode_list_keys_favorite") == false)
+        let counts = maintained.mapValues(\.count)
+        #expect(counts == ["unindexed": 0, "state": 2, "history": 1, "metadata": 1, "lookup": 3, "hidden": 0], "\(maintained)")
+        let others = Set(maintained.filter { $0.key != "history" }.values.flatMap { $0 })
+        #expect(Set(maintained["history"] ?? []).isDisjoint(with: others), "a listening save maintains no other group's index: \(maintained)")
+        #expect(maintained["history"] == ["episode_list_keys_history_any"] && maintained["metadata"] == ["episode_list_keys_new"], "\(maintained)")
         try await store.close()
     }
 
-    /// A position-only save writes one key row, no index and no counts row; a real listening checkpoint (position,
-    /// played time, last played and history) maintains only the three history indexes, writes no counts row and no
-    /// details generation. Each is a visible change, so the persisted order moves once for it (one row update per
-    /// visible commit, by the change capture).
+    /// A position-only save writes no key row and no index (no reader reads a position); a real listening checkpoint
+    /// (position, played time, last played and history) maintains only the history-entry index and writes no details
+    /// generation. Each is a visible change, so the persisted order moves once for it (one row update per visible commit,
+    /// by the change capture).
     @Test func aSaveWritesOneKeyRowAndOnlyTheIndexesItChanges() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("library.sqlite")
@@ -137,26 +131,26 @@ import Testing
         try await Self.install(store)
         try await store.updateEpisode(id: id) { $0.userState.positionMilliseconds = 2_000 }
         let positionOnly = try await Self.take(store)
-        #expect(positionOnly.keyRows == [id] && positionOnly.keyUpdates == ["listening"], "\(positionOnly)")
-        #expect(positionOnly.indexOperations == 0 && positionOnly.countWrites == 0 && positionOnly.detailsBumps == 0, "\(positionOnly)")
+        #expect(positionOnly.keyRows.isEmpty && positionOnly.keyUpdates.isEmpty, "\(positionOnly)")
+        #expect(positionOnly.indexOperations == 0 && positionOnly.detailsBumps == 0, "\(positionOnly)")
         #expect(positionOnly.sequenceWrites == 1, "the order moves once: \(positionOnly)")
         _ = try await store.recordPlayback(sessionID: session.id, sample: .init(positionMilliseconds: 6_000, durationMilliseconds: 90_000, status: .playing),
                                            now: EpisodeListKeysTests.now.addingTimeInterval(5))
         let checkpoint = try await Self.take(store)
-        #expect(checkpoint.keyRows == [id] && Set(checkpoint.keyUpdates) == ["listening", "history"], "\(checkpoint)")
-        #expect(checkpoint.indexOperations == 6, "the history, history-entry and classics indexes only: \(checkpoint)")
-        #expect(checkpoint.countWrites == 0 && checkpoint.detailsBumps == 0 && checkpoint.sequenceWrites == 1, "\(checkpoint)")
-        // A duration correction (metadata) changes no counted value: no counts row.
+        #expect(checkpoint.keyRows == [id] && checkpoint.keyUpdates == ["history"], "\(checkpoint)")
+        #expect(checkpoint.indexOperations == 2, "the history-entry index only: \(checkpoint)")
+        #expect(checkpoint.detailsBumps == 0 && checkpoint.sequenceWrites == 1, "\(checkpoint)")
+        // A duration correction rewrites the metadata group alone, its one index (NEW by feed) with it.
         _ = try await store.recordPlayback(sessionID: session.id, sample: .init(positionMilliseconds: 7_000, durationMilliseconds: 91_000, status: .playing),
                                            now: EpisodeListKeysTests.now.addingTimeInterval(5))
         let correction = try await Self.take(store)
-        #expect(correction.keyUpdates.contains("metadata+") && correction.countWrites == 0, "\(correction)")
+        #expect(correction.keyUpdates.contains("metadata") && correction.keyRows == [id], "\(correction)")
         try EpisodeListKeysTests.expectExact(url, "saves")
         try await store.close()
     }
 
-    /// A 4,234-item refresh: unchanged writes no derived row; one new episode writes one key row and one counts row; every
-    /// description changed writes no key row and no index (descriptions are not derived), only the details generation.
+    /// A 4,234-item refresh: unchanged writes no derived row; one new episode writes one key row; every description changed
+    /// writes no key row and no index (descriptions are not derived), only the details generation.
     @Test func aLargeRefreshWritesOnlyWhatChanged() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("library.sqlite")
@@ -171,36 +165,36 @@ import Testing
         #expect(unchanged == Log(), "\(unchanged)")
         _ = try await store.applyRefresh(EpisodeListKeysTests.fetched(source, count: 4_235), feedID: feed.id, options: .init(now: EpisodeListKeysTests.now))
         let one = try await Self.take(store)
-        #expect(one.keyInserts == 1 && one.keyUpdates.isEmpty && one.countRows == [feed.id] && one.countWrites == 1, "\(one)")
+        #expect(one.keyInserts == 1 && one.keyUpdates.isEmpty && one.derivedWrites == 1, "\(one)")
         var described = EpisodeListKeysTests.fetched(source, count: 4_235)
         for index in described.feed.episodes.indices { described.feed.episodes[index].description = "Rewritten \(index)" }
         _ = try await store.applyRefresh(described, feedID: feed.id, options: .init(now: EpisodeListKeysTests.now))
         let notes = try await Self.take(store)
-        #expect(notes.keyRows.isEmpty && notes.indexOperations == 0 && notes.countWrites == 0, "\(notes)")
+        #expect(notes.keyRows.isEmpty && notes.indexOperations == 0 && notes.derivedWrites == 0, "\(notes)")
         #expect(notes.detailsBumps == 4_235, "each changed episode's details move the generation")
         try EpisodeListKeysTests.expectExact(url, "refreshes")
         try await store.close()
     }
 
-    /// A restore writes each key row once and each feed's counts row once (actual writes, not distinct rows).
-    @Test func aRestoreWritesOneKeyRowPerEpisodeAndOneCountsRowPerFeed() async throws {
+    /// A restore writes each key row once (actual writes, not distinct rows).
+    @Test func aRestoreWritesOneKeyRowPerEpisode() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let log = try await Self.restore(in: directory, episodes: 2_000, feeds: 40)
-        #expect(Self.writesOnce(log, episodes: 2_000, feeds: 40), "\(log)")
+        #expect(Self.writesOnce(log, episodes: 2_000), "\(log)")
     }
 
-    static func writesOnce(_ log: Log, episodes: Int, feeds: Int) -> Bool {
-        log.keyInserts == episodes && log.keyDeletes == 0 && log.keyUpdates.isEmpty && log.countWrites == feeds && log.countRows.count == feeds
+    static func writesOnce(_ log: Log, episodes: Int) -> Bool {
+        log.keyInserts == episodes && log.keyRows.count == episodes && log.keyDeletes == 0 && log.keyUpdates.isEmpty
     }
 
-    /// A trigger that writes each new counts row a second time: the restore's write gate catches it.
-    @Test func theRestoreGateCatchesARepeatedCountsWrite() async throws {
+    /// A trigger that writes each new key row a second time: the restore's write gate catches it.
+    @Test func theRestoreGateCatchesARepeatedKeyWrite() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let log = try await Self.restore(in: directory, episodes: 2_000, feeds: 40) { store in
-            try await store.withDatabaseForTesting { try $0.execute("CREATE TRIGGER derived_mutation_restore_counts AFTER INSERT ON feed_list_counts BEGIN UPDATE feed_list_counts SET total = total WHERE feed_id = NEW.feed_id; END") }
+            try await store.withDatabaseForTesting { try $0.execute("CREATE TRIGGER derived_mutation_restore_keys AFTER INSERT ON episode_list_keys BEGIN UPDATE episode_list_keys SET title = title WHERE id = NEW.id; END") }
         }
-        #expect(!Self.writesOnce(log, episodes: 2_000, feeds: 40), "\(log)")
-        print("MUTATION derived_mutation_restore_counts: \(log.countWrites) counts writes for 40 feeds")
+        #expect(!Self.writesOnce(log, episodes: 2_000), "\(log)")
+        print("MUTATION derived_mutation_restore_keys: \(log.keyUpdates.count) key updates for 2,000 inserted rows")
     }
 
     static func restore(in directory: URL, episodes: Int, feeds: Int,
@@ -222,10 +216,10 @@ import Testing
         return log
     }
 
-    /// Counts stay flat while the feed holds a growing hidden backlog: a favorite toggle on a visible episode and the
-    /// feed's counts read cost the same with 100, 1,000 and 3,000 staged hidden episodes.
-    @Test func countsStayFlatUnderAHiddenBacklog() async throws {
-        var writes: [Int64] = [], reads: [Int64] = []
+    /// A favorite toggle on a visible episode costs the same while its feed holds 100, 1,000 or 3,000 staged hidden
+    /// episodes.
+    @Test func aFavoriteToggleStaysFlatUnderAHiddenBacklog() async throws {
+        var writes: [Int64] = []
         for backlog in [100, 1_000, 3_000] {
             let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
             let url = directory.appendingPathComponent("library.sqlite")
@@ -245,19 +239,11 @@ import Testing
             let before = try await store.withDatabaseForTesting { $0.statementSteps }
             try await store.setFavorite(episodeID: id, favorite: true)
             writes.append(try await store.withDatabaseForTesting { $0.statementSteps } - before)
-            let readers = try await store.readers()
-            _ = try await readers.quick.counts(feeds: [feed.id])
-            let start = await readers.quick.metrics.statementSteps
-            let counts = try await readers.quick.counts(feeds: [feed.id])
-            reads.append(await readers.quick.metrics.statementSteps - start)
-            #expect(counts[feed.id]?.total == 50 && counts[feed.id]?.favorite == 1, "the backlog never counts")
             try EpisodeListKeysTests.expectExact(url, "backlog \(backlog)")
-            await store.closeReaders()
             try await store.close()
         }
         #expect(Double(writes[2]) <= 1.1 * Double(writes[0]) + 16, "favorite toggle VM steps \(writes)")
-        #expect(Double(reads[2]) <= 1.1 * Double(reads[0]) + 16, "counts read VM steps \(reads)")
-        print("DERIVED budget: favorite toggle steps \(writes), counts read steps \(reads) at hidden backlogs 100/1000/3000")
+        print("DERIVED budget: favorite toggle steps \(writes) at hidden backlogs 100/1000/3000")
     }
     /// A real listening checkpoint (`recordPlayback`) costs the same VM steps and pages in a library ten times larger.
     @Test func aListeningCheckpointIsFlatAcrossLibrarySizes() async throws {
@@ -293,10 +279,10 @@ import Testing
             _ = try await store.recordPlayback(sessionID: session.id, sample: .init(positionMilliseconds: Int32(second * 5_000), durationMilliseconds: duration, status: .playing),
                                                now: EpisodeListKeysTests.now.addingTimeInterval(Double(second * 5)))
         }
-        let before = try await store.withDatabaseForTesting { ($0.statementSteps, $0.pageLookups) }
+        let before = try await store.withDatabaseForTesting { ($0.statementSteps, $0.pagesFetched) }
         _ = try await store.recordPlayback(sessionID: session.id, sample: .init(positionMilliseconds: 15_000, durationMilliseconds: duration, status: .playing),
                                            now: EpisodeListKeysTests.now.addingTimeInterval(15))
-        let after = try await store.withDatabaseForTesting { ($0.statementSteps, $0.pageLookups) }
+        let after = try await store.withDatabaseForTesting { ($0.statementSteps, $0.pagesFetched) }
         try await store.close()
         return (after.0 - before.0, after.1 - before.1)
     }

@@ -220,6 +220,14 @@ struct SettingsRootViewTests {
                 "OkHttp 4.12.0 (redirect and retry rules)", "Roboto font",
             ])
             #expect(rows.first?.accessibilityValue == "GNU General Public License v3.0")
+            // Back from Licenses returns to About, with its rows, as the toolbar's Back does on Android.
+            try #require(find("toolbarBack", controller.view, as: UIControl.self)).sendActions(for: .touchUpInside)
+            controller.view.layoutIfNeeded()
+            #expect(find("screenTitle", controller.view, as: UILabel.self)?.text == "About")
+            #expect(all(controller.view, LicensesSettingsView.self).isEmpty)
+            let about = try #require(all(controller.view, AboutSettingsView.self).first)
+            #expect(find("about_licenses", about, as: UIControl.self) != nil)
+            #expect(find("aboutStatementTitle", about, as: UILabel.self)?.text == "NotTennaPod is not AntennaPod")
         }
     }
 }

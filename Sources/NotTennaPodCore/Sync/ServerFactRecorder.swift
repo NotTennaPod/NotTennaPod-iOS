@@ -88,10 +88,11 @@ extension FeedLibraryStore {
             episode = removal.episodeID
         }
         // A refused leave or finalization carries a history entry: it holds back history cuts (not a statistics reset).
-        let transitionsBlock = try s.intent != .statisticsReset && !refusedTransitions(episode: episode).isEmpty
-        guard try refusedSessions(episode: episode).isEmpty, !transitionsBlock else {
-            throw ServerRecordingError.cutBlockedByRefusedListening(intent: s.intent.name)
-        }
+        // Kept listening is this device's and covered by the cut; ended listening is gone with its episode.
+        let kinds = s.intent == .statisticsReset ? "('session')" : "('session', 'transition')"
+        let refused = try database.scalar("SELECT count(*) FROM ntp_refused WHERE disposition = 'refused' AND kind IN \(kinds) AND (? IS NULL OR local_episode = ?)",
+                                          [episode.map(LibrarySQLValue.integer) ?? .null, episode.map(LibrarySQLValue.integer) ?? .null])
+        guard refused == 0 else { throw ServerRecordingError.cutBlockedByRefusedListening(intent: s.intent.name) }
     }
 
     // MARK: - Changes
@@ -239,7 +240,7 @@ extension FeedLibraryStore {
             kind = "none"; value = ""
         }
         // The identity a refresh gave it (PROTOCOL §9.7: a reused GUID's later occurrence) and its own date or none.
-        let local = serverContext == nil ? nil : (try? database.rows("SELECT kind, value, publication_time FROM ntp_local_items WHERE local_id = ?",
+        let local = (try? database.rows("SELECT kind, value, publication_time FROM ntp_local_items WHERE local_id = ?",
                                                                       [.integer(episode.id)]))?.first
         if let local, let storedKind = local[0].text, let storedValue = local[1].text { kind = storedKind; value = storedValue }
         object["k"] = .string(kind); object["v"] = .string(value)
@@ -274,13 +275,12 @@ extension FeedLibraryStore {
         return id
     }
 
-    /// Whether a local episode is a provisional release of rotating enclosures (`ServerEpisodeIdentity.isProvisional`).
+    /// Whether a local episode is a provisional release of rotating enclosures (`ServerEpisodeIdentity.isProvisionalRelease`).
     func isProvisionalLocal(_ localID: Int64) throws -> Bool {
         guard let row = try database.rows("SELECT feed_id, kind, value, publication_time FROM ntp_local_items WHERE local_id = ?", [.integer(localID)]).first,
-              let feed = row[0].integer, let kind = row[1].text, kind == ContractIdentity.EpisodeKind.rssGUIDEnclosure.rawValue,
-              let value = row[2].text, let time = row[3].integer else { return false }
-        return try database.scalar("SELECT count(*) FROM ntp_local_items WHERE feed_id = ? AND kind = ? AND value = ? AND local_id != ? AND publication_time < ?",
-                                   [.integer(feed), .text(kind), .text(value), .integer(localID), .integer(time - ServerEpisodeIdentity.releaseWindow)]) > 0
+              let feed = row[0].integer, let kind = row[1].text, let value = row[2].text, let time = row[3].integer else { return false }
+        return try ServerEpisodeIdentity.isProvisionalRelease(database, feedID: feed, key: ServerEpisodeKey(kind: kind, value: value), localID: localID,
+                                                              publicationTime: time)
     }
 
     /// Whether a wire episode is mapped to another local episode than this one (a provisional release names its

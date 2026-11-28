@@ -112,7 +112,9 @@ import Testing
                 server.stop()
                 try await wait { next.sourceFailure?.error != nil }
                 let expected = try #require(input.sourceFailure?.error)
-                #expect((expected as? URLError)?.code == .networkConnectionLost)
+                // The server went away: the request waiting is lost, or the next one is refused (the Cues' request
+                // replaced the first transfer, as Media3's extractor seek opens a new request).
+                #expect((expected as? URLError).map { [URLError.Code.networkConnectionLost, .cannotConnectToHost].contains($0.code) } == true)
                 #expect((next.sourceFailure?.error as NSError?)?.isEqual(expected as NSError) == true)
                 do { _ = try await next.next(); Issue.record("Replacement decoded after its source failed") }
                 catch { #expect((error as NSError).isEqual(expected as NSError)) }

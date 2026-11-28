@@ -55,7 +55,7 @@ public enum LibraryTransferRouting {
 
     /// The current `media/` of the library `identity`.
     public static func mediaFolder(identity: String, root: URL) -> URL? {
-        let rootMedia = root.appendingPathComponent("media", isDirectory: true)
+        let rootMedia = LibraryLocation(root: root, reference: .standalone).media
         // Markers first: they are where a Keep's renames left each folder.
         if LibraryKeep.marker(in: rootMedia)?.identity == identity { return rootMedia }
         let previous = (try? PreviousLibraryLocation.all(root: root)) ?? []

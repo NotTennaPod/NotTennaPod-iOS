@@ -68,12 +68,12 @@ import Testing
         })
         var remoteResolutions: [Int64] = []
         let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), resolveFactory: { episode, url in
-            if url.isFileURL { return try await factory.make(.local(url)) }
+            if url.isFileURL { return try await factory.selected(url) }
             let capturedProxy = proxy
             let login = try await auth.credentials(feedID: store.feedID(forEpisode: episode.id))
             remoteResolutions.append(episode.id)
             if episode.id == 1 { await gate.wait() }
-            return try await factory.make(.mp3(url, proxy: capturedProxy, credentials: login))
+            return try await factory.selected(url, proxy: capturedProxy, credentials: login)
         }, positionTicker: outputs.ticker)
         defer { engine.unload() }
         let player = PlaybackCoordinator(store: store, engine: engine)
@@ -129,7 +129,7 @@ import Testing
                 defer { oldExited = true }
                 if throwsAfterRelease { throw Failure.credentials }
             }
-            return try PCMRecoveryFactory(url: url, makeTransport: {
+            return try PCMRecoveryFactory(mp3Source: NativeMP3PlaybackSource(localURL: url, file: LocalAudioBytes(url: url)), makeTransport: {
                 let value = SampleBufferPCMOutputTests.Transport(); outputs.values.append(value); return value
             })
         }, source: { _ in url }, positionTicker: outputs.ticker)
@@ -158,7 +158,7 @@ import Testing
         let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), resolveFactory: { _, _ in
             attempts += 1
             if attempts == 1 { throw Failure.credentials }
-            return try PCMRecoveryFactory(url: url, makeTransport: {
+            return try PCMRecoveryFactory(mp3Source: NativeMP3PlaybackSource(localURL: url, file: LocalAudioBytes(url: url)), makeTransport: {
                 let value = SampleBufferPCMOutputTests.Transport(); outputs.values.append(value); return value
             })
         }, source: { _ in url }, positionTicker: outputs.ticker)

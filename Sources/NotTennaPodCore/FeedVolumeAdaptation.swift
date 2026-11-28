@@ -52,5 +52,5 @@ public extension PlaybackVolumeControlling {
 }
 
 public enum PlaybackVolumeError: Error, Equatable, Sendable {
-    case unsupportedEngine, tapCreation(Int32), unsupportedFormat
+    case unsupportedEngine, tapCreation(Int32)
 }

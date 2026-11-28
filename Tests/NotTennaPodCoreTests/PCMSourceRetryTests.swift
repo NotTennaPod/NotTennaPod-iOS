@@ -79,8 +79,9 @@ import Testing
     func interruptedMP3ResumesCapturedRangeAndPreservesEverySample(proxyEnabled: Bool) async throws {
         try await interruptedMP3(proxyEnabled: proxyEnabled, initialLengthKnown: true)
     }
-    /// Waits for the real eight-second upstream idle failure; the proxy resume path is covered
-    /// without that wait by interruptedMP3ResumesCapturedRangeAndPreservesEverySample(proxyEnabled: true).
+    /// The relay's upstream idle failure, the limit shortened to 1 s for this test (`MediaStreamingTimeoutTests` checks
+    /// the real eight seconds); the proxy resume path is covered by
+    /// interruptedMP3ResumesCapturedRangeAndPreservesEverySample(proxyEnabled: true).
     @Test func knownDurationWithoutHTTPLengthResumesAndCachesResolvedRange() async throws {
         try await interruptedMP3(proxyEnabled: false, initialLengthKnown: false)
     }
@@ -110,17 +111,20 @@ import Testing
         let proxy = proxyEnabled ? PodcastProxy(kind: .http, host: "127.0.0.1", port: server.url.port!) : PodcastProxy()
         let url = proxyEnabled ? URL(string: "http://retry.invalid/audio.mp3")! : server.url
         let source = NativeMP3PlaybackSource(url: url, proxy: proxy, credentials: credentials, cache: cache)
-        let decoder = try await source.makeDecoder(prepareSourceTimeline: true)
+        // The relay reads the idle limit when it starts, in the decoder's opening.
+        let decoder = try await PlaybackTestWaits.with(idleSeconds: initialLengthKnown ? nil : 1) {
+            try await source.makeDecoder(prepareSourceTimeline: true)
+        }
         try await wait { await source.networkSnapshot?.cachedRanges.contains(0..<Int64(split)) == true }
         if initialLengthKnown { try await server.appendResponseBody(Data(), isFinal: true) }
         else {
-            // Preserve the actual8s upstream idle interruption. Xing metadata
-            // already declares duration, so this must resume, never reset at0.
+            // The upstream idle interruption. Xing metadata already declares
+            // duration, so this must resume, never reset at 0.
             #expect((decoder.bufferState?.snapshot.durationMicroseconds ?? 0) > 29_000_000)
         }
         // The interrupted stream resumes and the whole episode is heard, nothing lost.
         let actual = try await drain(decoder)
-        let baseline = try NativePCMDecoder(url: fixture())
+        let baseline = try PCMReferenceDecoder(url: fixture())
         PCMTestFixture.expectAudiblyEquivalent(actual, try await drain(baseline), channels: 1, sampleRate: 44_100)
         #expect(server.requests.count == 2)
         #expect((await source.networkSnapshot)?.failure == nil)
@@ -360,7 +364,7 @@ import Testing
         #expect(decoder.startTime == .zero)
         // The retried response replaces the partial first one: the full episode plays.
         let actual = try await drain(decoder)
-        PCMTestFixture.expectAudiblyEquivalent(actual, try await drain(NativePCMDecoder(url: fixture())),
+        PCMTestFixture.expectAudiblyEquivalent(actual, try await drain(PCMReferenceDecoder(url: fixture())),
             channels: 1, sampleRate: 44_100)
         #expect(server.requests.count == 2 && gate.delays == [0])
         #expect(retry.currentError == nil)
@@ -444,7 +448,7 @@ import Testing
         // independent file decoding. A full recording's cut PCM prefix is not an
         // EOF oracle: its final synthesis samples depend on subsequent packets.
         let referenceURL = recover ? fixture() : try prefixOracle(media, directory: directory)
-        let input = try await drain(NativePCMDecoder(url: referenceURL))
+        let input = try await drain(PCMReferenceDecoder(url: referenceURL))
         let expected = try processed(input, speed: processing.0, skipSilence: processing.1)
         PCMTestFixture.expectAudiblyEquivalent(transport.bytes, expected, channels: 1, sampleRate: 44_100)
         session.close(); source = nil

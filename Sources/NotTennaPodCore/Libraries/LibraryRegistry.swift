@@ -312,8 +312,10 @@ public struct LibraryRegistryFile: Sendable {
     public let root: URL
     private let file: LibraryRegistryFile
     private var cached: (identity: Identity, keeping: Bool)?
-    /// Registry reads made (tests).
+#if DEBUG || NTP_TEST_SEAMS
+    /// Registry reads made (host and view tests).
     public private(set) var reads = 0
+#endif
 
     public init(root: URL) { self.root = root; file = LibraryRegistryFile(root: root) }
 
@@ -328,7 +330,9 @@ public struct LibraryRegistryFile: Sendable {
     }
 
     private func read() -> Bool? {
+#if DEBUG || NTP_TEST_SEAMS
         reads += 1
+#endif
         return (try? file.read()).map { $0.keeping != nil }
     }
 }

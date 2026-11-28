@@ -1,20 +1,18 @@
 import XCTest
 
-/// Actual application adoption checks, reusing ApplicationPlaybackTests' public
-/// RSS/download/control flow and the independently documented media fixtures (LongMP3, LongNativeFormats).
+/// Actual application adoption checks for the native formats, the flow of ApplicationPlaybackTests' downloaded MP3
+/// journey (which covers MP3) with the independently documented media fixtures (LongNativeFormats).
 final class PCPlaybackAudioJourneyTests: XCTestCase {
-    @MainActor func testDownloadedMP3ProcessingSeekPauseAndRelaunch() async throws { try await journey(.mp3) }
     @MainActor func testDownloadedADTSProcessingSeekPauseAndRelaunch() async throws { try await journey(.aac) }
     @MainActor func testDownloadedAudioMP4ProcessingSeekPauseAndRelaunch() async throws { try await journey(.mp4) }
 
     private enum Format: String {
-        case mp3, aac, mp4
+        case aac, mp4
         // Independent fixture/source intervals, not values read back from the app.
         // ADTS has a source byte-index estimate; MP4 has the accepted 23ms native
         // presentation/edit-interval distinction. Exact tail checks live natively.
         var durationMilliseconds: ClosedRange<Int> {
             switch self {
-            case .mp3: 1_800_000...1_800_045
             case .aac: 368_000...369_448
             case .mp4: 367_977...368_000
             }
@@ -66,6 +64,11 @@ final class PCPlaybackAudioJourneyTests: XCTestCase {
         }, object: nil)], timeout: 10)
         app.buttons["playerPlay"].tap(); await label(app.buttons["playerPlay"], "Pause")
         await progress(position, beyond: format.midpointSeconds.upperBound)
+        // A paused seek shows the requested position at once; only the advancing clock shows where audio actually
+        // resumed. It must continue from the seek target, a second or two later.
+        let resumed = try XCTUnwrap(seconds(position.label))
+        XCTAssertLessThanOrEqual(resumed, format.midpointSeconds.lowerBound + 9,
+            "Playback resumed at \(position.label), not at the seek target \(format.midpointSeconds)")
         app.buttons["playerSpeed"].tap()
         XCTAssertTrue(silence.waitForExistence(timeout: 5)); XCTAssertEqual(silence.value as? String, "On")
         XCTAssertEqual(app.buttons["speedAddPreset"].value as? String, "1.50")

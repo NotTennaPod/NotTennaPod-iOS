@@ -72,8 +72,8 @@ struct SwipeSettingsViewTests {
             _ = try await store.enqueue(Array(ids.prefix(4)))
             let navigation = try NavigationPreferenceStore(file: root.appendingPathComponent("navigation.json"))
             var nav = navigation.value; nav.defaultPage = destination.rawValue; try navigation.update(nav)
-            let swipe = try SwipePreferenceStore(file: root.appendingPathComponent("swipe.json"))
             let downloadPreferences = try DownloadPreferenceStore(file: root.appendingPathComponent("downloads.json"))
+            let swipe = try SwipePreferenceStore(file: root.appendingPathComponent("swipe.json"), downloads: downloadPreferences)
             let queue = try QueueInteractionPreferenceStore(file: root.appendingPathComponent("queue.json"))
             if locked { try queue.confirmLock(doNotShowAgain: false) }
             let fixture = Fixture(root: root, store: store, swipe: swipe, downloadPreferences: downloadPreferences, queue: queue, ids: ids)
@@ -98,6 +98,7 @@ struct SwipeSettingsViewTests {
 
     @Test(arguments: SwipeActionsSettingsRow.allCases)
     func eachSettingsRowOpensItsDialogCancelStoresNothingConfirmStoresTheDefaults(row: SwipeActionsSettingsRow) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await withScreen(.home) { controller, fixture in
             controller.push(.settings(.swipeActions))
             controller.view.layoutIfNeeded()
@@ -112,7 +113,8 @@ struct SwipeSettingsViewTests {
                 try await wait { controller.presentedViewController?.isBeingPresented == false }
                 let dialog = try #require(controller.presentedViewController)
                 #expect(dialogTitle(dialog) == title)
-                if let screen = row.screen {
+                let screen = row.screen
+                if screen != .downloads {
                     let body = try #require(find("inboxSwipeSettings", in: dialog.view, as: SwipeSettingsBody.self))
                     #expect(body.draft.configuration == screen.defaultConfiguration)
                     let left = try #require(find("inboxSwipePreview-left", in: dialog.view, as: UIControl.self))
@@ -121,10 +123,11 @@ struct SwipeSettingsViewTests {
                     #expect(right.accessibilityValue == Appearance.text(screen.defaultConfiguration.right.titleKey))
                     try #require(find(confirm ? "inboxSwipeConfirm" : "inboxSwipeCancel", in: dialog.view, as: UIButton.self)).sendActions(for: .touchUpInside)
                     try await wait { controller.presentedViewController == nil }
+                    pacing.firstRoundTripEnded()
                     let reopened = try SwipePreferenceStore(file: fixture.root.appendingPathComponent("swipe.json"))
                     #expect(reopened.value.configuration(for: screen) == (confirm ? screen.defaultConfiguration : nil), "\(row) confirm=\(confirm)")
                     // Other screens are never written.
-                    for other in SwipeScreen.allCases where other != screen { #expect(reopened.value.configuration(for: other) == nil) }
+                    for other in SwipeScreen.allCases where other != screen && other != .downloads { #expect(reopened.value.configuration(for: other) == nil) }
                 } else {
                     #expect(find("downloadsSwipeSettings", in: dialog.view, as: UIView.self) != nil)
                     try #require(find(confirm ? "downloadsSwipeConfirm" : "downloadsSwipeCancel", in: dialog.view, as: UIButton.self)).sendActions(for: .touchUpInside)
@@ -154,7 +157,7 @@ struct SwipeSettingsViewTests {
             #expect(try await fixture.store.queue().map(\.id) == queued)
 
             let configuration = try #require(controller.inboxSwipeConfiguration(.left, episodeID: ids[2]))
-            #expect(configuration.inboxAction == .removeQueue && configuration.removes && configuration.icon == "ic_playlist_remove")
+            #expect(configuration.action == .removeQueue && configuration.removes && configuration.icon == "ic_playlist_remove")
             controller.performInboxSwipe(.left, episodeID: ids[2]); await controller.lastInboxSwipe?.value
             #expect(try await fixture.store.queue().map(\.id) == [ids[0], ids[1], ids[3]])
             try await wait { rows(ids, in: controller) == [ids[0], ids[1], ids[3]] }
@@ -174,7 +177,7 @@ struct SwipeSettingsViewTests {
             let ids = fixture.ids
             try fixture.swipe.confirm(.init(screen: .queue, configuration: .init(left: .played, right: .favorite)))
             let played = try #require(controller.inboxSwipeConfiguration(.left, episodeID: ids[0]))
-            #expect(played.inboxAction == .played && !played.removes)
+            #expect(played.action == .played && !played.removes)
             controller.performInboxSwipe(.left, episodeID: ids[0]); await controller.lastInboxSwipe?.value
             // Toggle played: PLAYED → UNPLAYED, still queued, no message.
             try await wait { try await fixture.store.episode(id: ids[0])?.userState.playState == .unplayed }
@@ -325,7 +328,7 @@ struct SwipeSettingsViewTests {
             #expect(rows(ids, in: controller) == ids)
             try fixture.swipe.confirm(.init(screen: .history, configuration: SwipeScreen.history.defaultConfiguration))
             let configuration = try #require(controller.inboxSwipeConfiguration(.right, episodeID: ids[2]))
-            #expect(configuration.inboxAction == .removeHistory && configuration.removes && configuration.icon == "ic_history_remove")
+            #expect(configuration.action == .removeHistory && configuration.removes && configuration.icon == "ic_history_remove")
             let before = try #require(try await fixture.store.episode(id: ids[2]))
             controller.performInboxSwipe(.right, episodeID: ids[2]); await controller.lastInboxSwipe?.value
             try await wait { rows(ids, in: controller) == [ids[0], ids[1], ids[3], ids[4]] }
@@ -343,7 +346,7 @@ struct SwipeSettingsViewTests {
             // History keeps swiping during selection (`EpisodesListFragment`).
             controller.startFeedSelection(ids[0])
             #expect(controller.feedSelection.active)
-            #expect(controller.inboxSwipeConfiguration(.left, episodeID: ids[0])?.inboxAction == .removeHistory)
+            #expect(controller.inboxSwipeConfiguration(.left, episodeID: ids[0])?.action == .removeHistory)
         }
     }
 
@@ -366,8 +369,8 @@ struct SwipeSettingsViewTests {
             let ids = fixture.ids
             try fixture.swipe.confirm(.init(screen: .queue, configuration: .init(left: .removeQueue, right: .favorite)))
             // A physical leftward drag is "Swipe left" in every layout direction.
-            #expect(controller.inboxSwipeConfiguration(.left, episodeID: ids[0])?.inboxAction == .removeQueue)
-            #expect(controller.inboxSwipeConfiguration(.right, episodeID: ids[0])?.inboxAction == .favorite)
+            #expect(controller.inboxSwipeConfiguration(.left, episodeID: ids[0])?.action == .removeQueue)
+            #expect(controller.inboxSwipeConfiguration(.right, episodeID: ids[0])?.action == .favorite)
             #expect(EpisodeSwipeMotion(translation: -300, width: 390, removes: true).direction == .left)
             controller.push(.settings(.swipeActions)); controller.view.layoutIfNeeded()
             try #require(find("prefSwipeQueue", in: controller.view, as: UIControl.self)).sendActions(for: .touchUpInside)
@@ -463,8 +466,8 @@ struct SwipeSettingsViewTests {
             _ = try await store.enqueue(Array(ids.prefix(4)))
             let navigation = try NavigationPreferenceStore(file: root.appendingPathComponent("navigation.json"))
             var nav = navigation.value; nav.defaultPage = destination.rawValue; try navigation.update(nav)
-            let swipe = try SwipePreferenceStore(file: root.appendingPathComponent("swipe.json"))
             let downloadPreferences = try DownloadPreferenceStore(file: root.appendingPathComponent("downloads.json"))
+            let swipe = try SwipePreferenceStore(file: root.appendingPathComponent("swipe.json"), downloads: downloadPreferences)
             let queue = try QueueInteractionPreferenceStore(file: root.appendingPathComponent("queue.json"))
             try await prepare(store, ids, downloadPreferences)
             let fixture = Fixture(root: root, store: store, swipe: swipe, downloadPreferences: downloadPreferences, queue: queue, ids: ids)
@@ -493,7 +496,7 @@ struct SwipeSettingsViewTests {
             // The newest episode is new and downloaded; one older episode is downloaded too.
             try await store.updateEpisode(id: ids[4]) { $0.userState.playState = .new; $0.userState.isDownloaded = true }
             try await store.updateEpisode(id: ids[3]) { $0.userState.isDownloaded = true }
-            var value = downloads.value; var swipe = DownloadsSwipePreferences(); swipe.left = .favorite; swipe.right = .favorite
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .favorite, right: .favorite)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let ids = fixture.ids, episode = ids[4]
@@ -531,7 +534,7 @@ struct SwipeSettingsViewTests {
         try await withPlayableScreen(.home, prepare: { store, ids, downloads in
             try await store.updateEpisode(id: ids[4]) { $0.userState.playState = .new; $0.userState.isDownloaded = true }
             try await store.updateEpisode(id: ids[3]) { $0.userState.isDownloaded = true }
-            var value = downloads.value; var swipe = DownloadsSwipePreferences(); swipe.left = .favorite; swipe.right = .favorite
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .favorite, right: .favorite)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let episode = fixture.ids[4]
@@ -686,7 +689,7 @@ struct SwipeSettingsViewTests {
     @Test func aCancelledLocalDeleteWarningOnDownloadsBringsTheRowBack() async throws {
         try await withPlayableScreen(.downloads, local: true, prepare: { store, ids, downloads in
             try await store.updateEpisode(id: ids[1]) { $0.userState.isDownloaded = true }
-            var value = downloads.value; var swipe = DownloadsSwipePreferences(); swipe.left = .delete; swipe.right = .delete
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .delete, right: .delete)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let id = fixture.ids[1]
@@ -786,7 +789,7 @@ struct SwipeSettingsViewTests {
         }
         try await withPlayableScreen(.home, prepare: { store, ids, downloads in
             try await store.updateEpisode(id: ids[4]) { $0.userState.isDownloaded = true }
-            var value = downloads.value; var swipe = DownloadsSwipePreferences(); swipe.left = .favorite; swipe.right = .favorite
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .favorite, right: .favorite)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let ids = fixture.ids
@@ -816,7 +819,7 @@ struct SwipeSettingsViewTests {
             }
             var state = try await store.synchronizationState(); state.accountID = UUID()
             try await store.saveSynchronizationState(state)
-            var value = downloads.value; var swipe = DownloadsSwipePreferences(); swipe.left = .played; swipe.right = .played
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .played, right: .played)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let id = fixture.ids[1]
@@ -846,11 +849,11 @@ struct SwipeSettingsViewTests {
         try Data([1, 2, 3]).write(to: original); try Data([4, 5]).write(to: replacement)
         try await withPlayableScreen(.downloads, prepare: { store, ids, downloads in
             try await store.updateEpisode(id: ids[1]) { $0.userState.isDownloaded = true; $0.userState.localFileURL = original.path }
-            var value = downloads.value; var swipe = DownloadsSwipePreferences(); swipe.left = .delete; swipe.right = .delete
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .delete, right: .delete)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let id = fixture.ids[1]
-            let accepted = try #require(controller.acceptDownloadsSwipe(.left, episodeID: id))
+            let accepted = try #require(controller.acceptInboxSwipe(.left, episodeID: id))
             // The episode's media is replaced before the accepted deletion runs.
             try await fixture.store.updateEpisode(id: id) {
                 $0.details.media?.url = "https://example.invalid/swipe/replaced.mp3"; $0.userState.localFileURL = replacement.path
@@ -880,7 +883,7 @@ struct SwipeSettingsViewTests {
             ]), context: context)
             localID = scan.feed.episodes[0].id
             try await store.updateEpisode(id: localID) { $0.userState.isDownloaded = true }
-            var value = downloads.value; var swipe = DownloadsSwipePreferences(); swipe.left = .delete; swipe.right = .delete
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .delete, right: .delete)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let row = try #require(episodeRows(localID, in: controller).first), width = row.bounds.width
@@ -901,6 +904,44 @@ struct SwipeSettingsViewTests {
         }
     }
 
+    /// A local episode whose file could not be identified when it was swiped (no filename: no deletion target is captured)
+    /// is not deleted by the swipe even if its file can be identified by the time the warning is confirmed: the swipe
+    /// reports that it could not delete, the file stays, and the episode stays downloaded.
+    @Test func aLocalDeleteSwipedBeforeItsFileCouldBeIdentifiedDeletesNothingLater() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SwipeLocalFolder-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let original = folder.appendingPathComponent("original.mp3")
+        try Data([1, 2, 3]).write(to: original)
+        var localID: Int64 = 0
+        try await withPlayableScreen(.downloads, prepare: { store, _, downloads in
+            let context = try await store.registerLocalFolder(title: "Local", directoryIdentity: folder.absoluteString,
+                bookmark: LocalFolderDocuments.makeBookmark(directory: folder))
+            let scan = try await store.applyLocalFolderScan(.init(format: .rss, episodes: [
+                .init(identifier: "0", title: "original.mp3", media: .init(url: original.absoluteString, size: 3, mimeType: "audio/mpeg"))
+            ]), context: context)
+            localID = scan.feed.episodes[0].id
+            try await store.updateEpisode(id: localID) { $0.userState.isDownloaded = true; $0.details.link = nil }
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .delete, right: .delete)
+            value.swipe = swipe; try downloads.update(value)
+        }) { controller, fixture, _ in
+            #expect(try await fixture.store.mediaDeletionTarget(episodeID: localID) == nil, "no file identity to capture")
+            let row = try #require(episodeRows(localID, in: controller).first), width = row.bounds.width
+            try swipeGesture(row, [(.began, -12), (.changed, -0.6 * width), (.ended, -0.6 * width)])
+            try await wait { controller.presentedViewController?.isBeingPresented == false }
+            let warning = try #require(controller.presentedViewController)
+            // While the warning asks, the episode's file becomes identifiable.
+            try await fixture.store.updateEpisode(id: localID) { $0.details.link = "original.mp3" }
+            await controller.settleLibraryChanges()
+            #expect(try await fixture.store.mediaDeletionTarget(episodeID: localID) != nil, "now it could be identified")
+            try #require(find("confirmLocalEpisodeDelete", in: warning.view, as: UIButton.self)).sendActions(for: .touchUpInside)
+            try await wait { controller.presentedViewController is UIAlertController }
+            #expect(FileManager.default.fileExists(atPath: original.path), "the file stays")
+            #expect(try await fixture.store.episode(id: localID)?.userState.isDownloaded == true)
+            controller.presentedViewController?.dismiss(animated: false)
+        }
+    }
+
     enum SettledAction: CaseIterable { case queuePlayed, downloadsPlayed, downloadsFavorite }
 
     /// An accepted swipe sets the state it was accepted for (Android derives it from its retained item,
@@ -914,8 +955,9 @@ struct SwipeSettingsViewTests {
                 $0.userState.isDownloaded = true
                 if action != .queuePlayed { $0.userState.playState = .unplayed }
             }
-            var value = downloads.value; var swipe = DownloadsSwipePreferences()
-            swipe.left = action == .downloadsFavorite ? .favorite : .played; swipe.right = swipe.left
+            var value = downloads.value
+            let side: SwipeAction = action == .downloadsFavorite ? .favorite : .played
+            let swipe = SwipeConfiguration(left: side, right: side)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let id = fixture.ids[1]
@@ -924,7 +966,7 @@ struct SwipeSettingsViewTests {
                 try fixture.swipe.confirm(.init(screen: .queue, configuration: .init(left: .played, right: .favorite)))
                 accepted = try #require(controller.acceptInboxSwipe(.left, episodeID: id))
             } else {
-                accepted = try #require(controller.acceptDownloadsSwipe(.left, episodeID: id))
+                accepted = try #require(controller.acceptInboxSwipe(.left, episodeID: id))
             }
             // A sync sets the accepted state first: played to unplayed on the Queue, unplayed to played and not favorite
             // to favorite on Downloads.
@@ -952,7 +994,7 @@ struct SwipeSettingsViewTests {
     @Test func aDownloadsAddToQueueSettledAfterAQueueChangeIsPerformed() async throws {
         try await withPlayableScreen(.downloads, prepare: { store, ids, downloads in
             try await store.updateEpisode(id: ids[1]) { $0.userState.isDownloaded = true }
-            var value = downloads.value; var swipe = DownloadsSwipePreferences(); swipe.left = .queue; swipe.right = .queue
+            var value = downloads.value; let swipe = SwipeConfiguration(left: .queue, right: .queue)
             value.swipe = swipe; try downloads.update(value)
         }) { controller, fixture, _ in
             let id = fixture.ids[1]

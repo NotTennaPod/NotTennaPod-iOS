@@ -14,17 +14,17 @@ public struct ProxyConnectionTest: Sendable {
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.httpMethod = "HEAD"
         request.setValue(HTTPUserAgent.proxyTest, forHTTPHeaderField: "User-Agent")
-        for redirect in 0...20 {
+        var previousStatus: Int?
+        for count in 0...HTTPFollowUp.limit {
             try Task.checkCancellation()
             let response = try await transport.send(request)
             if (200..<300).contains(response.status) { return }
-            guard [300, 301, 302, 303, 307, 308].contains(response.status), let location = response.header("Location"),
-                  let url = URL(string: location, relativeTo: response.url)?.absoluteURL,
-                  ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-                throw Failure.status(response.status)
-            }
-            guard redirect < 20 else { throw URLError(.httpTooManyRedirects) }
-            request.url = url
+            guard let step = HTTPFollowUp.next(status: response.status, location: response.header("Location"),
+                                               retryAfter: response.header("Retry-After"), responseURL: response.url,
+                                               previousStatus: previousStatus) else { throw Failure.status(response.status) }
+            guard count < HTTPFollowUp.limit else { throw URLError(.httpTooManyRedirects) }
+            previousStatus = response.status
+            if case .redirect(let next) = step { HTTPFollowUp.redirect(&request, to: next, status: response.status, from: response.url) }
         }
     }
     public enum Failure: Error, LocalizedError { case status(Int)

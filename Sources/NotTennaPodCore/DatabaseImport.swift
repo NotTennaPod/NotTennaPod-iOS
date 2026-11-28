@@ -75,8 +75,10 @@ public actor DatabaseImportAttempt {
     public nonisolated let attempt: UUID
     /// Imports this process is running: a graph start meanwhile (a switch, a restart) never takes them for interrupted.
     static let inProgress = Mutex<Set<UUID>>([])
+#if NTP_TEST_SEAMS
     /// Tests: the process ended (what it was running is now an interrupted import).
     static func simulateProcessEnd() { inProgress.withLock { $0 = [] } }
+#endif
 
     /// Journals the attempt before anything is staged. `folder` holds the staging folder; `live` is the library's
     /// database the import replaces.
@@ -94,12 +96,23 @@ public actor DatabaseImportAttempt {
         try journal.write(to: file)
     }
 
+    /// Where a test ends the process during staging (nothing is cleaned up after it); in the app every point passes.
+    enum KillPoint: Sendable { case afterBackupRead, afterCarryOver, afterCredentials, afterRetiringOldCredentials }
+#if NTP_TEST_SEAMS
     /// The journal as written (tests).
     public var record: DatabaseImportJournal { journal }
-
-    /// Where a test ends the process during staging (nothing is cleaned up after it).
-    enum KillPoint: Sendable { case afterBackupRead, afterCarryOver, afterCredentials, afterRetiringOldCredentials }
     struct SimulatedKill: Error {}
+    private var killPoint: KillPoint?
+    /// Tests: the staging the app runs, with the process ended at `kill`.
+    func stage(backup: URL, live: FeedLibraryStore, killedAt kill: KillPoint?) async throws {
+        killPoint = kill
+        defer { killPoint = nil }
+        try await stage(backup: backup, live: live)
+    }
+    private func reached(_ point: KillPoint) throws { if killPoint == point { throw SimulatedKill() } }
+#else
+    @inline(__always) private func reached(_ point: KillPoint) throws {}
+#endif
 
     /// Staging, then the exclusive library gate for the commit: what background time may end. Cancelled, it throws
     /// with nothing held; the caller rolls back.
@@ -112,16 +125,12 @@ public actor DatabaseImportAttempt {
     /// backup's feed credentials in the Keychain under the staged library's own IDs and the live library's queued for
     /// retirement after publication. Cancellation stops it between steps.
     public func stage(backup: URL, live: FeedLibraryStore) async throws {
-        try await stage(backup: backup, live: live, killedAt: nil)
-    }
-
-    func stage(backup: URL, live: FeedLibraryStore, killedAt kill: KillPoint?) async throws {
         try Task.checkCancellation()
         let source = staging.appendingPathComponent("source", isDirectory: true)
         let restored = try await Task.detached(priority: .userInitiated) {
             try AndroidDatabaseRestore.read(backup, staging: source)
         }.value
-        if kill == .afterBackupRead { throw SimulatedKill() }
+        try reached(.afterBackupRead)
         try Task.checkCancellation()
         let carry = try await live.restoreCarryOver()
         // Journaled before the staged library queues them: they are the live library's, never the import's to remove.
@@ -132,7 +141,7 @@ public actor DatabaseImportAttempt {
             journal.stagedIdentity = staged.identityAtOpen?.identity
             try save()
             try await staged.installRestoredLibrary(restored, carrying: carry)
-            if kill == .afterCarryOver { throw SimulatedKill() }
+            try reached(.afterCarryOver)
             let credentials = FeedAuthentication(store: staged, vault: vault, created: { [weak self] id in
                 guard let self else { throw CancellationError() }
                 try await self.recordCreated(id)
@@ -141,10 +150,10 @@ public actor DatabaseImportAttempt {
                 try Task.checkCancellation()
                 try await credentials.save(value, feedID: feedID)
             }
-            if kill == .afterCredentials { throw SimulatedKill() }
+            try reached(.afterCredentials)
             try Task.checkCancellation()
             try await staged.retireReplacedCredentials(carry.credentialIDs)
-            if kill == .afterRetiringOldCredentials { throw SimulatedKill() }
+            try reached(.afterRetiringOldCredentials)
             try await staged.close()
         } catch {
             try? await staged.close()

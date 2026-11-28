@@ -7,16 +7,11 @@ final class FeedPullRefreshTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18767/feed.xml?session=\(session)"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20))
-        app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18767/feed.xml?session=\(session)")
         // Subscribing refreshes the feed, which starts the 20 s same-feed manual-refresh cooldown.
         let subscribed = Date()
         let title = app.buttons["feedTitle"]
-        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        XCTAssertTrue(title.waitUntilExists(timeout: 10))
         let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Pull episode 4")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         let base = "http://127.0.0.1:18767"
@@ -36,13 +31,13 @@ final class FeedPullRefreshTests: XCTestCase {
         let cooldownLeft = 21 - Date().timeIntervalSince(subscribed)
         if cooldownLeft > 0 { try await Task.sleep(for: .seconds(cooldownLeft)) }
         pull(300) // Well past the 114 pt trigger, as a deliberate pull is.
-        XCTAssertTrue(app.otherElements["feedRefreshProgress"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.otherElements["feedRefreshProgress"].waitUntilExists(timeout: 5), app.debugDescription)
         _ = try await URLSession.shared.data(from: URL(string: "\(base)/release?session=\(session)")!)
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Pull delivered podcast"), object: title)], timeout: 15)
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Pull delivered episode")).firstMatch.exists)
         let (afterRefresh, _) = try await URLSession.shared.data(from: URL(string: "\(base)/count?session=\(session)")!)
         pull(300) // Well past the 114 pt trigger, as a deliberate pull is.
-        XCTAssertTrue(app.staticTexts["applicationNotice"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["applicationNotice"].waitUntilExists(timeout: 5))
         XCTAssertEqual(app.staticTexts["applicationNotice"].label, "Please wait some time before refreshing podcasts again.")
         let (afterCooldown, _) = try await URLSession.shared.data(from: URL(string: "\(base)/count?session=\(session)")!)
         XCTAssertEqual(afterCooldown, afterRefresh)

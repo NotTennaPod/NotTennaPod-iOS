@@ -26,22 +26,6 @@ import NotTennaPodCore
                 "sceneActivation": window.windowScene?.activationState.rawValue ?? -1])
         }
     }
-    /// Public UIKit observation only; preserves the delivered touch identities and dispatch order.
-    static func observeTouchEvent(_ event: UIEvent, window: UIWindow, stage: String) {
-        guard ProcessInfo.processInfo.arguments.contains("-test-queue-touch-observation"),
-              let diagnostic, diagnostic.controller?.view.window === window,
-              event.type == .touches, let touches = event.allTouches else { return }
-        let values: [[String: Any]] = touches.map { touch in
-            let point = touch.location(in: window)
-            return ["identity": String(describing: ObjectIdentifier(touch)),
-                    "phase": touch.phase.rawValue, "timestamp": touch.timestamp,
-                    "x": point.x, "y": point.y,
-                    "view": String(describing: type(of: touch.view)),
-                    "viewIdentifier": touch.view?.accessibilityIdentifier ?? ""]
-        }
-        diagnostic.record("window-touch-" + stage, extra: ["touches": values,
-            "eventTimestamp": event.timestamp])
-    }
     static func recordControllerEvent(_ event: String, controller: LibraryViewController, input: String? = nil) {
         guard ProcessInfo.processInfo.arguments.contains("-test-queue-diagnostics"),
               diagnostic?.controller === controller else { return }
@@ -105,9 +89,7 @@ import NotTennaPodCore
 @MainActor private final class QueueDiagnosticWindow: UIWindow {
     override func sendEvent(_ event: UIEvent) {
         QueueGestureFixture.observeKeyEvent(event, window: self)
-        QueueGestureFixture.observeTouchEvent(event, window: self, stage: "before")
         super.sendEvent(event)
-        QueueGestureFixture.observeTouchEvent(event, window: self, stage: "after")
     }
 }
 /// Controlled external event during a real delivered pointer, reported separately from user navigation.

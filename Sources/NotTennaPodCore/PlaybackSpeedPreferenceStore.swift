@@ -52,14 +52,15 @@ public final class PlaybackSpeedPreferenceStore {
     public convenience init(file: URL) throws { try self.init(file: file, library: nil) }
 
     /// `library` is a server library's `playback-library.json`; nil for the standalone library.
+    /// A saved-data identifier, never renamed.
+    public nonisolated static let fileName = "playback-speed-preferences.json"
+
     public init(file: URL, library: PlaybackLibraryFile?) throws {
         self.file = file
         self.library = library
-        let saved = try SavedState.contents(of: file).map { try JSONDecoder().decode(PlaybackSpeedPreferences.self, from: $0) }
-            ?? PlaybackSpeedPreferences()
         // Each file is validated on its own, so an error is attributed to the file that holds it: the server library's
         // values were validated when its file opened.
-        try Self.validate(saved)
+        let saved = try Self.value(in: file) ?? PlaybackSpeedPreferences()
         var value = saved
         if let speeds = library?.value.speeds {
             value.feeds = speeds.feeds; value.silence.feeds = speeds.feedSilence
@@ -170,7 +171,16 @@ public final class PlaybackSpeedPreferenceStore {
 
     nonisolated static func valid(_ speed: Float) -> Bool { speed.isFinite && speed > 0 }
 
-    private static func validate(_ value: PlaybackSpeedPreferences) throws {
+    /// The values saved in `file`, read and validated as the store reads them; nil when there is none.
+    public nonisolated static func value(in file: URL) throws -> PlaybackSpeedPreferences? {
+        guard let value = try SavedState.contents(of: file).map({ try JSONDecoder().decode(PlaybackSpeedPreferences.self, from: $0) }) else {
+            return nil
+        }
+        try validate(value)
+        return value
+    }
+
+    private nonisolated static func validate(_ value: PlaybackSpeedPreferences) throws {
         guard valid(value.global), value.presets.allSatisfy(valid), value.feeds.values.allSatisfy(valid),
               value.temporary == PlaybackSpeed.useGlobal || valid(value.temporary) else { throw PlaybackSpeedError.invalidSpeed }
     }

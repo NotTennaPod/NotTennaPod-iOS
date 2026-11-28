@@ -44,7 +44,7 @@ extension FeedLibraryStore {
         return try write(.queueSort) {
             activeCapture?.queueSortOrder = order
             let queue = try loadQueue()
-            let sorted = try serverContext != nil ? canonicalSortedQueue(queue, order: order, shuffle: shuffle)
+            let sorted = try isServerLibrary ? canonicalSortedQueue(queue, order: order, shuffle: shuffle)
                 : sortedQueue(queue, order: order, locale: locale ?? queueInsertionSettings.locale, shuffle: shuffle)
             if sorted.map(\.id) != queue.map(\.id) { try saveQueue(sorted) }
             return LibraryQueueChange(events: [.sorted], episodeIDs: sorted.map(\.id), requestsAutoDownload: false)
@@ -172,14 +172,14 @@ extension FeedLibraryStore {
                 episodeIDs: queue.map(\.id), requestsAutoDownload: true))
         }
         queueRemovalOffers[receipt.operationID] = nil
-        queueRemovalKeys[receipt.operationID] = nil
+        serverState.forgetUndo(receipt.operationID)
         return result
     }
 
     public func releaseQueueRemoval(_ receipt: EpisodeQueueRemovalReceipt) {
         guard receipt.storeEpoch == swipeUndoEpoch else { return }
         queueRemovalOffers[receipt.operationID] = nil
-        queueRemovalKeys[receipt.operationID] = nil
+        serverState.forgetUndo(receipt.operationID)
     }
 
     /// `RemoveFromHistorySwipeAction` → `DBWriter.deleteFromPlaybackHistory`: clears only the history date
@@ -225,16 +225,14 @@ extension FeedLibraryStore {
             return .restored
         }
         historyRemovalOffers[receipt.operationID] = nil
-        historyRemovalCuts[receipt.operationID] = nil
-        historyRemovalLocalCuts[receipt.operationID] = nil
+        serverState.forgetUndo(receipt.operationID)
         return .init(status: status)
     }
 
     public func releaseHistoryRemoval(_ receipt: EpisodeHistoryRemovalReceipt) {
         guard receipt.storeEpoch == swipeUndoEpoch else { return }
         historyRemovalOffers[receipt.operationID] = nil
-        historyRemovalCuts[receipt.operationID] = nil
-        historyRemovalLocalCuts[receipt.operationID] = nil
+        serverState.forgetUndo(receipt.operationID)
     }
 
     /// Test inspection API: not called by the app.
@@ -449,7 +447,7 @@ extension FeedLibraryStore {
             let settings = queueInsertionSettings
             if let order = settings.keepSortedOrder, order != .random {
                 // A server library sorts with the canonical comparator (PROTOCOL §7.6, §7.5), never custom titles or locale.
-                queue = try serverContext != nil ? canonicalSortedQueue(queue, order: order)
+                queue = try isServerLibrary ? canonicalSortedQueue(queue, order: order)
                     : sortedQueue(queue, order: order, locale: settings.locale)
                 activeCapture?.keepSortedAdd = true
                 activeCapture?.keepSortedOrder = order

@@ -247,7 +247,4 @@ actor NativeAudioPlaybackSource {
         // old reader. The cache checks both generation and representation.
         try cache.invalidate(for: url, matching: rejected, generation: generation)
     }
-
-    var networkSnapshot: HTTPCodecByteInput.Snapshot { remote.input.snapshot() }
-
 }

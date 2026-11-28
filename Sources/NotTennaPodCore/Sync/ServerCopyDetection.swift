@@ -39,7 +39,7 @@ enum ServerCopyDetection {
             let successor = ContractIdentity.randomUUID(), nonce = ContractIdentity.randomUUID()
             func writer(author: String) -> ServerOutboxWriter {
                 ServerOutboxWriter(database: database, context: ServerLibraryContext(libraryID: library, accountID: account, namespace: namespace,
-                                                                                    installID: install, mainAuthor: author), failAfter: nil)
+                                                                                    installID: install, mainAuthor: author))
             }
             let copied = try writer(author: successor).frontier()
             var forks = 0
@@ -141,15 +141,12 @@ extension FeedLibraryStore {
     /// Local copy detection on the open library (PROTOCOL §6.10), before the exchange sends anything: a library opened while the
     /// Keychain could not be read is detected once it can.
     func detectServerCopy(deviceMarker: String, hasWorkingToken: Bool, now: Date = Date()) throws -> ServerCopyDetection.Outcome {
-        guard serverContext != nil else { return .same }
         let outcome = try ServerCopyDetection.run(database, deviceMarker: deviceMarker, hasWorkingToken: hasWorkingToken, now: try milliseconds(now))
-        if case .forked = outcome { serverContext = try Self.loadServerContext(database) }
         return outcome
     }
 
     /// The device marker the library last ran under (`ntp_library.device_marker`).
     func serverDeviceMarker() throws -> String? {
-        guard serverContext != nil else { return nil }
         return try database.rows("SELECT device_marker FROM ntp_library WHERE id = 1").first?.first?.text
     }
 }

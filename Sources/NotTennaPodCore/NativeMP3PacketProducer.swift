@@ -3,8 +3,11 @@ import Foundation
 
 /// Parses encoded audio independently of PCM pulls. The owner supplies a cancellable
 /// cache lease; stopping this producer does not cancel the item's shared HTTP cache.
+/// The lifecycle is `EncodedPacketLoader`'s; this type keeps the MP3 parsing, range preparation and staged seek.
 final class NativeMP3PacketProducer: Sendable {
-    private let worker: Worker
+    fileprivate typealias Loader = EncodedPacketLoader<Packet>
+    private let loader: Loader
+    private let state: Parsing
     let bufferState: PCMBufferState
     let sourceFailure: PCMSourceFailure
 
@@ -46,150 +49,86 @@ final class NativeMP3PacketProducer: Sendable {
     init(input: any MediaByteInput, prepareSourceTimeline: Bool,
          targetBytes: Int64 = PlaybackLoadControl.audioTargetBytes, rangeRequest: RangeRequest? = nil,
          initialSeekMicroseconds: Int64 = 0) {
-        worker = Worker(input: input, prepareSourceTimeline: prepareSourceTimeline, targetBytes: targetBytes, rangeRequest: rangeRequest,
-                        initialSeekMicroseconds: initialSeekMicroseconds)
-        bufferState = worker.bufferState; sourceFailure = worker.sourceFailure
-        worker.start()
+        state = Parsing(prepareSourceTimeline: prepareSourceTimeline, rangeRequest: rangeRequest, initialSeekMicroseconds: initialSeekMicroseconds)
+        loader = Loader(input: input, targetBytes: targetBytes, durationMicroseconds: nil, sourceSeekable: nil,
+            estimatesDurationAtEnd: prepareSourceTimeline)
+        bufferState = loader.bufferState; sourceFailure = loader.sourceFailure
+        loader.start(label: "AntennaPod.MP3EncodedProducer", state: state) { state, loading in try state.produce(loading) }
     }
     /// A prepared period beyond its known end has no load to start. Preserve
     /// its source metadata without retaining a cancelled HTTP input or queue.
     init(completed snapshot: Snapshot, duration: Int64, retry: PCMSourceRetry?) {
-        worker = Worker(completed: snapshot, duration: duration, retry: retry)
-        bufferState = worker.bufferState; sourceFailure = worker.sourceFailure
+        state = Parsing(completed: snapshot)
+        loader = Loader(completedWithDuration: duration, sourceSeekable: snapshot.timeline?.seekable, retry: retry)
+        bufferState = loader.bufferState; sourceFailure = loader.sourceFailure
     }
-    deinit { worker.cancel() }
+    deinit { loader.stop() }
     /// Blocking only on the decoder's dedicated executor, never a cooperative task.
-    func next() throws -> NativeMP3PacketParser.Batch? { try worker.next() }
-    func makeReadLease() -> ReadLease { ReadLease(worker: worker) }
-    func seek(to positionMicroseconds: Int64) -> Bool { worker.seek(to: positionMicroseconds) }
-    func updatePlayback(_ state: PCMPlaybackLoadState) throws { try worker.updatePlayback(state) }
-    func snapshot() -> Snapshot { worker.snapshot() }
-    func stop() { worker.cancel() }
-    func waitForExit() async { await worker.waitForExit() }
+    func next() throws -> NativeMP3PacketParser.Batch? { try loader.next(nil) { try Parsing.deliver($0, $1) } }
+    func makeReadLease() -> ReadLease { ReadLease(loader: loader) }
+    func seek(to positionMicroseconds: Int64) -> Bool {
+        (try? loader.seek(to: positionMicroseconds, by: nil, dependency: Parsing.dependency)) ?? false
+    }
+    func updatePlayback(_ state: PCMPlaybackLoadState) throws {
+        try loader.updatePlayback(positionMicroseconds: state.positionMicroseconds, speed: state.speed)
+    }
+    func snapshot() -> Snapshot {
+        loader.snapshot { core in
+            Snapshot(unreadPackets: core.unread, retainedPackets: core.retained, parsedFrames: state.parsedFrames,
+                allocatedBytes: core.allocatedBytes, reading: core.reading, waitingForBudget: core.waitingForBudget,
+                waitingConsumer: core.waitingConsumer, ended: core.ended, cancelled: core.cancelled, exited: core.exited,
+                bufferedRange: core.admittedRange, timeline: state.timeline, progressiveLive: state.progressiveLive,
+                preparedSource: state.preparedSource)
+        }
+    }
+    func stop() { loader.stop() }
+    func waitForExit() async { await loader.waitForExit() }
 
-    fileprivate final class Cursor: @unchecked Sendable { var cancelled = false }
     final class ReadLease: Sendable {
-        private let worker: Worker
-        private let cursor = Cursor()
-        fileprivate init(worker: Worker) { self.worker = worker }
-        func next() throws -> NativeMP3PacketParser.Batch? { try worker.next(cursor) }
-        func cancel() { worker.cancelRead(cursor) }
+        private let loader: Loader, lease: Loader.Lease
+        fileprivate init(loader: Loader) { self.loader = loader; lease = loader.makeLease() }
+        func next() throws -> NativeMP3PacketParser.Batch? { try loader.next(lease) { try Parsing.deliver($0, $1) } }
+        func cancel() { lease.cancel() }
         deinit { cancel() }
     }
 
-    fileprivate final class Worker: @unchecked Sendable {
+    /// Per-packet queue accounting shares the parser's bounded batch.
+    /// Decoder delivery preserves those batches and their PCM boundaries.
+    fileprivate struct Packet: Sendable { let batch: NativeMP3PacketParser.Batch; let index: Int }
+
+    /// The format's loading state: the parse loop's own fields, and the source metadata snapshots read under the
+    /// loader's lock. It holds no reference to the producer.
+    fileprivate final class Parsing: @unchecked Sendable {
+        typealias Loading = Loader.Loading
         private static let loadCheckInterval: Int64 = 1_048_576
-        let bufferState: PCMBufferState
-        let sourceFailure = PCMSourceFailure()
-        private let condition = NSCondition()
-        private let execution = DispatchQueue(label: "AntennaPod.MP3EncodedProducer")
-        private var input: (any MediaByteInput)?
         private let prepareSourceTimeline: Bool
-        private let targetBytes: Int64
         private let rangeRequest: RangeRequest?
         private let initialSeekMicroseconds: Int64
-        private var preparedSource: PreparedSource?
-        /// Per-packet queue accounting shares the original bounded parser batch.
-        /// Decoder delivery preserves those batches and their existing PCM boundaries.
-        private struct Packet: Sendable { let batch: NativeMP3PacketParser.Batch; let index: Int }
-        private var queue = EncodedAudioQueue<Packet>()
-        private var parsedFrames: Int64 = 0
-        private var timeline: MP3SourceTimeline?
+        /// Under the loader's lock.
+        fileprivate private(set) var preparedSource: PreparedSource?
+        fileprivate private(set) var timeline: MP3SourceTimeline?
         // Initial source classification survives EOF's estimated duration.
-        private var progressiveLive: Bool?
-        private var duration: Int64?
-        // Preserve the last admitted range through decoder teardown so the item
-        // owner can distinguish a buffered seek from a new loading period.
-        private var bufferedRange: ClosedRange<Int64>?
-        private var playbackPosition: Int64 = 0
-        private var speed: Float = 1
-        private var checkBudget = true
-        private var reading = false, waiting = false, waitingConsumer = false
-        private var ended = false, cancelled = false, exited = false
-        private var error: (any Error)?
-        private var exitWaiters: [CheckedContinuation<Void, Never>] = []
-        private var failureObserver: Task<Void, Never>?
-        private var retryObserver: Task<Void, Never>?
-        private let retry: PCMSourceRetry?
+        fileprivate private(set) var progressiveLive: Bool?
+        fileprivate private(set) var parsedFrames: Int64 = 0
 
-        init(input: any MediaByteInput, prepareSourceTimeline: Bool, targetBytes: Int64, rangeRequest: RangeRequest?, initialSeekMicroseconds: Int64) {
-            self.rangeRequest = rangeRequest; self.initialSeekMicroseconds = initialSeekMicroseconds
-            retry = input.sourceRetry; bufferState = PCMBufferState(sourceRetry: input.sourceRetry)
-            self.input = input; self.prepareSourceTimeline = prepareSourceTimeline; self.targetBytes = targetBytes
+        init(prepareSourceTimeline: Bool, rangeRequest: RangeRequest?, initialSeekMicroseconds: Int64) {
+            self.prepareSourceTimeline = prepareSourceTimeline; self.rangeRequest = rangeRequest
+            self.initialSeekMicroseconds = initialSeekMicroseconds
         }
-        init(completed snapshot: Snapshot, duration: Int64, retry: PCMSourceRetry?) {
-            self.retry = retry; bufferState = PCMBufferState(sourceRetry: retry)
-            prepareSourceTimeline = true; targetBytes = PlaybackLoadControl.audioTargetBytes
-            rangeRequest = nil; initialSeekMicroseconds = 0; preparedSource = snapshot.preparedSource
-            timeline = snapshot.timeline; progressiveLive = snapshot.progressiveLive
-            self.duration = duration; ended = true; exited = true
-            publish()
+        init(completed snapshot: Snapshot) {
+            prepareSourceTimeline = true; rangeRequest = nil; initialSeekMicroseconds = 0
+            preparedSource = snapshot.preparedSource; timeline = snapshot.timeline; progressiveLive = snapshot.progressiveLive
         }
-        func start() {
-            if let retry {
-                let events = retry.events()
-                retryObserver = Task { [weak self] in
-                    for await _ in events {
-                        guard !Task.isCancelled else { return }
-                        self?.retryChanged()
-                    }
-                }
-            }
-            if let failure = input?.sourceFailure {
-                let events = failure.events()
-                failureObserver = Task { [weak self] in
-                    for await error in events {
-                        guard !Task.isCancelled else { return }
-                        self?.fail(error)
-                    }
-                }
-            }
-            execution.async { self.run() }
-        }
-        func cancelRead(_ cursor: Cursor) {
-            condition.lock(); defer { condition.unlock() }
-            cursor.cancelled = true; condition.broadcast()
-        }
-        func seek(to position: Int64) -> Bool {
-            condition.lock(); defer { condition.unlock() }
-            guard !cancelled, error == nil, !waitingConsumer,
-                  queue.seek(to: position, allowTimeBeyondBuffer: ended),
-                  let selected = queue.nextSample?.packet,
-                  let distance = selected.batch.rollDistances?[selected.index] else { return false }
-            // Native dependencies include the MP3 reservoir and decoder refresh.
-            // If their history was discarded, this cannot be a retained seek.
-            let first = queue.readIndex - distance
-            guard first >= queue.firstIndex, queue.seek(toSampleIndex: first) else { return false }
-            playbackPosition = position
-            checkBudget = true; publish(); condition.broadcast()
-            return true
-        }
-        func next(_ cursor: Cursor? = nil) throws -> NativeMP3PacketParser.Batch? {
-            condition.lock(); defer { condition.unlock() }
-            guard !waitingConsumer else { throw NativeMP3ProcessingInput.Failure.concurrentRead }
-            while !cancelled, cursor?.cancelled != true, error == nil, !ended, queue.unreadCount == 0 {
-                // End this decoder period so its codec and processors can flush
-                // their tails. The presentation owner distinguishes this from EOF.
-                if retry?.requiresDeferredRestart == true || retry?.committedError != nil { return nil }
-                // A replacement decoder must consume available cached packets
-                // before surfacing an outstanding network error. Read waiting is
-                // scoped to this lease, so a retiring decoder cannot block it.
-                if let retry, !retry.snapshot.presentationOwned, let error = retry.currentError,
-                   input?.isWaitingForData == true { throw error }
-                waitingConsumer = true; publish()
-                condition.wait()
-                waitingConsumer = false; publish()
-            }
-            if let error { throw error }
-            if cancelled || cursor?.cancelled == true { throw CancellationError() }
-            guard let first = queue.next()?.packet else { return nil }
+
+        /// The packets a retained seek must decode before its target: the parser's roll distance (the MP3 reservoir
+        /// and decoder refresh); none known refuses the retained seek.
+        static func dependency(_ packet: Packet) -> Int64? { packet.batch.rollDistances?[packet.index] }
+
+        /// Under the loader's lock: a reader's batch, from its first queued packet and the rest of that parser batch.
+        static func deliver(_ first: Packet, _ rest: () -> Packet?) throws -> NativeMP3PacketParser.Batch {
             for index in (first.index + 1)..<first.batch.descriptions.count {
-                guard queue.next()?.packet.index == index else { throw NativeMP3PacketParser.Failure.invalidPacket }
+                guard rest()?.index == index else { throw NativeMP3PacketParser.Failure.invalidPacket }
             }
-            // A seek can consume the retained prefix before a renderer exists.
-            // Recheck the same source policy when that consumption frees bytes;
-            // never use decoder progress as the playback position.
-            if waiting { checkBudget = true; condition.broadcast() }
             guard first.index > 0 else { return first.batch }
             let batch = first.batch
             guard let basic = batch.format.audioStreamBasicDescription else { throw NativeMP3PacketParser.Failure.invalidFormat }
@@ -207,90 +146,19 @@ final class NativeMP3PacketProducer: Sendable {
                 rangeOrigin: batch.rangeOrigin.map { $0 + skippedTime }, sourceTime: batch.startTime + skippedTime,
                 afterFormatChange: batch.afterFormatChange)
         }
-        func updatePlayback(_ state: PCMPlaybackLoadState) throws {
-            condition.lock(); defer { condition.unlock() }
-            if let error { throw error }
-            if cancelled { throw CancellationError() }
-            playbackPosition = state.positionMicroseconds; speed = state.speed
-            queue.retainBackBuffer(at: playbackPosition)
-            checkBudget = true
-            publish()
-            condition.broadcast()
-        }
-        func snapshot() -> Snapshot {
-            condition.lock(); defer { condition.unlock() }
-            return Snapshot(unreadPackets: queue.unreadCount, retainedPackets: queue.retainedCount,
-                parsedFrames: parsedFrames, allocatedBytes: queue.allocatedBytes,
-                reading: reading, waitingForBudget: waiting, waitingConsumer: waitingConsumer,
-                ended: ended, cancelled: cancelled, exited: exited,
-                bufferedRange: bufferedRange, timeline: timeline, progressiveLive: progressiveLive, preparedSource: preparedSource)
-        }
-        func cancel() {
-            condition.lock()
-            guard !cancelled else { condition.unlock(); return }
-            cancelled = true
-            queue.reset(); bufferState.finish()
-            let input = self.input, observer = failureObserver; failureObserver = nil
-            condition.broadcast(); condition.unlock()
-            retryObserver?.cancel(); observer?.cancel(); input?.cancel(); sourceFailure.finish()
-        }
-        private func fail(_ failure: any Error) {
-            condition.lock()
-            guard !cancelled, error == nil else { condition.unlock(); return }
-            // A chosen source error is being delivered after codec/processor
-            // drainage. Later loader cleanup must not erase that remaining PCM.
-            if retry?.committedError != nil { condition.broadcast(); condition.unlock(); return }
-            error = failure
-            queue.reset(); bufferState.finish()
-            let input = self.input
-            condition.broadcast(); condition.unlock()
-            retryObserver?.cancel(); sourceFailure.fail(failure); input?.cancel()
-        }
-        func waitForExit() async {
-            await withCheckedContinuation { continuation in
-                condition.lock()
-                if exited { condition.unlock(); continuation.resume() }
-                else { exitWaiters.append(continuation); condition.unlock() }
-            }
-        }
-        private func retryChanged() {
-            condition.lock(); defer { condition.unlock() }
-            guard !cancelled, error == nil else { return }
-            publish(); bufferState.notifySourceRetryChange(); condition.broadcast()
-        }
-        private func publish() {
-            if !cancelled, error == nil {
-                if let first = queue.firstQueuedTimestampMicroseconds, let last = queue.largestQueuedTimestampMicroseconds {
-                    bufferedRange = first...last
-                } else { bufferedRange = nil }
-            }
-            bufferState.update(.init(bufferedThroughMicroseconds: queue.largestQueuedTimestampMicroseconds,
-                allocatedBytes: queue.allocatedBytes, targetBytes: targetBytes,
-                isLoading: !waiting && !ended, isFinalBuffered: ended,
-                isWaitingForSamples: waitingConsumer,
-                isWaitingForSource: waitingConsumer && input?.isWaitingForData == true,
-                isUsable: !cancelled && error == nil, durationMicroseconds: duration,
-                sourceSeekable: timeline?.seekable))
-        }
-        private func run() {
-            do {
-                while true {
-                    do { try produce(); break }
-                    catch is PCMSourceRetry.RestartUnprepared {
-                        // The previous period never admitted packets. Unwind its
-                        // ID3 cursor/parser and begin at zero on the same lease;
-                        // the input retains retry delay/count and cancellation.
-                        guard retry?.snapshot.prepared == false else { throw NativeMP3PacketParser.Failure.invalidPacket }
-                    }
+
+        func produce(_ loading: Loading) throws {
+            while true {
+                do { try produceOnce(loading); return }
+                catch is PCMSourceRetry.RestartUnprepared {
+                    // The previous period never admitted packets. Unwind its
+                    // ID3 cursor/parser and begin at zero on the same lease;
+                    // the input retains retry delay/count and cancellation.
+                    guard loading.retry?.snapshot.prepared == false else { throw NativeMP3PacketParser.Failure.invalidPacket }
                 }
-            } catch { fail(error) }
-            condition.lock()
-            reading = false; waiting = false; exited = true
-            input = nil
-            let waiters = exitWaiters; exitWaiters.removeAll()
-            condition.unlock()
-            for waiter in waiters { waiter.resume() }
+            }
         }
+
         private struct Positioned {
             let parser: NativeMP3PacketParser
             let source: PreparedSource
@@ -390,39 +258,31 @@ final class NativeMP3PacketProducer: Sendable {
             return nil
         }
 
-        private func produce() throws {
-            guard let input = condition.withLock({ self.input }) else { throw CancellationError() }
+        private func produceOnce(_ loading: Loading) throws {
+            guard let input = loading.input else { throw CancellationError() }
             var positioned = try rangeRequest.flatMap { try prepareRange($0, input: input) }
             if rangeRequest != nil, positioned == nil { input.prepareForIndexedSeek(to: 0) }
             let required = positioned == nil && prepareSourceTimeline ? try MP3RequiredID3Metadata.read(from: input, retainSeekTable: true) : nil
             var parser = try positioned?.parser ?? NativeMP3PacketParser(captureSourceFrame: prepareSourceTimeline)
             defer { parser.close() }
-            var offset: Int64 = positioned?.offset ?? 0, checkPosition: Int64 = positioned?.offset ?? 0, extractedPackets: Int64 = 0
+            var offset: Int64 = positioned?.offset ?? 0, extractedPackets: Int64 = 0
+            loading.setLoadCheckOrigin(offset)
             var pending = positioned?.batches
             var configured = positioned != nil
             var preparingSource: PreparedSource?
             var initialSeekPending = prepareSourceTimeline && rangeRequest == nil && initialSeekMicroseconds > 0
             var staged: [NativeMP3PacketParser.Batch] = []
             if let positioned {
-                condition.withLock {
+                loading.update { facts in
                     preparedSource = positioned.source; timeline = positioned.source.timeline
-                    duration = timeline?.durationMicroseconds; progressiveLive = false
-                    playbackPosition = rangeRequest!.targetMicroseconds
+                    facts.durationMicroseconds = timeline?.durationMicroseconds; facts.sourceSeekable = timeline?.seekable
+                    progressiveLive = false
+                    facts.positionMicroseconds = rangeRequest!.targetMicroseconds
                 }
             }
             while true {
-                condition.lock()
-                while !cancelled && error == nil && checkBudget {
-                    do {
-                        if try queue.shouldContinueLoadingPreparedAudio(at: playbackPosition, speed: speed, targetBytes: targetBytes) {
-                            checkBudget = false; waiting = false; publish(); break
-                        }
-                    } catch { condition.unlock(); throw error }
-                    waiting = true; publish(); condition.wait(); waiting = false
-                }
-                guard !cancelled, error == nil else { condition.unlock(); return }
-                reading = true
-                condition.unlock()
+                guard try loading.awaitBudget() else { return }
+                loading.setReading(true)
                 let reachedEnd: Bool
                 let rawBatches: [NativeMP3PacketParser.Batch]
                 if let prepared = pending {
@@ -471,17 +331,20 @@ final class NativeMP3PacketProducer: Sendable {
                         else { preparingSource = candidate }
                     }
                 }
-                condition.lock()
-                reading = false
-                guard !cancelled, error == nil, retry?.committedError == nil else { condition.unlock(); return }
-                if !configured, !batches.isEmpty {
-                    configured = true; preparedSource = preparedMetadata; timeline = initialTimeline; duration = initialTimeline?.durationMicroseconds
-                    if prepareSourceTimeline {
-                        progressiveLive = input.declaredLength == nil && initialTimeline?.durationMicroseconds == nil
+                loading.setReading(false)
+                if loading.refusesPackets { return }
+                if !configured && !batches.isEmpty || preparedMetadata != nil {
+                    loading.update { facts in
+                        if !configured, !batches.isEmpty {
+                            configured = true; preparedSource = preparedMetadata; timeline = initialTimeline
+                            facts.durationMicroseconds = initialTimeline?.durationMicroseconds; facts.sourceSeekable = initialTimeline?.seekable
+                            if prepareSourceTimeline {
+                                progressiveLive = input.declaredLength == nil && initialTimeline?.durationMicroseconds == nil
+                            }
+                        }
+                        if let preparedMetadata { preparedSource = preparedMetadata }
                     }
                 }
-                if let preparedMetadata { preparedSource = preparedMetadata }
-                condition.unlock()
                 if configured, initialSeekPending {
                     // Hold only the bounded parser bootstrap until its native
                     // dependency metadata is complete. No old-position audio is
@@ -499,9 +362,9 @@ final class NativeMP3PacketProducer: Sendable {
                         let request = RangeRequest(source: preparedMetadata, targetMicroseconds: initialSeekMicroseconds)
                         if let initial = try prepareRange(request, input: input) {
                             parser.close(); parser = initial.parser; positioned = initial
-                            offset = initial.offset; checkPosition = initial.offset
+                            offset = initial.offset; loading.setLoadCheckOrigin(initial.offset)
                             pending = initial.batches; staged.removeAll()
-                            condition.withLock { playbackPosition = initialSeekMicroseconds }
+                            loading.update { $0.positionMicroseconds = initialSeekMicroseconds }
                             continue
                         }
                         // A map with insufficient native history keeps the
@@ -510,9 +373,9 @@ final class NativeMP3PacketProducer: Sendable {
                     }
                     if !staged.isEmpty { batches = staged + batches; staged.removeAll() }
                 }
-                condition.lock()
-                guard !cancelled, error == nil, retry?.committedError == nil else { condition.unlock(); return }
-                do {
+                let parsed = parser.parsedFrames
+                let admitted = try loading.enqueue { append, report in
+                    var added = 0
                     for batch in batches {
                         guard let basic = batch.format.audioStreamBasicDescription else { throw NativeMP3PacketParser.Failure.invalidFormat }
                         var frame = batch.firstFrame
@@ -521,26 +384,18 @@ final class NativeMP3PacketProducer: Sendable {
                             // Source time, so a seek within loaded audio lands where continuous playback is.
                             let sampleTime = batchStart + CMTime(value: frame - batch.firstFrame, timescale: batch.sampleRate)
                             let time = CMTimeConvertScale(sampleTime, timescale: 1_000_000, method: .roundTowardZero).value
-                            try queue.append(Packet(batch: batch, index: index), encodedByteCount: Int(packet.mDataByteSize),
-                                timestampMicroseconds: time)
+                            try append(Packet(batch: batch, index: index), Int(packet.mDataByteSize), time, true)
                             frame += Int64(packet.mVariableFramesInPacket == 0 ? basic.mFramesPerPacket : packet.mVariableFramesInPacket)
+                            added += 1
                         }
                     }
-                } catch { condition.unlock(); throw error }
-                parsedFrames = parser.parsedFrames
-                let added = batches.reduce(0) { $0 + $1.descriptions.count }
-                extractedPackets = Int64(clamping: Int128(extractedPackets) + Int128(added))
-                retry?.recordSamples(added, durationKnown: duration != nil, extractedThrough: extractedPackets)
-                if reachedEnd {
-                    ended = true
-                    if duration == nil, prepareSourceTimeline {
-                        // ProgressiveMediaPeriod.onLoadCompleted estimates only the
-                        // final sample's duration. It does not make a source seekable.
-                        duration = queue.largestQueuedTimestampMicroseconds.map { Int64(clamping: Int128($0) + 10_000) } ?? 0
-                    }
+                    parsedFrames = parsed
+                    extractedPackets = Int64(clamping: Int128(extractedPackets) + Int128(added))
+                    report.extractedThrough = extractedPackets
+                    report.ended = reachedEnd
+                    report.inputPosition = offset
                 }
-                if offset > checkPosition + Self.loadCheckInterval { checkPosition = offset; checkBudget = true }
-                publish(); condition.broadcast(); condition.unlock()
+                guard admitted else { return }
                 if reachedEnd { return }
             }
         }

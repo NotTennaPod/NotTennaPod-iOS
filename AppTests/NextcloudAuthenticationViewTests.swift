@@ -30,7 +30,7 @@ struct NextcloudAuthenticationViewTests {
         let store = try FeedLibraryStore(url: folder.appendingPathComponent("library.sqlite"))
         let accounts = SynchronizationAccounts(store: store, credentials: NextcloudViewCredentials(), makeTransport: { transport })
         let browser = NextcloudViewBrowser()
-        let flow = NextcloudAuthenticationFlow(accounts: accounts) { browser.urls.append($0); return true }
+        let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .app) { browser.urls.append($0); return true }
         do {
             try await body(store, accounts, flow, browser)
             flow.cancel(); await transport.release(); try await store.close()

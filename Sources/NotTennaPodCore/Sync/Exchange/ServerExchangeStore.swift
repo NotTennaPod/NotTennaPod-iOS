@@ -124,8 +124,6 @@ struct ServerOutboxEntry: Sendable {
     var secretIDs: [String]
     var framing: ServerFraming?
     var waiting: [String]?
-
-    var fact: ContractJSON { (try? ContractJSON.decode(bytes)) ?? .null }
 }
 
 /// What one push answered, as the store records it.
@@ -146,7 +144,6 @@ struct ServerPushRecord: Sendable {
 
 extension FeedLibraryStore {
     func serverExchangeState() throws -> ServerExchangeState {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         guard let row = try database.rows("SELECT library_id, account_id, namespace, install_id, cursor, acked_install_seq, next_install_seq, pause_reason, bounds, protocol_version, version_refusals FROM ntp_library WHERE id = 1").first,
               case .text(let library) = row[0], case .text(let account) = row[1], case .text(let namespace) = row[2],
               case .text(let install) = row[3], let acked = row[5].integer, let next = row[6].integer else {
@@ -161,13 +158,6 @@ extension FeedLibraryStore {
                                    acked: acked, nextInstallSeq: next, pause: pause, bounds: ServerBounds(bounds),
                                    refusingProtocol: row[9].integer.map { Int(clamping: $0) },
                                    refusedRequests: pause == .versionUnsupported ? Self.refusedRequests(row[10].text) : [])
-    }
-
-    /// The advertised bounds (`GET /v1/info`), stored for the pusher.
-    func setServerBounds(_ bounds: ContractJSON?) throws {
-        try database.transaction {
-            try database.execute("UPDATE ntp_library SET bounds = ? WHERE id = 1", [try bounds.map { .blob(try $0.canonicalData()) } ?? .null])
-        }
     }
 
     /// The tiny durable transaction before every push (PROTOCOL §15.2): in WAL mode its commit syncs every earlier commit, so
@@ -201,7 +191,6 @@ extension FeedLibraryStore {
     /// Unsent changes: outbox entries without a receipt, drafts, and facts parked behind changes another device may
     /// restore (PROTOCOL §15.5 "changes not yet synchronized").
     public func serverUnsentChanges() throws -> Int {
-        guard serverContext != nil else { return 0 }
         return Int(try database.scalar("SELECT (SELECT count(*) FROM ntp_outbox WHERE receipt IS NULL) + (SELECT count(*) FROM ntp_drafts) + (SELECT count(*) FROM ntp_retained WHERE CAST(lineage AS TEXT) LIKE '%\"parked\"%')"))
     }
 
@@ -364,32 +353,24 @@ extension FeedLibraryStore {
     public func serverOutboxChanges() -> AsyncStream<Void> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            serverOutboxListeners[id] = continuation
+            serverState.outboxListeners[id] = continuation
             continuation.onTermination = { [weak self] _ in Task { await self?.removeServerOutboxListener(id) } }
         }
     }
 
-    private func removeServerOutboxListener(_ id: UUID) { serverOutboxListeners[id] = nil }
+    private func removeServerOutboxListener(_ id: UUID) { serverState.outboxListeners[id] = nil }
 
-    func noteServerOutboxChanged() { for listener in serverOutboxListeners.values { listener.yield(()) } }
+    func noteServerOutboxChanged() { for listener in serverState.outboxListeners.values { listener.yield(()) } }
 
     // MARK: - Sync log reports from the store (PROTOCOL §15.5)
 
     /// A sync log line from the store (a refused write, owed facts recorded late); the newest 50 are kept until the
     /// next exchange logs them.
-    func noteServerDiagnostic(_ kind: String, _ detail: String) {
-        serverDiagnostics.append((kind, detail))
-        if serverDiagnostics.count > 50 { serverDiagnostics.removeFirst(serverDiagnostics.count - 50) }
-    }
+    func noteServerDiagnostic(_ kind: String, _ detail: String) { serverState.note(kind, detail) }
 
-    func takeServerDiagnostics() -> [(kind: String, detail: String)] {
-        // What observations differed in since the last exchange, by field name only: one line, however many feeds.
-        if !observationTally.isEmpty { noteServerDiagnostic("observe", observationTally.line) }
-        observationTally = ObservationDifferenceTally()
-        defer { serverDiagnostics.removeAll() }
-        return serverDiagnostics
-    }
+    /// What the store noted since the last exchange, with one line for the observations' differences.
+    func takeServerDiagnostics() -> [(kind: String, detail: String)] { serverState.takeLogLines() }
 
     /// The installation whose token the exchange sends (PROTOCOL §15.4).
-    public func serverInstallationID() throws -> String? { try serverContext == nil ? nil : serverExchangeState().installID }
+    public func serverInstallationID() throws -> String? { try serverExchangeState().installID }
 }

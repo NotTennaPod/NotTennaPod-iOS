@@ -185,14 +185,76 @@ import Testing
         return timing
     }
 
+    /// A clock that moves only when the test moves it: a sleep wakes when an advance passes its deadline, and what its
+    /// timer does then runs with the wake (the sleep runs on the scheduler's actor).
+    final class TestClock: ServerSyncSchedulerClock, @unchecked Sendable {
+        private struct Sleeper { let id: UUID; let deadline: ContinuousClock.Instant; let continuation: CheckedContinuation<Bool, any Error> }
+        private let lock = NSLock()
+        private var current = ContinuousClock.now
+        private var sleepers: [Sleeper] = []
+        private var woken = 0
+        var now: ContinuousClock.Instant { lock.withLock { current } }
+        /// Sleeps woken by an advance whose timers have not run yet.
+        var waking: Int { lock.withLock { woken } }
+
+        nonisolated(nonsending) func sleep(until deadline: ContinuousClock.Instant) async throws {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                // True when an advance woke it (then counted in `waking` until it returns).
+                let advanced = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, any Error>) in
+                    let ready: Bool = lock.withLock {
+                        if deadline <= current || Task.isCancelled { return true }
+                        sleepers.append(Sleeper(id: id, deadline: deadline, continuation: continuation))
+                        return false
+                    }
+                    if ready { if Task.isCancelled { continuation.resume(throwing: CancellationError()) } else { continuation.resume(returning: false) } }
+                }
+                if advanced { lock.withLock { woken -= 1 } }
+            } onCancel: {
+                let cancelled: Sleeper? = lock.withLock {
+                    guard let index = sleepers.firstIndex(where: { $0.id == id }) else { return nil }
+                    return sleepers.remove(at: index)
+                }
+                cancelled?.continuation.resume(throwing: CancellationError())
+            }
+        }
+
+        func advance(by duration: Duration) {
+            let due: [Sleeper] = lock.withLock {
+                current = current.advanced(by: duration)
+                let due = sleepers.filter { $0.deadline <= current }
+                sleepers.removeAll { $0.deadline <= current }
+                woken += due.count
+                return due
+            }
+            for sleeper in due { sleeper.continuation.resume(returning: true) }
+        }
+    }
+
     let engine = Engine()
     let network = Network()
     let outbox = AsyncStream<Void>.makeStream()
 
     func scheduler(hints: (any ServerChangeHintSource)? = nil, timing: ServerSyncScheduler.Timing = fast,
-                   snapshotsNeedForeground: Bool = false) -> ServerSyncScheduler {
+                   snapshotsNeedForeground: Bool = false, clock: (any ServerSyncSchedulerClock)? = nil) -> ServerSyncScheduler {
         ServerSyncScheduler(engine: engine, hints: hints, outbox: { [stream = outbox.stream] in stream }, network: network, timing: timing,
-                            snapshotsNeedForeground: snapshotsNeedForeground)
+                            snapshotsNeedForeground: snapshotsNeedForeground, clock: clock ?? ServerSyncContinuousClock())
+    }
+
+    /// Moves `clock` on and waits until every timer that came due has done what it does (a trigger runs with its wake).
+    func advance(_ clock: TestClock, by duration: Duration, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        clock.advance(by: duration)
+        try await waitUntil({ clock.waking == 0 }, sourceLocation: sourceLocation)
+    }
+
+    /// Moves `clock` on by `step` until `condition` holds, the scheduler settling after each step.
+    func advance(_ clock: TestClock, by step: Duration, until condition: @MainActor () -> Bool, _ scheduler: ServerSyncScheduler,
+                 sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        for _ in 0..<100 where !condition() {
+            try await advance(clock, by: step, sourceLocation: sourceLocation)
+            try await settled(scheduler, sourceLocation: sourceLocation)
+        }
+        #expect(condition(), sourceLocation: sourceLocation)
     }
 
     func waitUntil(_ condition: @MainActor () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
@@ -208,7 +270,8 @@ import Testing
     }
 
     @Test func launchExchangesAndLocalActionsArePushedTogetherAfterTheDebounce() async throws {
-        let scheduler = scheduler()
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
         scheduler.start()
         try await waitUntil { scheduler.history.count == 1 }
         #expect(scheduler.history.element(0) == [.launch])
@@ -218,6 +281,10 @@ import Testing
         try await waitUntil { scheduler.debouncing }
         scheduler.localChange()
         scheduler.localChange()
+        // Just before the debounce: nothing yet; at it: the push.
+        try await advance(clock, by: Self.fast.debounce - .milliseconds(1))
+        #expect(scheduler.history.count == 1 && scheduler.debouncing, "the push waits for the debounce: \(scheduler.history)")
+        try await advance(clock, by: .milliseconds(1))
         try await waitUntil { scheduler.history.count == 2 }
         try await settled(scheduler)
         #expect(scheduler.history.count == 2 && scheduler.history.element(1) == [.localChange], "\(scheduler.history)")
@@ -278,7 +345,8 @@ import Testing
         throttled.retryAfter = 3_600
         engine.queue(throttled)
         let hints = Hints()
-        let scheduler = scheduler(hints: hints)
+        let clock = TestClock()
+        let scheduler = scheduler(hints: hints, clock: clock)
         scheduler.start()
         try await waitUntil { scheduler.lastReport?.retryAfter == 3_600 }
         try await settled(scheduler)
@@ -286,7 +354,10 @@ import Testing
         scheduler.localChange()
         try await waitUntil { hints.connections == 1 }
         hints.send(ServerHead(logID: engine.head.logID, epoch: 1, seq: 9))
-        try await Task.sleep(for: .milliseconds(300)) // debounce and polling intervals pass
+        try await waitUntil { scheduler.pendingTriggers.contains(.hint) }
+        // The debounce and several polling intervals pass, short of the deadline.
+        try await advance(clock, by: Self.fast.debounce + Self.fast.polling * 3)
+        try await settled(scheduler)
         #expect(engine.log.count == 1, "nothing automatic before the deadline: \(scheduler.history)")
         #expect(await scheduler.synchronizeNow() != nil, "Synchronize now runs at once")
         #expect(engine.log.count == 2)
@@ -300,11 +371,18 @@ import Testing
         engine.queue(failed)
         var timing = Self.fast
         timing.polling = .seconds(3_600)
-        let scheduler = scheduler(timing: timing)
+        let clock = TestClock()
+        let scheduler = scheduler(timing: timing, clock: clock)
         scheduler.start()
         try await waitUntil { scheduler.lastReport?.retryAfter == 0.4 }
+        try await settled(scheduler)
         scheduler.localChange()
         scheduler.localChange()
+        // Past the debounce, just before the deadline: nothing; at it: one exchange for both.
+        try await advance(clock, by: .milliseconds(399))
+        try await settled(scheduler)
+        #expect(engine.log.count == 1, "the local changes wait for the deadline: \(scheduler.history)")
+        try await advance(clock, by: .milliseconds(1))
         try await waitUntil { engine.log.count == 2 }
         try await settled(scheduler)
         #expect(engine.log.count == 2, "one exchange at the deadline: \(scheduler.history)")
@@ -317,7 +395,8 @@ import Testing
         paused.pause = .signIn
         engine.queue(paused)
         let hints = Hints()
-        let scheduler = scheduler(hints: hints)
+        let clock = TestClock()
+        let scheduler = scheduler(hints: hints, clock: clock)
         scheduler.start()
         try await waitUntil { scheduler.history.count == 1 }
         try await settled(scheduler)
@@ -325,7 +404,8 @@ import Testing
         scheduler.setForeground(true)
         scheduler.localChange()
         hints.send(ServerHead(logID: engine.head.logID, epoch: 1, seq: 9))
-        try await Task.sleep(for: .milliseconds(300)) // several polling and debounce intervals: nothing may start
+        // Several polling and debounce intervals: nothing may start.
+        try await advance(clock, by: Self.fast.debounce + Self.fast.polling * 3)
         try await settled(scheduler)
         #expect(scheduler.history.count == 1, "paused: \(scheduler.history)")
         // What the person asks for still runs and tells why nothing happened.
@@ -338,6 +418,7 @@ import Testing
         try await waitUntil { scheduler.history.count == 3 }
         #expect(scheduler.pause == nil)
         scheduler.localChange()
+        try await advance(clock, by: Self.fast.debounce)
         try await waitUntil { scheduler.history.count >= 4 }
         await scheduler.stop()
     }
@@ -391,15 +472,18 @@ import Testing
     @Test func withoutChangeHintsItPollsEveryInterval() async throws {
         let hints = Hints()
         hints.failure = ServerChangeHintError.unsupported
-        let scheduler = scheduler(hints: hints)
+        let clock = TestClock()
+        let scheduler = scheduler(hints: hints, clock: clock)
         scheduler.start()
         scheduler.setForeground(true)
-        try await waitUntil { scheduler.history.filter { $0.contains(.poll) }.count >= 2 }
+        try await waitUntil { hints.connections == 1 }
+        try await advance(clock, by: Self.fast.polling, until: { scheduler.history.filter { $0.contains(.poll) }.count >= 2 }, scheduler)
         #expect(hints.connections == 1, "an older server is not asked again while the scene stays active")
         scheduler.setForeground(false)
         try await settled(scheduler)
         let count = scheduler.history.count
-        try await Task.sleep(for: .milliseconds(300))
+        try await advance(clock, by: Self.fast.polling * 3)
+        try await settled(scheduler)
         #expect(scheduler.history.count == count, "no polling in the background")
         await scheduler.stop()
     }
@@ -408,20 +492,22 @@ import Testing
         let hints = Hints()
         var timing = Self.fast
         timing.reconnect = .seconds(2)
-        let scheduler = scheduler(hints: hints, timing: timing)
+        let clock = TestClock()
+        let scheduler = scheduler(hints: hints, timing: timing, clock: clock)
         scheduler.start()
         scheduler.setForeground(true)
         try await waitUntil { hints.connections == 1 }
         hints.send(engine.head)
         try await waitUntil { scheduler.hintsConnected }
         hints.drop()
-        try await waitUntil { scheduler.history.contains { $0.contains(.poll) } }
-        try await waitUntil { hints.connections == 2 }
+        try await waitUntil { !scheduler.hintsConnected }
+        try await advance(clock, by: timing.polling, until: { scheduler.history.contains { $0.contains(.poll) } }, scheduler)
+        try await advance(clock, by: timing.polling, until: { hints.connections == 2 }, scheduler)
         hints.send(engine.head)
         try await waitUntil { scheduler.hintsConnected }
         try await settled(scheduler)
         let count = scheduler.history.count
-        try await Task.sleep(for: .milliseconds(300))
+        try await advance(clock, by: timing.polling * 3)
         try await settled(scheduler)
         #expect(scheduler.history.count == count, "connected again: no more polling")
         await scheduler.stop()
@@ -494,6 +580,7 @@ import Testing
         // Backed off to 320 ms; this connection stays up past stableAfter, then drops.
         hints.dropsAtOnce = false
         try await waitUntil { hints.connections == 5 && scheduler.hintsConnected }
+        // A real wait: the connection's own time up past `stableAfter` is what this case measures (the backoff's gaps).
         try await Task.sleep(for: .milliseconds(350))
         hints.dropsAtOnce = true
         hints.drop()
@@ -596,10 +683,11 @@ import Testing
 
     @Test func withoutAPermittedNetworkItWaitsForTheNetwork() async throws {
         network.permittedNow = false
-        let scheduler = scheduler()
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
         scheduler.start()
         scheduler.localChange()
-        try await Task.sleep(for: .milliseconds(150))
+        try await advance(clock, by: Self.fast.debounce * 3)
         try await settled(scheduler)
         #expect(scheduler.history.isEmpty, "mobile data not allowed: nothing is sent")
         network.permittedNow = true
@@ -613,10 +701,13 @@ import Testing
     @Test func aProhibitedNetworkOpensNoHintStream() async throws {
         network.permittedNow = false
         let hints = Hints()
-        let scheduler = scheduler(hints: hints)
+        let clock = TestClock()
+        let scheduler = scheduler(hints: hints, clock: clock)
         scheduler.start()
         scheduler.setForeground(true)
-        try await Task.sleep(for: .milliseconds(300))
+        try await settled(scheduler)
+        try await advance(clock, by: Self.fast.polling * 3)
+        try await settled(scheduler)
         #expect(hints.connections == 0 && engine.log.isEmpty, "nothing over a prohibited network")
         network.permittedNow = true
         try await waitUntil { hints.connections == 1 && engine.log.count == 1 }
@@ -892,7 +983,7 @@ import Testing
         scheduler.start()
         try await waitUntil { scheduler.isExchanging }
         let tap = Task { await scheduler.synchronizeNow() }
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitUntil { scheduler.pendingTriggers.contains(.requested) }
         engine.release()
         let report = await tap.value
         #expect(report?.acknowledged == 2, "the exchange after the running one")
@@ -991,11 +1082,11 @@ import Testing
         scheduler.start()
         for index in 0..<10 { engine.continuation.yield(.libraryChanged(Self.changes(episode: Int64(index)))) }
         try await waitUntil { reloads.count == 2 }
-        try await Task.sleep(for: .milliseconds(300))
-        #expect(reloads.count == 2, "one at once, one trailing: \(reloads.count)")
-        if reloads.count == 2 { #expect(reloads[0].duration(to: reloads[1]) >= .milliseconds(490)) }
-        // The trailing delivery is the union of what arrived meanwhile: nothing is lost.
+        #expect(reloads[0].duration(to: reloads[1]) >= .milliseconds(490))
+        // The trailing delivery is the union of what arrived meanwhile: nothing is lost, and nothing is left to deliver,
+        // so no third reload follows.
         #expect(Set(delivered.flatMap(\.episodes.keys)) == Set(0..<10))
+        #expect(reloads.count == 2, "one at once, one trailing: \(reloads.count)")
         await scheduler.stop()
     }
 
@@ -1103,7 +1194,8 @@ import Testing
     /// While a recovery waits for playback to pause (its download or switch), hints, polls and local changes do not ask
     /// the server again at every trigger; the pause runs it.
     @Test func aRecoveryWaitingForThePauseRunsAtThePauseNotAtEveryTrigger() async throws {
-        let scheduler = scheduler()
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
         scheduler.start()
         try await waitUntil { scheduler.history.count == 1 }
         try await settled(scheduler)
@@ -1115,7 +1207,8 @@ import Testing
         _ = await scheduler.synchronizeNow()
         let before = engine.log.count
         scheduler.localChange()
-        try await Task.sleep(for: .milliseconds(300))
+        try await advance(clock, by: Self.fast.debounce + Self.fast.polling * 3)
+        try await settled(scheduler)
         #expect(engine.log.count == before, "a local change waits for the pause: \(engine.log)")
         scheduler.playbackChanged(playing: false)
         try await waitUntil { engine.log.count > before }
@@ -1128,13 +1221,16 @@ import Testing
         var failed = ServerExchangeReport()
         failed.retryAfter = 0.2
         engine.queue(failed)
-        let scheduler = scheduler()
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
         scheduler.start()
         try await waitUntil { scheduler.lastReport?.retryAfter == 0.2 }
         try await settled(scheduler)
         scheduler.localChange()
         scheduler.suspendForBackground()
-        try await Task.sleep(for: .milliseconds(500)) // past the retry deadline and the debounce
+        // Past the retry deadline and the debounce.
+        try await advance(clock, by: .milliseconds(500))
+        try await settled(scheduler)
         #expect(engine.log.count == 1, "nothing after the grant expired: \(scheduler.history)")
         scheduler.setExpedited(true) // a new grant
         try await waitUntil { engine.log.count == 2 }
@@ -1159,7 +1255,8 @@ import Testing
     }
 
     @Test func stoppingEndsTheRunningExchangeAndEveryTrigger() async throws {
-        let scheduler = scheduler()
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
         engine.hold()
         scheduler.start()
         try await waitUntil { scheduler.isExchanging }
@@ -1167,7 +1264,7 @@ import Testing
         #expect(engine.cancelled == 1)
         scheduler.localChange()
         scheduler.setForeground(true)
-        try await Task.sleep(for: .milliseconds(100))
+        try await advance(clock, by: Self.fast.debounce + Self.fast.polling * 3)
         #expect(scheduler.history.count == 1 && !scheduler.hasPendingWork)
     }
 

@@ -196,7 +196,7 @@ final class FeedAuthenticationTests: XCTestCase {
         app.buttons["Confirm"].tapWhenSettled()
         XCTAssertTrue(app.buttons["feedAuthenticationCancel"].waitForExistence(timeout: 10))
         app.buttons["feedAuthenticationCancel"].tap()
-        XCTAssertTrue(app.buttons["addRSS"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["addRSS"].waitUntilExists(timeout: 5))
         XCTAssertFalse(app.otherElements["feedPreviewCard"].exists)
     }
     @MainActor private func waitForAuthorized(_ expected: Int, path: String) async throws {
@@ -221,6 +221,6 @@ extension XCUIApplication {
     func subscribeAfterSystemSheet() {
         let subscribe = buttons["subscribeFeed"]
         subscribe.tapWhenSettled()
-        if !subscribe.waitForNonExistence(timeout: 3), subscribe.exists { subscribe.tapWhenSettled() }
+        if !subscribe.waitUntilGone(timeout: 3), subscribe.exists { subscribe.tapWhenSettled() }
     }
 }

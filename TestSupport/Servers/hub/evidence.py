@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 
 SAFE_EVENT_FIELDS = {"seq", "t", "wall_ms", "source", "kind", "pid", "code", "commit", "server_commit",
-                     "web_commit", "clock_offset", "clock_offset_ms", "passed", "seconds", "number", "status",
+                     "web_commit", "clock_offset", "passed", "seconds", "number", "status",
                      "method", "protocol", "set_up", "graceful"}
 
 
@@ -42,7 +42,7 @@ def retain(run: Path, destination: Path, identity: str, candidate: dict, termina
     parent = destination / commits
     private_directory(destination)
     private_directory(parent)
-    target = parent / f"{label}-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:12]}"
+    target = parent / f"{label}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:12]}"
     private_directory(target)
     private = target / "private"
     private_directory(private)

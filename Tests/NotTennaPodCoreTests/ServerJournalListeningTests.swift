@@ -20,7 +20,7 @@ import Testing
 
     /// Overlapping sessions: this phone listens (its saves not exported yet) while another device's later listening of the
     /// episode arrives. Its last played and history show at once; marks that freeze both hide them.
-    @Test(arguments: [false, true]) func anotherDevicesNewerListeningShowsDuringUnexportedListening(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func anotherDevicesNewerListeningShowsDuringUnexportedListening(mutated: Bool) async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store
         if mutated { await store.setAdoptionFaultsForTesting([.recordsOnlyListening]) }
@@ -48,7 +48,8 @@ import Testing
     /// listening, a remote entry a minute and an hour later): the cut removes the remote entry and the history shows this
     /// phone's unexported save, which no remote cut can cover. Taking the unexported listening from what the row showed
     /// (the first revision, a mutation) keeps the removed remote time.
-    @Test(arguments: [(5, Int64(60_000), false), (30, Int64(3_600_000), false), (5, Int64(60_000), true)])
+    @Test(arguments: TestSeeds.pick([(5, Int64(60_000), false), (30, Int64(3_600_000), false), (5, Int64(60_000), true)],
+                                    short: [(5, Int64(60_000), false), (30, Int64(3_600_000), false)]))
     func aRemoteHistoryCutLeavesOnlyTheUnexportedListening(seconds: Int, later: Int64, mutated: Bool) async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store
@@ -71,7 +72,7 @@ import Testing
 
     /// A save below an already shown remote time changes nothing the row shows, yet it is this phone's unexported entry: a
     /// later remote cut must leave it, not an empty history.
-    @Test(arguments: [false, true]) func aSaveBelowARemoteTimeSurvivesTheRemoteCut(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aSaveBelowARemoteTimeSurvivesTheRemoteCut(mutated: Bool) async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store
         if mutated { await store.setAdoptionFaultsForTesting([.displayedRowListening]) }
@@ -94,7 +95,7 @@ import Testing
 
     /// Another device's later listening, then an accepted value that lowers it (its normalized time) while this phone's
     /// earlier listening is still unexported: last played and history show the lowered value, not the one replaced.
-    @Test(arguments: [false, true]) func aLoweredRemoteValueIsShownOverTheReplacedOne(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aLoweredRemoteValueIsShownOverTheReplacedOne(mutated: Bool) async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store
         if mutated { await store.setAdoptionFaultsForTesting([.displayedRowListening]) }

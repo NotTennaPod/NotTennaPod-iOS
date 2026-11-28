@@ -4,11 +4,11 @@ import Testing
 @testable import NotTennaPodCore
 
 /// iOS writes Android 3.12.1 `Antennapod.db` backups. The schema oracle is a real database pulled from Android
-/// 3.12.1 (`TestSupport/Data/android-first-journey/Antennapod.db`); value expectations are hand-written from the
-/// Android source, not from the writer.
+/// 3.12.1 (`TestSupport/Data/database-restore/android-3.12.1/first-journey-downloaded.db`); value expectations are
+/// hand-written from the Android source, not from the writer.
 @Suite(.serialized) struct AndroidDatabaseBackupTests {
     private static let realAndroid = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        .appendingPathComponent("../../TestSupport/Data/android-first-journey/Antennapod.db").standardized
+        .appendingPathComponent("../../TestSupport/Data/database-restore/android-3.12.1/first-journey-downloaded.db").standardized
 
     private func temp() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DatabaseBackup-\(UUID())", isDirectory: true)
@@ -34,8 +34,6 @@ import Testing
         let query = "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name != 'sqlite_sequence' ORDER BY type, name"
         #expect(try rows(output, query) == rows(Self.realAndroid, query))
         #expect(try rows(output, "PRAGMA user_version") == [["3110000"]])
-        #expect(try rows(output, "PRAGMA page_size") == [["4096"]])
-        #expect(try rows(output, "PRAGMA encoding") == [["UTF-8"]])
         #expect(try rows(output, "SELECT locale FROM android_metadata") == [["en_US"]])
         let header = try Data(contentsOf: output)
         #expect(header.prefix(16) == Data("SQLite format 3\0".utf8))

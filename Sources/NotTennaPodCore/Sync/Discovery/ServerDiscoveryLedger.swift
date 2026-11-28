@@ -62,7 +62,6 @@ extension FeedLibraryStore {
     /// partial index of the ledger (`ntp_ledger_pending_occurrence`, `ntp_ledger_unnotified`), so a read is
     /// proportional to the entries it takes, never to the settled releases.
     func serverLedgerEntries(_ selection: ServerLedgerSelection) throws -> [ServerLedgerEntry] {
-        guard serverContext != nil else { return [] }
         let condition = switch selection {
         case .pending: "l.state = 'pending'"
         case .unnotified: "l.notified = 0"
@@ -78,19 +77,10 @@ extension FeedLibraryStore {
         return result.sorted { $0.rowid < $1.rowid }.map(\.entry)
     }
 
-    /// The local episodes of releases the automatic download takes in place of NEW episodes (PROTOCOL §9.9, §9.10): pending
-    /// entries of episodes that are here, not played. Nil in a standalone library.
-    public func serverReleaseCandidates() throws -> Set<Int64>? {
-        guard serverContext != nil else { return nil }
-        return try database.transaction(write: false) {
-            Set(try serverLedgerEntries(.pending).map(\.localID))
-        }
-    }
-
     /// The automatic download is done with these releases: requested, or no longer wanted (played, gone, without
     /// media, downloaded already). A blocked attempt never calls this; its entry stays pending.
     public func finishServerReleases(_ localIDs: Set<Int64>) throws {
-        guard serverContext != nil, !localIDs.isEmpty else { return }
+        guard !localIDs.isEmpty else { return }
         try write(.local) {
             for entry in try serverLedgerEntries(.pending) where localIDs.contains(entry.localID) {
                 try database.execute("UPDATE ntp_ledger SET state = 'done' WHERE generation_id = ? AND occurrence = ?",
@@ -103,33 +93,39 @@ extension FeedLibraryStore {
     /// podcast's title, artwork and count. The count is AntennaPod's, the podcast's NEW episodes, or the number of
     /// releases when more (a release the Inbox does not show: `queue`, `nothing`).
     public func serverReleaseNotifications() throws -> [ServerReleaseNotification] {
-        guard serverContext != nil else { return [] }
         return try database.transaction(write: false) {
             var byFeed: [Int64: [ServerLedgerEntry]] = [:]
             for entry in try serverLedgerEntries(.unnotified) { byFeed[entry.feedID, default: []].append(entry) }
-            var result: [ServerReleaseNotification] = []
+            var shown: [(feed: LibraryFeed, entries: [ServerLedgerEntry])] = []
             for (feedID, entries) in byFeed.sorted(by: { $0.key < $1.key }) {
                 guard let feed = try loadFeedHeader(feedID), try !isHiddenFeed(feedID) else { continue }
+                shown.append((feed, entries))
+            }
+            // NEW is −1 (`EpisodePlayState.new`); staged episodes no list shows are left out. Counted from the keys of the
+            // podcasts' NEW episodes (`episode_list_keys_new`; `LibrarySchema21.keys`, also while the fill runs), every
+            // notifying podcast in one statement: the episodes the fill has not reached are read once.
+            let notifying = shown.filter { $0.feed.keepUpdated && $0.feed.showEpisodeNotification }.map(\.feed.id)
+            var newCounts: [Int64: Int] = [:]
+            if !notifying.isEmpty {
+                let counted = LibrarySchema21.keys { "SELECT k.feed_id AS feed_id FROM \($0) k WHERE k.feed_id IN (SELECT value FROM json_each(?1)) AND k.state = -1 AND k.hidden = 0" }
+                for row in try database.rows("SELECT feed_id, count(*) FROM (\(counted)) GROUP BY feed_id", [.text(ContractJSON.array(notifying.map(ContractJSON.integer)).canonicalText)]) {
+                    if let feed = row[0].integer, let count = row[1].integer { newCounts[feed] = Int(count) }
+                }
+            }
+            return shown.map { feed, entries in
                 let keys = entries.map { ServerReleaseNotification.Key(generation: $0.generation, occurrence: $0.occurrence) }
                 guard feed.keepUpdated, feed.showEpisodeNotification else {
-                    result.append(.init(feedID: feedID, title: nil, imageURL: nil, count: 0, keys: keys))
-                    continue
+                    return ServerReleaseNotification(feedID: feed.id, title: nil, imageURL: nil, count: 0, keys: keys)
                 }
-                // NEW is −1 (`EpisodePlayState.new`); staged episodes no list shows are left out: the visible counts
-                // (schema 21) once complete, else the records.
-                let newCount = keyedReads
-                    ? Int(try database.rows("SELECT new_count FROM feed_list_counts WHERE feed_id = ?", [.integer(feedID)]).first?.first?.integer ?? 0)
-                    : Int(try database.scalar("SELECT count(*) FROM episodes WHERE feed_id = ? AND json_extract(CAST(record AS TEXT), '$.userState.playState') = -1 AND id NOT IN (SELECT episode_id FROM ntp_hidden_episodes)",
-                                              [.integer(feedID)]))
-                result.append(.init(feedID: feedID, title: feed.title, imageURL: feed.metadata.imageURL, count: max(newCount, entries.count), keys: keys))
+                return ServerReleaseNotification(feedID: feed.id, title: feed.title, imageURL: feed.metadata.imageURL,
+                                                 count: max(newCounts[feed.id] ?? 0, entries.count), keys: keys)
             }
-            return result
         }
     }
 
     /// The releases were notified (or need no notification: notifications off).
     public func markServerReleasesNotified(_ keys: [ServerReleaseNotification.Key]) throws {
-        guard serverContext != nil, !keys.isEmpty else { return }
+        guard !keys.isEmpty else { return }
         try write(.local) {
             for key in keys {
                 try database.execute("UPDATE ntp_ledger SET notified = 1 WHERE generation_id = ? AND occurrence = ?", [.text(key.generation), .text(key.occurrence)])

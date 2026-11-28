@@ -171,7 +171,7 @@ actor GateDecoder: PCMDecoding {
     nonisolated let sampleRate: Int
     nonisolated let channels: Int
     nonisolated let startFrame: Int64
-    private let base: NativePCMDecoder
+    private let base: PCMReferenceDecoder
     private let blockOnRead: Int
     private var reads = 0
     private var entered = false
@@ -181,7 +181,7 @@ actor GateDecoder: PCMDecoding {
 
     init(url: URL, blockOnRead: Int, bufferState: PCMBufferState? = nil) throws {
         self.bufferState = bufferState
-        base = try NativePCMDecoder(url: url)
+        base = try PCMReferenceDecoder(url: url)
         sampleRate = base.sampleRate
         channels = base.channels
         startFrame = base.startFrame

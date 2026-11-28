@@ -196,7 +196,10 @@ private extension EpisodeNotificationPublication {
         self.delivery = delivery; self.failed = failed
     }
 
+#if NTP_TEST_SEAMS
+    /// Host tests: whether the lifetime is over.
     public var isStopped: Bool { lifetime.isOver }
+#endif
 
     public func wake() {
         guard !lifetime.isOver else { return }

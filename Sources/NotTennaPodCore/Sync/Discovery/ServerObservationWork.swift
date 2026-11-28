@@ -79,8 +79,7 @@ extension FeedLibraryStore {
     /// this process does not own), with the refresh's parse of them when given. Returns whether more are ready.
     @discardableResult
     func recordDeferredObservations(feedID: Int64?, inputs: [Int64: ServerCatalogParse.Item] = [:], now: Date = Date()) throws -> Bool {
-        guard serverContext != nil else { return false }
-        let skip = feedID == nil ? drainingObservationFeeds : []
+        let skip = feedID == nil ? serverState.drainingObservationFeeds : []
         let time = try milliseconds(now)
         guard let feed = try readyObservationFeeds(feedID, skipping: skip, now: time).first else { return false }
         let listed = try listedObservationCount(feed)
@@ -127,7 +126,7 @@ extension FeedLibraryStore {
     }
 
     func drainingObservations(_ feedID: Int64, _ draining: Bool) {
-        if draining { drainingObservationFeeds.insert(feedID) } else { drainingObservationFeeds.remove(feedID) }
+        if draining { serverState.drainingObservationFeeds.insert(feedID) } else { serverState.drainingObservationFeeds.remove(feedID) }
     }
 
     /// Records a feed's listed observations, one bounded transaction at a time (the store is free between them), with

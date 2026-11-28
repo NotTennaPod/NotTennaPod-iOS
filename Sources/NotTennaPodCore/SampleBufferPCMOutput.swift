@@ -34,7 +34,7 @@ extension PCMPresentationTransport {
 /// Seek/replacement closes this generation and constructs another output at frame zero.
 @MainActor final class SampleBufferPCMOutput {
     enum State: Equatable { case idle, paused, playing, buffering, ended, failed, closed }
-    enum Failure: Error, Equatable { case invalidCapacity, full, enqueueInProgress, finished, closed, invalidClock, invalidPacket, unsupportedRate }
+    enum Failure: Error, Equatable { case invalidCapacity, full, enqueueInProgress, finished, closed, invalidClock, unsupportedRate }
     private(set) var state: State = .idle
     private(set) var wantsPlayback = false
     private(set) var writtenFrames: Int64 = 0

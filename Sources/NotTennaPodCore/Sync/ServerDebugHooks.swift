@@ -3,7 +3,7 @@ import Foundation
 import Synchronization
 
 /// DEBUG only: what the acceptance hub's bridge observes inside the store and the exchange (the app's
-/// `-test-hub-bridge`, `-test-sync-crash-at` and `-test-sync-clock-offset-ms`, `App/HubBridge.swift`). Nothing here
+/// `-test-hub-bridge` and `-test-sync-crash-at`, `UITestFixtures/HubBridge.swift`). Nothing here
 /// changes what the store or the exchange does: the observer is told, and only the recorder's action clock moves.
 /// Release builds compile none of it.
 public enum ServerDebugHooks {
@@ -41,8 +41,8 @@ public enum ServerDebugHooks {
 
     public static func install(_ observer: Observer?) { state.withLock { $0.observer = observer } }
 
-    /// `-test-sync-clock-offset-ms`: moves the recorder's action clock (`client_time`) only; never the wall clock of
-    /// rows, playback, retries or time-outs.
+    /// Moves the recorder's action clock (`client_time`) only; never the wall clock of rows, playback, retries or
+    /// time-outs. Set by host tests; no launch argument sets it.
     public static func setActionClockOffset(milliseconds: Int64) { state.withLock { $0.clockOffset = milliseconds } }
 
     static var observer: Observer? { state.withLock { $0.observer } }

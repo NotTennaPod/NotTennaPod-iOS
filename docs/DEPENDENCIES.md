@@ -54,8 +54,8 @@ name does not establish every profile or route.
 HTTP transport stays outside the codec libraries. Network, avfilter, encoders,
 GPL, nonfree and version3 configurations remain disabled. Six static libraries
 are merged: avformat, avcodec, avutil, swresample, swscale and dav1d. No external
-codec binary is downloaded. Omitting the profile retains the historical narrow
-Vorbis/Opus build for reproduction, but does not reproduce the current app artifact.
+codec binary is downloaded. The profile is required: `Tools/build-codec.py` builds
+nothing else.
 
 The dependency's generated headers retain upstream notices. The unchanged LGPL
 text is in `Licenses/FFmpeg-LGPL-2.1.txt`; source license details are in

@@ -18,8 +18,8 @@ import Foundation
 
     /// The policies of the store's server library.
     public static func load(store: FeedLibraryStore) async throws -> ServerAccountPolicyBacking {
-        guard let values = try await store.serverAccountPolicies() else { throw ServerRecordingError.notAServerLibrary }
-        return ServerAccountPolicyBacking(store: store, values: values)
+        guard store.isServerLibrary else { throw ServerRecordingError.notAServerLibrary }
+        return ServerAccountPolicyBacking(store: store, values: try await store.serverAccountPolicies())
     }
 
     public var newEpisodesAction: NewEpisodesAction? { values.newEpisodesAction }

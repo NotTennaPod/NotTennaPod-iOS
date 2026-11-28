@@ -7,11 +7,7 @@ final class FeedAutoDownloadTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18775/feed.xml?session=\(session)"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18775/feed.xml?session=\(session)")
         XCTAssertTrue(app.buttons["feedSettings"].waitForExistence(timeout: 5)); app.buttons["feedSettings"].tap()
         tapRow("feedSettingsAutoDownload", app)
         XCTAssertTrue(app.buttons["feedAutoDownload-1"].waitForExistence(timeout: 5))
@@ -38,13 +34,13 @@ final class FeedAutoDownloadTests: XCTestCase {
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 5)); app.buttons["subscriptionFeed-1"].tap()
         _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18775/arm?session=\(session)")!)
         app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Keep episode")).firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Keep episode")).firstMatch.waitUntilExists(timeout: 15))
         // IDs follow the response order: existing1, Keep2, Skip3.
         let keep = app.buttons["episode-action-2"], skip = app.buttons["episode-action-3"]
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Play"), object: keep)], timeout: 25)
         XCTAssertEqual(skip.label, "Download")
         app.buttons["QueueFragment"].tap()
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Keep episode")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Keep episode")).firstMatch.waitUntilExists(timeout: 5))
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Skip episode")).firstMatch.exists)
     }
     @MainActor private func tapRow(_ id: String, _ app: XCUIApplication) {

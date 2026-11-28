@@ -13,7 +13,7 @@ struct GpodderAuthenticationFlowTests {
         let store = try FeedLibraryStore(url: folder.appendingPathComponent("library.sqlite"))
         let vault = AuthenticationTestCredentials()
         let accounts = SynchronizationAccounts(store: store, credentials: vault, makeTransport: { transport })
-        let flow = GpodderAuthenticationFlow(accounts: accounts, deviceModel: "iPhone")
+        let flow = GpodderAuthenticationFlow(accounts: accounts, deviceModel: "iPhone", text: .english)
         do { try await body(store, vault, accounts, flow); try await store.close() }
         catch { try? await store.close(); throw error }
     }

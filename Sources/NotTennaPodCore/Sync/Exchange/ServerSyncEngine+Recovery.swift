@@ -209,12 +209,7 @@ extension ServerSyncEngine {
         if !unparked.isEmpty { log("recovery", "\(unparked.count) waiting changes are sent now") }
         // What joined comes back into the frontier (taken out while it waited), so a later cut observes it.
         let out = Set(try ServerBlockingSteps.read(databaseURL) { try FeedLibraryStore.blockedOutNodes($0) }).subtracting(waiting)
-        if !out.isEmpty {
-            let archived = try archivedNames(out)
-            let plan = try ServerBlockingSteps.read(databaseURL) { try FeedLibraryStore.rejoinPlan($0, Array(out), stillWaiting: waiting, archived: archived) }
-            for batch in FeedLibraryStore.chunks(plan.covered, size: FeedLibraryStore.blockedBatch) { try await store.setServerFrontier(batch, to: 0) }
-            for batch in FeedLibraryStore.chunks(plan.tips, size: FeedLibraryStore.blockedBatch) { try await store.setServerFrontier(batch, to: 1) }
-        }
+        if !out.isEmpty { try await ServerBlockingSteps.rejoin(store, database: databaseURL, out, stillWaiting: waiting, archived: try archivedNames(out)) }
         if try await !store.parkedFacts().isEmpty { recovery.waiting = true; recovery.complete = false }
         try await releaseHolds(waiting, &report)
         return unparked.count
@@ -263,12 +258,14 @@ extension ServerSyncEngine {
         if released > 0 { log("recovery", "what changes that no longer wait showed is the server's again") }
     }
 
+#if NTP_TEST_SEAMS
     /// Tests: one hold-release step as the recovery runs it, its report returned.
     func releaseHoldsForTesting() async throws -> ServerExchangeReport {
         var report = ServerExchangeReport()
         try await releaseHolds([], &report)
         return report
     }
+#endif
 
     /// Holds a finished recovery left because newer local work kept them end once that work resolved, and
     /// podcast merges this library's pending discovery work deferred complete once that work was
@@ -288,7 +285,7 @@ extension ServerSyncEngine {
         try await releaseHolds([], &report)
     }
 
-    /// Parks the outbox facts chained behind `waiting` (`parkWaitingFacts`): out of the slot order, unchanged.
+    /// Parks the outbox facts chained behind `waiting` (`ServerBlockingSteps.park`): out of the slot order, unchanged.
     func park(_ waiting: Set<String>) async throws {
         guard !waiting.isEmpty else { return }
         let parked = try await ServerBlockingSteps.park(store, database: databaseURL, behind: waiting, archived: try archivedNames(waiting), now: clock(),
@@ -729,7 +726,7 @@ extension ServerSyncEngine {
 
     /// Quarantines what can never be restored: `roots`, and every entry of this recovery not restored that depends on
     /// one of them (through `previous_op_id` or a causal dependency); then this library's own facts naming any of them
-    /// (`quarantineUnrestoredFacts`: kept as evidence, never sent; new facts on fresh authors), whose overlays are
+    /// (`ServerBlockingSteps.quarantine`: kept as evidence, never sent; new facts on fresh authors), whose overlays are
     /// withdrawn in one unit. Returns the outcome with the dependents counted as not restorable.
     private func quarantine(_ roots: Set<String>, _ entries: [RecoveryEntry], recovery: inout ServerRecoveryRecord, epoch: Int64, reason: String,
                             _ report: inout ServerExchangeReport) async throws -> RecoveryOutcome {

@@ -1,6 +1,6 @@
 NativeAudioSourceTimeline.swift, NativeMP4SourceTimeline.swift, NativeMP4Input.swift
-NativeFLACSeekIndex.swift, NativeFLACPacketTiming.swift and NativeAudioPacketProducer.swift adapt the source duration, seeking and ADTS synchronization rules
-of AndroidX Media3 1.10.0 (with AntennaPod's constant-bitrate seeking enabled):
+NativeFLACSeekIndex.swift, NativeFLACPacketTiming.swift, NativeAudioPacketProducer.swift and ElementaryAudioSync.swift adapt the source duration, seeking,
+ADTS synchronization and elementary-stream sniffing rules of AndroidX Media3 1.10.0 (with AntennaPod's constant-bitrate seeking enabled):
   androidx/media3/extractor/mp4/Mp4Extractor.java
   androidx/media3/extractor/mp4/BoxParser.java
   androidx/media3/extractor/ts/AdtsExtractor.java
@@ -13,6 +13,9 @@ of AndroidX Media3 1.10.0 (with AntennaPod's constant-bitrate seeking enabled):
   androidx/media3/extractor/FlacFrameReader.java
   androidx/media3/extractor/FlacStreamMetadata.java
   androidx/media3/extractor/FlacMetadataReader.java
+  androidx/media3/extractor/mp3/Mp3Extractor.java
+  androidx/media3/extractor/Id3Peeker.java
+  androidx/media3/extractor/MpegAudioUtil.java
 
 Copyright The Android Open Source Project
 Licensed under the Apache License, Version 2.0.
@@ -20,7 +23,8 @@ See Apache-2.0.txt for the license text.
 
 Source archive: media3-extractor-1.10.0-sources.jar
 SHA256: f0dc47d6378dc65b012db3cbb303f32cf0476d957ffd864af5a1d67fbb31b534
-Adaptation: bounded Swift source metadata, byte positioning, FLAC frame validation and ADTS synchronization.
+Adaptation: bounded Swift source metadata, byte positioning, FLAC frame validation, ADTS synchronization and the MP3, ADTS and
+FLAC sniffing rules (positions only; ID3 contents are not decoded there).
 Audio decoding remains native.
 
 FLAC packet timing also follows RFC9639 sections8.2 and9.1:

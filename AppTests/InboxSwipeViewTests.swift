@@ -21,8 +21,13 @@ struct InboxSwipeViewTests {
     }
     @Test(arguments: SwipeScreen.allCases, [CGSize(width: 393, height: 852), CGSize(width: 834, height: 1194), CGSize(width: 720, height: 420)])
     func settingsKeepPhysicalSidesSourceOrderCancelAndDurableConfirm(screen: SwipeScreen, size: CGSize) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("preferences.json"), store = try SwipePreferenceStore(file: url)
+        let url = root.appendingPathComponent("preferences.json"), downloads = root.appendingPathComponent("download-preferences.json")
+        func open() throws -> SwipePreferenceStore { try SwipePreferenceStore(file: url, downloads: try DownloadPreferenceStore(file: downloads)) }
+        let store = try open()
+        // Downloads' controls are named downloadsSwipe…, the other screens' inboxSwipe….
+        let prefix = SwipeSettingsController.identifierPrefix(screen)
         var saves = 0, errors = 0
         try await withViewTestWindow { host, _ in
             let dialog = SwipeSettingsController.make(screen: screen, store: store, saved: { saves += 1 }, failed: { _ in errors += 1 })
@@ -30,7 +35,7 @@ struct InboxSwipeViewTests {
             defer { host.dismiss(animated: false) }
             try await wait { dialog.view.window != nil && !dialog.isBeingPresented }
             dialog.view.frame.size = size; dialog.view.setNeedsLayout(); dialog.view.layoutIfNeeded()
-            let body: SwipeSettingsBody = try #require(find("inboxSwipeSettings", in: dialog.view))
+            let body: SwipeSettingsBody = try #require(find(prefix + "Settings", in: dialog.view))
             // Dialog defaults and picker order: `SwipeActions.getPrefsWithDefaults`, `SwipeActionsDialog`.
             let defaults: [SwipeScreen: (left: SwipeAction, right: SwipeAction, keys: [String])] = [
                 .queue: (.removeQueue, .removeQueue, ["REMOVE_FROM_QUEUE", "START_DOWNLOAD", "DELETE", "MARK_FAV", "MARK_PLAYED"]),
@@ -38,20 +43,21 @@ struct InboxSwipeViewTests {
                 .episodes: (.download, .favorite, ["ADD_TO_QUEUE", "START_DOWNLOAD", "REMOVE_FROM_INBOX", "DELETE", "MARK_FAV", "MARK_PLAYED"]),
                 .history: (.removeHistory, .removeHistory, ["ADD_TO_QUEUE", "START_DOWNLOAD", "DELETE", "MARK_FAV", "REMOVE_FROM_HISTORY", "MARK_PLAYED"]),
                 .favorites: (.removeFavorite, .removeFavorite, ["ADD_TO_QUEUE", "START_DOWNLOAD", "REMOVE_FROM_INBOX", "DELETE", "REMOVE_FROM_FAVORITES", "MARK_PLAYED"]),
-                .feed: (.download, .favorite, ["ADD_TO_QUEUE", "START_DOWNLOAD", "REMOVE_FROM_INBOX", "DELETE", "MARK_FAV", "MARK_PLAYED"])
+                .feed: (.download, .favorite, ["ADD_TO_QUEUE", "START_DOWNLOAD", "REMOVE_FROM_INBOX", "DELETE", "MARK_FAV", "MARK_PLAYED"]),
+                .downloads: (.delete, .delete, ["ADD_TO_QUEUE", "DELETE", "MARK_FAV", "MARK_PLAYED"])
             ]
             let expected = try #require(defaults[screen])
             let expectedLeft = expected.left, expectedRight = expected.right
             #expect(body.draft.configuration.left == expectedLeft && body.draft.configuration.right == expectedRight)
-            #expect(store.value.configuration(for: screen) == nil)
-            let preview: UIControl = try #require(find("inboxSwipePreview-left", in: dialog.view))
+            #expect(store.configuration(for: screen) == nil)
+            let preview: UIControl = try #require(find(prefix + "Preview-left", in: dialog.view))
             #expect(preview.accessibilityLabel == "Swipe left" && preview.accessibilityValue == Appearance.text(expectedLeft.titleKey))
             preview.sendActions(for: .touchUpInside)
             try await wait { dialog.presentedViewController?.isBeingPresented == false }
             let picker = try #require(dialog.presentedViewController)
             let keys = expected.keys
             var buttons: [UIButton] = []
-            for key in keys { buttons.append(try #require(find("inboxSwipeChoice-" + key, in: picker.view))) }
+            for key in keys { buttons.append(try #require(find(prefix + "Choice-" + key, in: picker.view))) }
             for (index, button) in buttons.enumerated() {
                 #expect(button.subviews.compactMap { $0 as? UIImageView }.first?.image != nil)
                 if index > 0 && index % 2 == 0 {
@@ -64,17 +70,18 @@ struct InboxSwipeViewTests {
             }
             buttons[0].sendActions(for: .touchUpInside)
             try await wait { dialog.presentedViewController == nil }
+            pacing.firstRoundTripEnded()
             #expect(body.draft.configuration.left == SwipeAction(rawValue: keys[0]) && body.draft.configuration.right == expectedRight)
-            let toggle: UIControl = try #require(find("inboxSwipeEnabled", in: dialog.view)); toggle.sendActions(for: .touchUpInside)
-            let cancel: UIButton = try #require(find("inboxSwipeCancel", in: dialog.view)); cancel.sendActions(for: .touchUpInside)
+            let toggle: UIControl = try #require(find(prefix + "Enabled", in: dialog.view)); toggle.sendActions(for: .touchUpInside)
+            let cancel: UIButton = try #require(find(prefix + "Cancel", in: dialog.view)); cancel.sendActions(for: .touchUpInside)
             try await wait { host.presentedViewController == nil }
-            #expect(store.value.configuration(for: screen) == nil && saves == 0 && errors == 0)
+            #expect(store.configuration(for: screen) == nil && saves == 0 && errors == 0)
             let confirmDialog = SwipeSettingsController.make(screen: screen, store: store, saved: { saves += 1 }, failed: { _ in errors += 1 })
             host.present(confirmDialog, animated: false)
             try await wait { confirmDialog.view.window != nil }
-            let confirm: UIButton = try #require(find("inboxSwipeConfirm", in: confirmDialog.view)); confirm.sendActions(for: .touchUpInside)
+            let confirm: UIButton = try #require(find(prefix + "Confirm", in: confirmDialog.view)); confirm.sendActions(for: .touchUpInside)
             try await wait { saves == 1 }
-            #expect(try SwipePreferenceStore(file: url).value.configuration(for: screen) == .init(left: expectedLeft, right: expectedRight))
+            #expect(try open().configuration(for: screen) == .init(left: expectedLeft, right: expectedRight))
             #expect(errors == 0)
         }
     }
@@ -271,7 +278,10 @@ struct InboxSwipeViewTests {
     func ordinaryDurationAndUnrelatedNoticesDoNotAcquireUnvisitedRetention(kind: String) async throws {
         try await withViewTestWindow { host, _ in
             let action: Snackbar.Action? = kind == "noAction" ? nil : .init(title: "Undo", identifier: "ordinaryUndo", perform: {})
-            let bar = Snackbar(message: "Notice", action: action,
+            // Android's real 2.75 s for the ordinary Undo and for a notice without action (whose deadline has no seam); the
+            // unrelated action's own short timeout, which it must reach without being retained.
+            let timeout: Duration = kind == "unrelatedAction" ? .milliseconds(60) : .milliseconds(2_750)
+            let bar = Snackbar(message: "Notice", action: action, actionTimeout: timeout,
                 retainUnvisitedForVoiceOver: kind != "unrelatedAction", voiceOverRunning: { kind != "ordinaryUndo" })
             host.view.addSubview(bar)
             var ended: ContinuousClock.Instant?
@@ -280,7 +290,7 @@ struct InboxSwipeViewTests {
             bar.appear(animated: false)
             defer { bar.dismiss(animated: false) }
             try await wait { bar.alpha == 0 || bar.superview == nil }
-            #expect(began.duration(to: .now) >= .milliseconds(2_750))
+            #expect(began.duration(to: .now) >= timeout)
             try await wait { ended != nil }
             #expect(bar.superview == nil)
         }

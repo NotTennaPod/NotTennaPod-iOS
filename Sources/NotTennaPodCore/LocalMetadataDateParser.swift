@@ -5,7 +5,8 @@ import Foundation
 /// offset. The original default-locale/prefix formatter corrupts those instants;
 /// this parser prevents that.
 enum LocalMetadataDateParser {
-    static func parse(_ raw: String?, timeZone: TimeZone = .current) -> Date? {
+    /// `now` decides DateUtils' two-digit years and daylight names, for the fallback.
+    static func parse(_ raw: String?, timeZone: TimeZone = .current, now: Date = Date()) -> Date? {
         guard let raw, !raw.isEmpty, raw != "19040101T000000.000Z" else { return nil }
         // Android's MP4 extractor emits compact UTC timestamps. Keep explicit
         // fraction/zone information rather than discarding it in a prefix parse.
@@ -43,6 +44,8 @@ enum LocalMetadataDateParser {
             formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
             if let value = formatter.date(from: prefix) { return value }
         }
-        return FeedDateParser().parse(raw)
+        // Android's LocalFeedUpdater falls back to DateUtils.parse, as a feed's dates are read.
+        let milliseconds = Int64((now.timeIntervalSince1970 * 1_000).rounded(.down))
+        return ((try? ParityDates.parse(raw, now: milliseconds)) ?? nil).map { Date(timeIntervalSince1970: Double($0) / 1_000) }
     }
 }

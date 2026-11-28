@@ -87,14 +87,17 @@ struct DownloadActionPolicyTests {
         #expect(decision(DownloadActionPolicy(), at: 300_000) == .confirmation(showVPNAdvice: false))
     }
 
-    @Test func requestWarningAndWorkConstraintHaveDifferentCellularRules() {
+    /// The download dialog's warning and a Wi-Fi-only job read one restricted network: a cellular network that is not
+    /// expensive warns and does not run a Wi-Fi-only job; offline is restricted and runs nothing.
+    @Test func requestWarningAndWorkConstraintReadOneRestrictedNetwork() {
         let cases: [(DownloadNetworkState, Bool, Bool, Bool)] = [
-            (.init(connected: false, metered: false, cellular: false), false, false, false),
+            (.init(connected: false, metered: false, cellular: false), true, false, false),
             (.init(connected: false, metered: true, cellular: false), true, false, false),
             (.init(connected: true, metered: false, cellular: false), false, true, true),
             (.init(connected: true, metered: true, cellular: false), true, true, false),
             (.init(connected: true, metered: true, cellular: true), true, true, false),
-            (.init(connected: true, metered: false, cellular: true), true, true, true)
+            (.init(connected: true, metered: false, cellular: true), true, true, false),
+            (.init(connected: true, metered: false, cellular: false, constrained: true), true, true, false)
         ]
         for (network, restricted, connectedAllowed, unmeteredAllowed) in cases {
             #expect(network.restricted == restricted)

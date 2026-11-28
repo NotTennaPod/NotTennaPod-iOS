@@ -185,7 +185,7 @@ struct BackgroundMediaDownloadsViewTests {
             let oldRequests = { server.requests.filter { $0.path.hasPrefix("/old-") }.count }
             while oldRequests() < 8, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
             try #require(oldRequests() >= 8, "eight dead transfers hold the host")
-            let cancelled = try await downloads.reconcile { [destination] }
+            let cancelled = try await downloads.reconcile { .init(destinations: [destination]) }
             #expect(cancelled == 9, "every transfer of no current download goes")
             let result = try await downloads.download(.init(source: source, destination: destination, networkConstraint: .connected),
                                                       userAgent: "AntennaPod/9.9.9")
@@ -208,7 +208,7 @@ struct BackgroundMediaDownloadsViewTests {
         let firstRequest = Mutex(true)
         let server = try await LoopbackHTTPServer.start { request in
             if firstRequest.withLock({ let first = $0; $0 = false; return first }) {
-                // Half the file, then the connection stays open without more bytes.
+                // 1,200,000 bytes now, then the rest only as the test sends it; the connection stays open.
                 return .init(status: 200, headers: ["Content-Type": "audio/mpeg", "ETag": Self.tag, "Accept-Ranges": "bytes",
                                                     "Content-Length": String(Self.media.count)],
                              body: Self.media.prefix(1_200_000), keepConnectionOpen: true, includeAutomaticContentLength: false)
@@ -226,7 +226,16 @@ struct BackgroundMediaDownloadsViewTests {
                                              userAgent: "AntennaPod/9.9.9", progress: { value in received.withLock { $0 = value.received } })
             }
             let deadline = ContinuousClock.now + .seconds(300)
-            while received.withLock({ $0 }) < 1_200_000, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            // The transfer keeps running until it is interrupted: the file's next byte every quarter second, so the
+            // system neither retries a silent connection on its own nor holds back its report of the last bytes.
+            var next = 1_200_000, lastByte = ContinuousClock.now
+            while received.withLock({ $0 }) < 1_200_000, ContinuousClock.now < deadline {
+                if server.sentResponseCount > 0, ContinuousClock.now - lastByte >= .milliseconds(250) {
+                    try await server.appendResponseBody(Self.media.subdata(in: next..<next + 1), toLatestRequestFor: "/episode.mp3", isFinal: false)
+                    next += 1; lastByte = ContinuousClock.now
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
             try #require(received.withLock { $0 } >= 1_200_000)
             first.cancel()
             await #expect(throws: CancellationError.self) { try await first.value }
@@ -239,6 +248,67 @@ struct BackgroundMediaDownloadsViewTests {
             let range = try #require(server.requests.last?.headers["range"])
             #expect(range.hasPrefix("bytes=") && (Int(range.dropFirst(6).dropLast()) ?? 0) >= 1_000_000,
                     "asks only for the rest: \(range)")
+        }
+    }
+
+    /// The same interruption of a file served without an entity tag, identified only by a strong Last-Modified date (as
+    /// many hosts serve it): the session's own resume data continues it, so the next attempt asks only for the rest.
+    @Test func interruptedTransferWithoutAnEntityTagContinuesFromReceivedBytes() async throws {
+        let modified = "Fri, 11 Sep 2026 00:00:00 GMT", date = "Sat, 12 Sep 2026 00:00:00 GMT"
+        let dated = { @Sendable (request: LoopbackHTTPServer.Request) -> LoopbackHTTPServer.Response in
+            var response = LoopbackHTTPServer.Response(status: 200, headers: ["Content-Type": "audio/mpeg", "Last-Modified": modified,
+                                                                              "Date": date, "Accept-Ranges": "bytes"], body: Self.media)
+            if let range = request.headers["range"], range.hasPrefix("bytes="), request.headers["if-range"].map({ $0 == modified }) ?? true,
+               let start = Int(range.dropFirst(6).split(separator: "-").first ?? ""), start < Self.media.count {
+                response.status = 206
+                response.headers["Content-Range"] = "bytes \(start)-\(Self.media.count - 1)/\(Self.media.count)"
+                response.body = Self.media.suffix(from: start)
+            }
+            return response
+        }
+        let firstRequest = Mutex(true)
+        let server = try await LoopbackHTTPServer.start { request in
+            if firstRequest.withLock({ let first = $0; $0 = false; return first }) {
+                // 1,200,000 bytes now, then the rest only as the test sends it; the connection stays open.
+                return .init(status: 200, headers: ["Content-Type": "audio/mpeg", "Last-Modified": modified, "Date": date,
+                                                    "Accept-Ranges": "bytes", "Content-Length": String(Self.media.count)],
+                             body: Self.media.prefix(1_200_000), keepConnectionOpen: true, includeAutomaticContentLength: false)
+            }
+            return dated(request)
+        }
+        defer { server.stop() }
+        try await environment { downloads, directory in
+            let destination = directory.appendingPathComponent("episode.media")
+            try Data().write(to: destination)
+            let source = "http://127.0.0.1:\(server.url.port!)/episode.mp3"
+            let received = Mutex<Int64>(0)
+            let first = Task {
+                try await downloads.download(.init(source: source, destination: destination, networkConstraint: .connected),
+                                             userAgent: "AntennaPod/9.9.9", progress: { value in received.withLock { $0 = value.received } })
+            }
+            let deadline = ContinuousClock.now + .seconds(300)
+            // The transfer keeps running until it is interrupted: the file's next byte every quarter second.
+            var next = 1_200_000, lastByte = ContinuousClock.now
+            while received.withLock({ $0 }) < 1_200_000, ContinuousClock.now < deadline {
+                if server.sentResponseCount > 0, ContinuousClock.now - lastByte >= .milliseconds(250) {
+                    try await server.appendResponseBody(Self.media.subdata(in: next..<next + 1), toLatestRequestFor: "/episode.mp3", isFinal: false)
+                    next += 1; lastByte = ContinuousClock.now
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(received.withLock { $0 } >= 1_200_000)
+            first.cancel()
+            await #expect(throws: CancellationError.self) { try await first.value }
+            let resumeFile = BackgroundMediaDownloads.Files(destination: destination).resumeFile
+            let saved = ContinuousClock.now + .seconds(10)
+            while !FileManager.default.fileExists(atPath: resumeFile.path), ContinuousClock.now < saved { try await Task.sleep(for: .milliseconds(20)) }
+            _ = try await downloads.download(.init(source: source, destination: destination, networkConstraint: .connected),
+                                             userAgent: "AntennaPod/9.9.9")
+            #expect(try sha(destination) == SHA256.hash(data: Self.media))
+            let last = try #require(server.requests.last)
+            print("LAST_MODIFIED_RESUME range=\(last.headers["range"] ?? "none") if-range=\(last.headers["if-range"] ?? "none") requests=\(server.requests.count)")
+            let range = try #require(last.headers["range"], "the session's resume data asks for the rest")
+            #expect(range.hasPrefix("bytes=") && (Int(range.dropFirst(6).dropLast()) ?? 0) >= 1_000_000, "asks only for the rest: \(range)")
         }
     }
 }

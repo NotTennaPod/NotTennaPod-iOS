@@ -295,7 +295,7 @@ import Testing
         ("recovery state knowledge dropped", [.dropTrigger("ntp_vis_ntp_library_au")], knowledge),
     ]
 
-    @Test func everyWitnessPassesWithoutItsFault() async throws {
+    @Test(.enabled(if: TestSeeds.full, "a mutation witness: the full set")) func everyWitnessPassesWithoutItsFault() async throws {
         for witness in Self.controls {
             let detected = try await Self.run(witness, faults: [])
             #expect(detected.isEmpty, "\(witness.name): \(detected.prefix(3).joined(separator: "\n"))")
@@ -303,7 +303,7 @@ import Testing
         }
     }
 
-    @Test func everyFaultIsCaughtByItsWitness() async throws {
+    @Test(.enabled(if: TestSeeds.full, "a mutation witness: the full set")) func everyFaultIsCaughtByItsWitness() async throws {
         for (name, faults, witness) in Self.mutations {
             let detected = try await Self.run(witness, faults: faults)
             #expect(!detected.isEmpty, "\(name) passed \(witness.name) silently")
@@ -313,7 +313,7 @@ import Testing
 
     /// The engine's per-step delivery: another device's change applied by a unit is told to the screens with its
     /// exact set; skipping the delivery (a fault) tells nothing.
-    @Test(arguments: [false, true]) func aUnitsChangeIsToldExactly(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aUnitsChangeIsToldExactly(mutated: Bool) async throws {
         let fixture = try await ServerLibraryFixture()
         let small = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched("https://example.test/small.xml", title: "Small", count: 2)).feed
         try await fixture.store.retireEverythingForTesting()

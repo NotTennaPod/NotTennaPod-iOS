@@ -1,8 +1,9 @@
 import Foundation
 import Synchronization
 
-/// What became of work the system ended (an interrupted database import or export), kept durably until a
-/// person has actually seen it: `pending-notices.json` in the root folder, one entry per attempt. Recovery records an
+/// What became of work the system ended (an interrupted database import or export), or a damaged settings file a Keep
+/// at logout set aside, kept durably until a person has actually seen it: `pending-notices.json` in the root folder, one
+/// entry per attempt. Recovery records an
 /// outcome here before it resolves its own record (by the attempt's identity, so recording twice is harmless); a
 /// background launch, a failed graph start or a notice waiting behind another never removes it; only its visible
 /// presentation in the foreground does (`acknowledge`).
@@ -16,6 +17,8 @@ public struct PendingNotice: Codable, Equatable, Sendable {
         case exportLocationUnknown
         /// The export to the named document may be incomplete.
         case exportMayBeIncomplete
+        /// A damaged settings file was set aside and its settings start from the defaults (a Keep at logout read it).
+        case settingsSetAside
     }
     public var id: UUID
     public var kind: Kind
@@ -57,6 +60,27 @@ public final class PendingNotices: Sendable {
             contents.pending.append(notice)
             try write(contents)
         }
+    }
+
+    /// The damaged settings file `file` is being set aside and its group starts from the defaults: said until a person
+    /// has seen it. Recorded before the file is renamed aside (`UnreadableSettingsFile`), so it is one occurrence per
+    /// file until presented: recording it again (a process that ended before the rename, a retry) adds nothing. Throws
+    /// when it cannot be saved; the file then stays where it was.
+    public func addSettingsSetAside(of file: URL) throws {
+        let key = settingsKey(file)
+        try lock.withLock { _ in
+            var contents = try read()
+            guard !contents.pending.contains(where: { $0.kind == .settingsSetAside && $0.name == key }) else { return }
+            contents.pending.append(PendingNotice(id: UUID(), kind: .settingsSetAside, name: key))
+            try write(contents)
+        }
+    }
+
+    /// A settings file as its notice names it: its path below the folder of `pending-notices.json` (the same file in a
+    /// device backup restored elsewhere), or its whole path outside it.
+    private func settingsKey(_ file: URL) -> String {
+        let root = file.standardizedFileURL.path, folder = self.file.deletingLastPathComponent().standardizedFileURL.path + "/"
+        return root.hasPrefix(folder) ? String(root.dropFirst(folder.count)) : root
     }
 
     /// The notice was presented where the person sees it.

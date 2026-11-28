@@ -19,7 +19,11 @@ struct FeedListActionTests {
         for row in fixture.cases {
             var feed = LibraryFeed(id: 1, source: "https://example.org", metadata: .init(format: .rss), episodes: episodes.reversed())
             feed.episodeSortOrderCode = row.code == 0 ? nil : row.code
-            #expect(feed.sortedEpisodes(global: try #require(.init(rawValue: row.globalCode))).map(\.id) == row.ids)
+            let global = try #require(FeedEpisodeSortOrder(rawValue: row.globalCode))
+            // The podcast's list as its page opens it, and the frozen full read.
+            let index = EpisodeListIndex(spec: .feed(feed, globalSort: global), candidates: feed.episodes.map { (feed: feed, episode: $0) }, queued: [])
+            #expect(index.allIDs == row.ids, "code \(row.code) global \(row.globalCode)")
+            #expect(FullReloadReference.sortedEpisodes(feed, global: global).map(\.id) == row.ids, "reference code \(row.code) global \(row.globalCode)")
         }
     }
     private func withStore(_ body: (FeedLibraryStore, URL) async throws -> Void) async throws {
@@ -49,7 +53,7 @@ struct FeedListActionTests {
             await saved?.value
             #expect(try await store.feed(id: feed.id)?.episodeSortOrderCode == 2)
             await editor.select(.date)?.value
-            #expect(try await store.feed(id: feed.id)?.displayEpisodes.map(\.details.title) == ["Zulu", "Alpha", "Beta"])
+            #expect(try await store.feed(id: feed.id).map { FullReloadReference.sortedEpisodes($0).map(\.details.title) } == ["Zulu", "Alpha", "Beta"])
             await editor.select(.global)?.value
             let preferences = try NavigationPreferenceStore(file: root.appendingPathComponent("preferences.json"))
             var value = preferences.value; value.defaultFeedSortOrder = .titleDescending
@@ -57,7 +61,7 @@ struct FeedListActionTests {
             let reopened = try NavigationPreferenceStore(file: root.appendingPathComponent("preferences.json"))
             let reloaded = try #require(try await store.feed(id: feed.id))
             #expect(reloaded.episodeSortOrderCode == 11)
-            #expect(reloaded.sortedEpisodes(global: reopened.value.defaultFeedSortOrder).map(\.details.title) == ["Zulu", "Beta", "Alpha"])
+            #expect(FullReloadReference.sortedEpisodes(reloaded, global: reopened.value.defaultFeedSortOrder).map(\.details.title) == ["Zulu", "Beta", "Alpha"])
         }
     }
     @Test func failedSortSaveRevertsOnlyLatestSelectionAndLaterWritesContinue() async {

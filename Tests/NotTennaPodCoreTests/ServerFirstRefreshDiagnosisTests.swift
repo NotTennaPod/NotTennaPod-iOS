@@ -171,7 +171,7 @@ import Testing
 
 extension FeedLibraryStore {
     func takeObservationTallyForTesting() -> ObservationDifferenceTally {
-        defer { observationTally = ObservationDifferenceTally() }
-        return observationTally
+        defer { serverState.observationTally = ObservationDifferenceTally() }
+        return serverState.observationTally
     }
 }

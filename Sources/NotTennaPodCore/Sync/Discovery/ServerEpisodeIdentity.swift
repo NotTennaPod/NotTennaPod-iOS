@@ -94,8 +94,6 @@ struct ServerIdentityRules: Sendable {
         }
     }
 
-    var isEmpty: Bool { disputedGUIDs.isEmpty && disputedEnclosures.isEmpty && aliases.isEmpty }
-
     /// Whether the rules say anything about an item (an alias or a dispute of its GUID, an alias of its enclosure
     /// without one): otherwise its episode is its plain derivation.
     func concern(_ item: ServerItemEvidence) -> Bool {
@@ -325,13 +323,13 @@ enum ServerEpisodeIdentity {
         return result
     }
 
-    /// Whether a local episode with `rss-guid+enclosure` `key` is a provisional release (rotating
-    /// enclosures): another of the feed's episodes has the same identity with a date more than 7
-    /// days before its own.
-    /// The earliest holds the identity; a provisional one is never mapped to it.
-    static func isProvisional(_ item: LocalItem, among locals: [LocalItem]) -> Bool {
-        guard item.key.kind == ContractIdentity.EpisodeKind.rssGUIDEnclosure.rawValue, let time = item.publicationTime else { return false }
-        return locals.contains { $0.localID != item.localID && $0.key == item.key && ($0.publicationTime.map { time - $0 > releaseWindow } ?? false) }
+    /// Whether a local episode with `rss-guid+enclosure` `key`, published at `time`, is a provisional release (rotating
+    /// enclosures): another local item of its feed (`ntp_local_items`) has the same identity with a date more than 7
+    /// days (`releaseWindow`) before its own. The earliest holds the identity; a provisional one is never mapped to it.
+    static func isProvisionalRelease(_ db: LibrarySQLite, feedID: Int64, key: ServerEpisodeKey, localID: Int64, publicationTime time: Int64) throws -> Bool {
+        guard key.kind == ContractIdentity.EpisodeKind.rssGUIDEnclosure.rawValue else { return false }
+        return try db.scalar("SELECT count(*) FROM ntp_local_items WHERE feed_id = ? AND kind = ? AND value = ? AND local_id != ? AND publication_time < ?",
+                             [.integer(feedID), .text(key.kind), .text(key.value), .integer(localID), .integer(time - releaseWindow)]) > 0
     }
 
     /// Probable GUID changes in one fetch (PROTOCOL §9.5, §9.7): items whose GUID occurs once in the fetch and

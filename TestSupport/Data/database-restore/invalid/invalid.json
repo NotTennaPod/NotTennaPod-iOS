@@ -39,7 +39,7 @@
   "file": "truncated-half.db",
   "android_3_12_1": "header intact -> installed; later corruption -> PodDbErrorHandler deletes the DB (PDA:1528-1545) -> empty library",
   "ios_expected": "integrity_check fails -> reject",
-  "source": "TestSupport/Data/android-first-journey/Antennapod.db",
+  "source": "TestSupport/Data/database-restore/android-3.12.1/first-journey-downloaded.db",
   "pages_kept": "8 of 17"
  },
  {
@@ -51,7 +51,7 @@
   "file": "corrupt-feeditems-page.db",
   "android_3_12_1": "header/schema intact -> accepted and installed; reading items hits corruption -> PodDbErrorHandler deletes the DB (PDA:1528-1545) -> empty library",
   "ios_expected": "integrity_check fails -> reject",
-  "source": "TestSupport/Data/android-first-journey/Antennapod.db",
+  "source": "TestSupport/Data/database-restore/android-3.12.1/first-journey-downloaded.db",
   "corrupted_page": 6
  }
 ]

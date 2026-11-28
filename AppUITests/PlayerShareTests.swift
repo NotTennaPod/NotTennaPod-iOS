@@ -7,11 +7,7 @@ final class PlayerShareTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout: 5)); episode.tap(); label(episode, "Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"], "Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -54,7 +50,7 @@ final class PlayerShareTests: XCTestCase {
         XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForExistence(timeout: 10)); app.buttons["miniPlayerOpen"].tap()
         // Force termination restores the saved pause, not the unsaved paused seek (as on Android).
         label(app.staticTexts["playerPosition"], savedPausePosition)
-        share.tap(); XCTAssertTrue(position.waitForExistence(timeout: 5))
+        share.tap(); XCTAssertTrue(position.waitUntilExists(timeout: 5))
         XCTAssertEqual(position.value as? String, "Checked")
         XCTAssertTrue((social.value as? String ?? "").contains("Starting from: \(savedPausePosition)"))
     }

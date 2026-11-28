@@ -54,7 +54,8 @@ enum GoXMLToken {
     case end(GoXMLName)
     case charData([UInt8])
     case comment
-    case procInst
+    /// A processing instruction: its target (the reader checks Expat's rules on the token's source).
+    case procInst([UInt8])
     case directive([UInt8])
 }
 
@@ -87,6 +88,7 @@ struct GoXMLDecoder {
     @inline(__always) private mutating func spend(_ bytes: Int) -> Bool {
         work &+= bytes
         guard work >= ParityCancellation.interval, let cancellation else { return true }
+        cancellation.count(work)
         work = 0
         if cancellation.cancelled {
             failure = .cancelled
@@ -176,7 +178,7 @@ struct GoXMLDecoder {
                 if !version.isEmpty && version != Array("1.0".utf8) { return fail() }
                 // A declared encoding goes to the pass-through CharsetReader: nothing changes.
             }
-            return .procInst
+            return .procInst(target)
 
         case UInt8(ascii: "!"):
             guard let c = mustgetc() else { return nil }

@@ -42,7 +42,7 @@ import Testing
         let root = URL.temporaryDirectory.appendingPathComponent("app-source-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let factories = PCMPlaybackFactory(cacheDirectory: root, makeTransport: { NativeSampleBufferTransport(muted: true) })
-        let factory = try #require(try await factories.mp3IfSupported(url: url, proxy: proxy, credentials: login, userAgent: agent))
+        let factory = try await factories.selected(url, proxy: proxy, credentials: login, userAgent: agent)
         let session = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1.5, skipSilence: true, volume: .lightReduction))
         defer { session.close() }
         try await session.prepare(); try session.play()

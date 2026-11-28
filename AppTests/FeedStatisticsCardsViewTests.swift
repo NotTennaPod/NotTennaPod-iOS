@@ -144,7 +144,16 @@ struct FeedStatisticsCardsViewTests {
         }
     }
 
+    /// The detailed dialog as the app opens it (`FeedStatisticsDialog.make(feedID:title:read:)`): its read loads the
+    /// cards, which sit evenly inset in the body, with Open podcast before OK, each and Escape closing it.
     @Test func detailedDialogInsetsAndTerminalActions() async throws {
+        let now = Date(timeIntervalSince1970: 1_735_819_200)
+        var played = EpisodeUserState(); played.playState = .played; played.downloadDate = now
+        let feed = LibraryFeed(id: 1, source: "https://example.test/feed", metadata: ParsedFeed(format: .rss, title: "Podcast"), episodes: [
+            LibraryEpisode(id: 1, details: ParsedEpisode(publicationDate: now.addingTimeInterval(-86_400),
+                media: ParsedMedia(url: "fixture://one", size: 1000, durationMilliseconds: 3_600_000)), userState: played)])
+        let formatter = StatisticsTextFormatter(locale: Locale(identifier: "en-US"), timeZone: TimeZone(secondsFromGMT: 0)!, now: now)
+        let snapshot = try #require(try FeedStatisticsSnapshot(feed: feed, now: now, timeZone: formatter.timeZone))
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previous = scene.keyWindow
         let window = UIWindow(windowScene: scene), host = UIViewController()
@@ -152,21 +161,33 @@ struct FeedStatisticsCardsViewTests {
         defer { host.dismiss(animated: false); window.isHidden = true; previous?.makeKey() }
         for action in ["statisticsOK", "statisticsOpenPodcast", "escape"] {
             var opened = 0
-            let dialog = FeedStatisticsDialog.make(title: "Podcast title", contents: contents) {
+            let dialog = FeedStatisticsDialog.make(feedID: feed.id, title: "Podcast title", read: { _, _, _ in snapshot },
+                                                   formatter: formatter) {
                 #expect(host.presentedViewController == nil)
                 opened += 1
             }
             host.present(dialog, animated: false); dialog.view.layoutIfNeeded()
+            // The read has loaded the cards: no value shows the loading ellipsis.
+            func values(_ view: UIView) -> [String] {
+                (view.accessibilityIdentifier == "statisticsValue" ? [(view as? UILabel)?.text ?? ""] : []) + view.subviews.flatMap(values)
+            }
+            let loaded = ContinuousClock.now.advanced(by: .seconds(3))
+            while values(dialog.view).isEmpty || values(dialog.view).contains("…"), ContinuousClock.now < loaded {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(!values(dialog.view).isEmpty && !values(dialog.view).contains("…"), "the cards loaded")
+            dialog.view.layoutIfNeeded()
             let heading: UILabel = try #require(element("sourceMessageTitle", in: dialog.view))
             #expect(heading.text == "Podcast title")
             let body = try #require(element("statisticsDialogBody", in: dialog.view, as: UIView.self))
             body.layoutIfNeeded()
-            let cards = try #require(body.subviews.first as? FeedStatisticsCardsView)
+            let content = try #require(body.subviews.first)
+            let cards = try #require(content.subviews.first as? FeedStatisticsCardsView)
             cards.layoutIfNeeded()
             #expect(cards.detailed && cards.subviews.count == 8)
             // Cards are inset evenly inside the dialog body.
-            let left = cards.frame.minX, right = body.bounds.width - cards.frame.maxX
-            #expect(left > 0 && abs(left - right) < 1 && cards.frame.minY > 0 && cards.frame.maxY < body.bounds.height)
+            let left = content.frame.minX, right = body.bounds.width - content.frame.maxX
+            #expect(left > 0 && abs(left - right) < 1 && content.frame.minY > 0 && content.frame.maxY < body.bounds.height)
             let open: UIButton = try #require(element("statisticsOpenPodcast", in: dialog.view))
             let ok: UIButton = try #require(element("statisticsOK", in: dialog.view))
             #expect(open.title(for: .normal) == "Open podcast" && ok.title(for: .normal) == "OK")

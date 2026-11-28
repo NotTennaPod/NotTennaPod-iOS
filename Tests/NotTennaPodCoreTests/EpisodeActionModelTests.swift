@@ -18,6 +18,11 @@ import Testing
         episode.userState.isDownloaded = true
         return .init(item: .init(episode: episode, local: local, subscription: .archived, queued: true, downloading: false))
     }
+    /// The destructive identity captured with the action for the model's episode.
+    private func target(local: Bool = false) -> EpisodeMediaDeletionTarget {
+        .init(episodeID: 41, feedID: 7, source: local ? LibraryFeed.localSourcePrefix + "fixture" : "https://example.test/feed",
+              media: .remote(mediaURL: "https://example.test/media", originalFile: "/owned/original.media"))
+    }
     private func waitForGate(_ gate: Gate) async throws {
         let limit = ContinuousClock.now + .seconds(3)
         while await !gate.entered, ContinuousClock.now < limit { await Task.yield() }
@@ -40,8 +45,8 @@ import Testing
         let captured = model(initial[scenario]), gate = Gate()
         var bound = captured
         var deleted: [Int64] = []
-        let timer = downloads.deleteAfterMark(model: captured, wait: { await gate.wait() }) { id, local in
-            #expect(!local); deleted.append(id)
+        let timer = downloads.deleteAfterMark(model: captured, target: target(), wait: { await gate.wait() }) { target in
+            #expect(target == self.target()); deleted.append(target.episodeID); return .deleted
         }
         try await waitForGate(gate)
         if scenario >= 4 { bound = model(final[scenario]); #expect(bound.identity != captured.identity) }
@@ -85,9 +90,10 @@ import Testing
         var calls = 0
         let captured = model(0, local: true)
         let first = Gate(), second = Gate()
-        let cancelled = downloads.deleteAfterMark(model: captured, wait: { await first.wait() }) { _, _ in calls += 100 }
-        let survivor = downloads.deleteAfterMark(model: captured, wait: { await second.wait() }) { id, local in
-            #expect(id == 41 && local); calls += 1
+        let localTarget = target(local: true)
+        let cancelled = downloads.deleteAfterMark(model: captured, target: localTarget, wait: { await first.wait() }) { _ in calls += 100; return .deleted }
+        let survivor = downloads.deleteAfterMark(model: captured, target: localTarget, wait: { await second.wait() }) { target in
+            #expect(target == localTarget); calls += 1; return .deleted
         }
         try await waitForGate(first); try await waitForGate(second)
         captured.receivePlaybackPosition(positionMilliseconds: 90_000, durationMilliseconds: 120_000)
@@ -96,12 +102,12 @@ import Testing
         await second.release(); await survivor.value
         #expect(calls == 1)
         let third = Gate()
-        let blocked = downloads.deleteAfterMark(model: captured, wait: { await third.wait() }) { _, _ in calls += 100 }
+        let blocked = downloads.deleteAfterMark(model: captured, target: localTarget, wait: { await third.wait() }) { _ in calls += 100; return .deleted }
         try await waitForGate(third); preferences.autoDeleteLocal = false
         await third.release(); await blocked.value
         #expect(calls == 1)
         let fourth = Gate()
-        let threshold = downloads.deleteAfterMark(model: captured, wait: { await fourth.wait() }) { _, _ in calls += 100 }
+        let threshold = downloads.deleteAfterMark(model: captured, target: localTarget, wait: { await fourth.wait() }) { _ in calls += 100; return .deleted }
         try await waitForGate(fourth); preferences.autoDeleteLocal = true; preferences.smartMarkAsPlayedSeconds = 29
         await fourth.release(); await threshold.value
         #expect(calls == 1)

@@ -235,7 +235,7 @@ public final class PlaybackCoordinator {
             guard let selected = try await self.store.playbackSelectionEpisodeID(),
                   let episode = try await self.store.episode(id: selected) else { return }
             self.session = try await self.store.playbackSession()
-            self.serverLibrary = await self.store.isServerLibrary
+            self.serverLibrary = self.store.isServerLibrary
             self.episode = episode
             self.sample = .init(positionMilliseconds: episode.userState.positionMilliseconds,
                                 durationMilliseconds: episode.details.media?.durationMilliseconds ?? 0, status: .paused)
@@ -1106,7 +1106,7 @@ public final class PlaybackCoordinator {
     private func load(_ id: Int64, play: Bool, fromQueue: Bool, adoption: ExternalAdoption? = nil,
                       startPosition: Int64? = nil, route: RouteActivation? = nil) async throws {
         guard let next = try await store.episode(id: id) else { throw FeedLibraryError.missingEpisode(id) }
-        serverLibrary = await store.isServerLibrary
+        serverLibrary = store.isServerLibrary
         guard next.details.media != nil else { throw FeedLibraryError.invalidMutation }
         let prefs = preferences(next)
         let feedSkip = try await skipPreferences?(next)

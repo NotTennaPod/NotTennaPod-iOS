@@ -649,8 +649,8 @@ import Testing
                         return engine
                     }
                     let engine = PCMPlaybackEngine(sessionOwner: owner, resolveFactory: { _, url in
-                        try PCMRecoveryFactory(url: url, makeTransport: { let t = Transport(); madeTransport?(t); return t })
-                    }, source: { _ in url }, duration: { _ in 1000 }, positionTicker: PCMPlaybackEngineTests.Ticker())
+                        try PCMRecoveryFactory(nativeSourceURL: url, makeTransport: { let t = Transport(); madeTransport?(t); return t })
+                    }, source: { _ in url }, positionTicker: PCMPlaybackEngineTests.Ticker())
                     made?(episode.id, engine)
                     return engine
                 }

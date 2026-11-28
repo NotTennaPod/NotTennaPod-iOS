@@ -113,15 +113,15 @@ public struct PodcastSearchClient: Sendable {
     /// deterministic and differs from first encounter.
     public static func combine(_ providers: [[PodcastSearchResult]]) -> [PodcastSearchResult] {
         var scores: [String: Float] = [:], results: [String: PodcastSearchResult] = [:]
-        var map = JavaHashMapOrder()
+        var map = JavaHashOrder(capacity: 16)
         for provider in providers {
             for (position, result) in provider.enumerated() {
                 results[result.feedURL] = result
                 scores[result.feedURL] = (scores[result.feedURL] ?? 0) + 1 / (Float(position) + 1)
-                map.put(result.feedURL)
+                map.insert(result.feedURL)
             }
         }
-        return map.keys.enumerated().sorted {
+        return map.values.enumerated().sorted {
             let lhs = scores[$0.element]!, rhs = scores[$1.element]!
             return lhs == rhs ? $0.offset < $1.offset : lhs > rhs
         }.compactMap { results[$0.element] }

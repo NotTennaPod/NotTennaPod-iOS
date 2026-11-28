@@ -1,8 +1,8 @@
 import CoreMedia
 import Foundation
 
-/// WAV, ADTS, FLAC and MP4 source playback over a retained, read-only local file. This is separate
-/// from NativePCMDecoder's exact-frame contract and is selected explicitly.
+/// WAV, ADTS, FLAC and single-AAC MP4 playback over a retained, read-only local file, as
+/// `PCMPlaybackFactory` selects it for a downloaded episode.
 actor NativeLocalAudioSource {
     private let url: URL
     private let maximumFrames: Int

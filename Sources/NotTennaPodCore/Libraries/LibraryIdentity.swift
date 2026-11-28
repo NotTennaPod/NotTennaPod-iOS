@@ -89,19 +89,10 @@ extension LibrarySQLite {
     }
 }
 
-extension FeedLibraryStore {
-    /// This library's identity (schema 20).
-    public func libraryIdentity() throws -> LibraryIdentity {
-        guard let identity = try database.libraryIdentity() else { throw FeedLibraryError.corruptRecord }
-        return identity
-    }
-
-    /// The library's Cast tag (PROTOCOL §15.4 "Cast"): the server library's ID it is or was kept from; nil otherwise.
-    public func castTag() throws -> String? { try libraryIdentity().castTag }
-
+extension LibrarySQLite {
     /// Makes this new server library's identity its library ID, and its Cast tag (first attachment, PROTOCOL §15.4).
     func adoptServerIdentity(_ libraryID: String) throws {
-        try database.execute("UPDATE library_identity SET identity = ?, cast_tag = ? WHERE id = 1", [.text(libraryID), .text(libraryID)])
+        try execute("UPDATE library_identity SET identity = ?, cast_tag = ? WHERE id = 1", [.text(libraryID), .text(libraryID)])
     }
 }
 
@@ -261,11 +252,8 @@ public enum LibraryOwnedPaths {
     /// writing). A path outside the old root's `media/` is returned unchanged.
     public static func resolve(_ path: String, writtenUnder old: String, current: String) -> String {
         guard old != current else { return path }
-        for owned in ["media/"] {
-            let prefix = old + "/" + owned
-            if path.hasPrefix(prefix) { return current + "/" + owned + path.dropFirst(prefix.count) }
-        }
-        return path
+        let owned = LibraryLocation.mediaFolderName + "/", prefix = old + "/" + owned
+        return path.hasPrefix(prefix) ? current + "/" + owned + path.dropFirst(prefix.count) : path
     }
 
     public static func resolve(_ url: URL, writtenUnder old: String, current: String) -> URL {
@@ -277,8 +265,8 @@ public enum LibraryOwnedPaths {
     /// The text forms an owned prefix takes inside a stored JSON record: a path and a file URL, each with and without
     /// `JSONEncoder`'s escaped slashes, each starting a JSON string.
     static func recordForms(_ root: String) -> [String] {
-        let path = root + "/media/"
-        let url = URL(fileURLWithPath: root + "/media", isDirectory: true).absoluteString
+        let path = root + "/" + LibraryLocation.mediaFolderName + "/"
+        let url = URL(fileURLWithPath: root + "/" + LibraryLocation.mediaFolderName, isDirectory: true).absoluteString
         var forms: [String] = []
         for text in [path, url] {
             forms.append("\"" + text)
@@ -304,7 +292,7 @@ public enum LibraryOwnedPaths {
     /// separators, so each of its characters stands alone there, and text equivalent to a form holds its exact bytes.
     static func recordAnchor(_ root: String) -> Data {
         let plain = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJLMNOPQRSTUVWXYZ0123456789-._~".utf8)
-        var anchor = Data("media".utf8), longest = 0
+        var anchor = Data(LibraryLocation.mediaFolderName.utf8), longest = 0
         for component in root.utf8.split(separator: UInt8(ascii: "/")) where component.count > longest && component.allSatisfy(plain.contains) {
             anchor = Data(component); longest = component.count
         }
@@ -347,7 +335,7 @@ extension FeedLibraryStore {
     /// Returns the deleted feeds.
     @discardableResult
     public func finishPinnedFeedRemovals(now: Date = Date()) throws -> [Int64] {
-        guard serverContext == nil, try database.scalar("SELECT count(*) FROM pinned_feed_removals") > 0 else { return [] }
+        guard !isServerLibrary, try database.scalar("SELECT count(*) FROM pinned_feed_removals") > 0 else { return [] }
         return try write(.local) {
             let held = Set([try playbackSelectionEpisodeID(), try playbackSession()?.episodeID].compactMap { $0 })
             var deleted: [Int64] = []

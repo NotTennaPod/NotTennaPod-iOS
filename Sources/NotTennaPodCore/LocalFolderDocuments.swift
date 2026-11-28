@@ -167,7 +167,7 @@ public final class LocalFolderDocuments: Sendable {
         let files = entries.filter { !$0.isDirectory }.map { entry in
             LocalFeedFile(name: entry.name, identity: entry.identity,
                 providerMIMEType: entry.preferredMIMEType,
-                mediaMIMEType: FeedMIME.resolve(entry.preferredMIMEType, url: entry.identity),
+                mediaMIMEType: (try? ParityValues.mimeType(entry.preferredMIMEType, entry.identity)) ?? entry.preferredMIMEType,
                 size: entry.size, modified: entry.modified ?? Date(timeIntervalSince1970: 0), availability: entry.availability)
         }
         try Task.checkCancellation()

@@ -12,36 +12,9 @@ public enum SubscriptionListQueries {
         public var counterSum: Int { counters.values.reduce(0, +) }
     }
 
-    /// Items per subscribed feed matching the predicate (archived/preview feeds have none).
-    public static func counters(_ feeds: [LibraryFeed], _ counter: FeedCounter) -> [Int64: Int] {
-        guard counter != .showNone else { return [:] }
-        return count(feeds, counter.counts)
-    }
-    static func count(_ feeds: [LibraryFeed], _ predicate: (LibraryEpisode) -> Bool) -> [Int64: Int] {
-        var result: [Int64: Int] = [:]
-        for feed in feeds where feed.subscriptionState == .subscribed {
-            let value = feed.episodes.reduce(0) { predicate($1) ? $0 + 1 : $0 }
-            if value > 0 { result[feed.id] = value }
-        }
-        return result
-    }
-
-    public static func load(_ all: [LibraryFeed], preferences: SubscriptionDisplayPreferences,
-                            state: FeedSubscriptionState, globalAutoDownload: Bool) -> Result {
-        load(all, counters: counters(all, preferences.counter), preferences: preferences, state: state, globalAutoDownload: globalAutoDownload)
-    }
-
-    /// With the per-feed counters already known for `preferences.counter` (the screens keep them as counts).
-    public static func load(_ all: [LibraryFeed], counters: [Int64: Int], preferences: SubscriptionDisplayPreferences,
-                            state: FeedSubscriptionState, globalAutoDownload: Bool) -> Result {
-        let order = preferences.order
-        return load(all, counters: counters, played: order == .mostPlayed ? playedCounts(all) : [:],
-                    latest: order == .mostRecentEpisode ? latestDates(all) : [:], preferences: preferences, state: state,
-                    globalAutoDownload: globalAutoDownload)
-    }
-
-    /// With every per-feed value it orders by already known: the counters, the played episodes of subscribed feeds
-    /// (`playedCounts`, most played) and each feed's newest episode date (`latestDates`, most recent episode).
+    /// The list, with every per-feed value it orders and filters by already known (the screens keep them, never scanning
+    /// the episodes: `LibraryScreenMirror.subscriptionList`): the counters under `preferences.counter`, the played
+    /// episodes of subscribed feeds (most played) and each feed's newest episode date (most recent episode).
     public static func load(_ all: [LibraryFeed], counters: [Int64: Int], played: [Int64: Int], latest: [Int64: Int64],
                             preferences: SubscriptionDisplayPreferences, state: FeedSubscriptionState,
                             globalAutoDownload: Bool) -> Result {
@@ -51,31 +24,6 @@ public enum SubscriptionListQueries {
         let kept = filter.apply(typed, counters: counters, globalAutoDownload: globalAutoDownload)
         let ordered = sort(kept, order: preferences.order, counters: counters, played: played, latest: latest)
         return Result(feeds: ordered, counters: counters, folders: folders(ordered))
-    }
-
-#if DEBUG
-    /// Tests: episodes visited by the full scans below (the screens keep these values instead, `FeedLatestDates`).
-    nonisolated(unsafe) public static var episodesScanned = 0
-#endif
-
-    /// Played episodes per subscribed feed, above zero.
-    public static func playedCounts(_ all: [LibraryFeed]) -> [Int64: Int] {
-#if DEBUG
-        episodesScanned += all.reduce(0) { $0 + $1.episodes.count }
-#endif
-        return count(all) { $0.userState.playState == .played }
-    }
-
-    /// Each feed's newest publication date in milliseconds (a missing date counts as 0; 0 without episodes).
-    public static func latestDates(_ all: [LibraryFeed]) -> [Int64: Int64] {
-#if DEBUG
-        episodesScanned += all.reduce(0) { $0 + $1.episodes.count }
-#endif
-        var recent: [Int64: Int64] = [:]
-        for feed in all {
-            recent[feed.id] = feed.episodes.map { $0.details.publicationDate.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0 }.max() ?? 0
-        }
-        return recent
     }
 
     /// `getAllFeedsCursor`: raw feed title `COLLATE NOCASE` (ASCII fold, then UTF-8 bytes), NULL
@@ -94,14 +42,9 @@ public enum SubscriptionListQueries {
         }.map(\.1)
     }
 
-    /// The four stable comparators. A null display title in a counter tie throws in the source
-    /// (reference defect); it sorts after non-null titles here, as ALPHABETICAL does.
-    public static func sort(_ feeds: [LibraryFeed], order: FeedOrder, counters: [Int64: Int], all: [LibraryFeed]) -> [LibraryFeed] {
-        sort(feeds, order: order, counters: counters, played: order == .mostPlayed ? playedCounts(all) : [:],
-             latest: order == .mostRecentEpisode ? latestDates(all) : [:])
-    }
-
-    /// With the played counts and newest dates already known (missing values count as 0).
+    /// The four stable comparators, with the played counts and newest dates already known (missing values count as 0).
+    /// A null display title in a counter tie throws in the source (reference defect); it sorts after non-null titles here,
+    /// as ALPHABETICAL does.
     public static func sort(_ feeds: [LibraryFeed], order: FeedOrder, counters: [Int64: Int], played: [Int64: Int],
                             latest recent: [Int64: Int64]) -> [LibraryFeed] {
         func titleOrder(_ l: LibraryFeed, _ r: LibraryFeed) -> Int {
@@ -139,10 +82,10 @@ public enum SubscriptionListQueries {
     /// case-insensitive sort; `#untagged` (feeds only in `#root`) first.
     static func folders(_ ordered: [LibraryFeed]) -> [(title: String, feeds: [LibraryFeed])] {
         var untagged: [LibraryFeed] = []
-        var tags = FeedTagOrder.Builder(capacity: 16)
+        var tags = JavaHashOrder(capacity: 16)
         var members: [[UInt16]: [LibraryFeed]] = [:]
         for feed in ordered {
-            let feedTags = FeedTagOrder.Builder(collection: feed.tags.isEmpty ? [FeedTags.root] : feed.tags).values
+            let feedTags = JavaHashOrder(collection: feed.tags.isEmpty ? [FeedTags.root] : feed.tags).values
             if feedTags.isEmpty || (feedTags.count == 1 && FeedTags.equal(feedTags[0], FeedTags.root)) { untagged.append(feed) }
             for tag in feedTags {
                 tags.insert(tag)

@@ -191,7 +191,8 @@ enum ServerExchangeTables {
         "CREATE TABLE IF NOT EXISTS ntp_staging (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('records', 'episodes')), keys BLOB NOT NULL)",
         // New episodes staged for a unit that has not revealed them yet: no list shows them.
         "CREATE TABLE IF NOT EXISTS ntp_hidden_episodes (episode_id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, seq INTEGER NOT NULL DEFAULT 0)",
-        // The episodes that name a file: removal cleanup checks file ownership without reading the rest.
+        // The episodes that name a file: Keep's capture at logout reads the owned files through it (`LibraryKeep.ownedFiles`,
+        // a covering index) without reading the rest.
         "CREATE INDEX IF NOT EXISTS ntp_episodes_by_file ON episodes(json_extract(CAST(record AS TEXT), '$.userState.localFileURL'))",
         // Base records a recovery holds as this library had them: at the recovery's base
         // switch, each record whose provenance names a node still waiting for another device (`nodes`) is copied here,
@@ -302,9 +303,9 @@ enum ServerExchangeTables {
             try database.execute("ALTER TABLE ntp_library ADD COLUMN version_refusals TEXT")
         }
         // Added together, so the one check every unit makes covers them all: when pushing may try a refused change again
-        // (milliseconds) after `invalid_part` (PROTOCOL §6.4), with the refusals' counts; and a draft's state: one larger
-        // than the server accepts once materialized is never numbered (`refused_too_large`), and the drafts after it on
-        // its chain wait (`waiting`), kept with their overlays.
+        // (milliseconds) after `invalid_part` (PROTOCOL §6.4), with the refusals' counts; and a draft's state, which said a
+        // draft too large once materialized was refused (`refused_too_large`) until `ntp_refused` (below) took that over:
+        // the column stays, unread, its values set back to `waiting`.
         if !library.contains("push_retry_not_before") {
             try database.execute("ALTER TABLE ntp_library ADD COLUMN push_retry_not_before INTEGER")
             try database.execute(pushRefusals)
@@ -312,6 +313,9 @@ enum ServerExchangeTables {
                 try database.execute("ALTER TABLE ntp_drafts ADD COLUMN state TEXT NOT NULL DEFAULT 'waiting'")
             }
         }
+        // Work the server refuses as too large, one record per item (`ntp_refused`), made from the encodings stored
+        // before it the first time.
+        try ServerRefusedWorkSchema.migrate(database)
     }
 }
 
@@ -321,7 +325,6 @@ extension FeedLibraryStore {
     /// Builds `ServerExchangeTables.indexes` a library from before them lacks. Returns whether it built any.
     @discardableResult
     func ensureServerIndexes() throws -> Bool {
-        guard serverContext != nil else { return false }
         let names = ["ntp_records_in_queue", "ntp_episodes_by_podcast"]
         let missing = try names.filter { try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?", [.text($0)]) == 0 }
         guard !missing.isEmpty else { return false }
@@ -336,7 +339,7 @@ extension FeedLibraryStore {
     /// one is projected once onto its podcast's feed, in one transaction, with the index that finds them, which marks it
     /// done (bounded by the podcasts, once per library; later records are projected by their units). Whether a feed changed.
     func projectStoredRefreshStatuses() throws -> Bool {
-        guard serverContext != nil,
+        guard
               try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?", [.text(Self.refreshStatusIndex)]) == 0
         else { return false }
         return try write(.remote) {
@@ -382,7 +385,7 @@ extension FeedLibraryStore {
     /// resolutions, retirements of this library's facts, the projection onto rows, the cursor. Throws
     /// `ServerApplyError.overBudget` (rolled back) when its work exceeds `maxWork`.
     func applyServerUnit(_ input: ServerUnitInput, history: ServerHistoryOracle?, maxWork: Int?) throws -> ServerUnitResult {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+        let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         let clock = ContinuousClock(), started = clock.now
         let changes = database.totalChanges, steps = database.statementSteps
@@ -390,7 +393,9 @@ extension FeedLibraryStore {
         var result = try database.reusingStatements { try syncTransactions(ServerTransactionKind.directUnit) { try write(.remote, durable: true) {
             var result = ServerUnitResult(seq: input.commit.seq)
             guard try checkUnitOrder(input, &result) else { return result }
+#if NTP_TEST_SEAMS
             try performanceFaultsForTesting()
+#endif
             try applyUnitInTransaction(input, context: context, history: history, maxWork: maxWork, result: &result)
             return result
         } } }
@@ -438,6 +443,7 @@ extension FeedLibraryStore {
         throw ServerApplyError.outOfOrder(live: live?.seq, commit: input.commit.seq)
     }
 
+#if NTP_TEST_SEAMS
     /// Test-only performance mutations inside a unit (each must fail its budget): a whole-library read on a second
     /// connection, and every podcast decoded in memory.
     private func performanceFaultsForTesting() throws {
@@ -448,14 +454,17 @@ extension FeedLibraryStore {
         }
         if adoptionFaults.contains(.unitLoadsFeeds) { _ = try loadFeeds() }
     }
+#endif
 
     func unitProjector(context: ServerLibraryContext, now: Int64) throws -> ServerProjector {
         let projector = ServerProjector(db: database, namespace: context.namespace, accountID: context.accountID, now: now) { [database] kind in
             try database.allocateID(kind)
         }
+#if NTP_TEST_SEAMS
         projector.journalAwareListening = !adoptionFaults.contains(.recordsOnlyListening)
         projector.listeningFromDisplayedRow = adoptionFaults.contains(.displayedRowListening)
         projector.countsStatisticsUnits = adoptionFaults.contains(.countStatisticsUnits)
+#endif
         return projector
     }
 
@@ -669,12 +678,6 @@ extension FeedLibraryStore {
     }
 
     // MARK: - Writing a plan (keyed statements only, PROTOCOL §6.8)
-
-    private static func encodeRecord<T: Encodable>(_ value: T) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return try encoder.encode(value)
-    }
 
     /// Writes a plan's rows with `INSERT … ON CONFLICT DO UPDATE` or keyed updates: no replaced row can cascade away
     /// a playback session, selection, queue entry or download job. Deletes only feeds the server removed.
@@ -941,6 +944,7 @@ extension FeedLibraryStore {
         // Listening saved before the removal that no fact carries yet is exported first, under the generation it was
         // played in; only listening after the removal is not synced.
         try exportJournalBeforeDetach(id, closed: closed, now: now)
+        let refused = try database.scalar("SELECT count(*) FROM ntp_refused WHERE local_episode = ? AND disposition = 'refused'", [.integer(id)])
         let wires = try database.rows("SELECT episode_id FROM ntp_episodes WHERE local_id = ?", [.integer(id)]).compactMap { $0[0].text }
         try database.execute("UPDATE ntp_podcasts SET feed_id = NULL, pinned_removal = 0 WHERE feed_id = ?", [.integer(feedID)])
         try database.execute("UPDATE ntp_episodes SET local_id = NULL WHERE local_id = ?", [.integer(id)])
@@ -959,11 +963,11 @@ extension FeedLibraryStore {
         if transitions.current?.episodeID == id { transitions.current = nil }
         transitions.due.removeAll { $0.transition.episodeID == id }
         if transitions != before { try storeTransitionState(transitions, journal) }
-        // Refused work of the episode (PROTOCOL §6.13) went with its journal and owed work, the removal applying here as
-        // everywhere: its Needs attention items go with it, and the log says so.
-        try database.execute("DELETE FROM ntp_attention WHERE kind IN ('listening_refused', 'queue_add_refused') AND json_extract(CAST(record AS TEXT), '$.episode') = ?",
-                             [.integer(id)])
-        if try database.scalar("SELECT changes()") > 0 {
+        // Refused and kept work of the episode (PROTOCOL §6.13) went with its journal and owed work, the removal applying here
+        // as everywhere: the sessions' and owed adds' records went with their rows; the transitions' go here. Its Needs
+        // attention items go with them, and the log says so.
+        try database.execute("DELETE FROM ntp_refused WHERE kind = 'transition' AND local_episode = ?", [.integer(id)])
+        if refused > 0 {
             noteServerDiagnostic("too_large", "what the server refused of an episode whose podcast was removed went with the removal")
         }
         if !hidden { try database.execute("INSERT OR IGNORE INTO pinned_feed_removals(feed_id) VALUES (?)", [.integer(feedID)]) }
@@ -972,7 +976,6 @@ extension FeedLibraryStore {
     /// Whether a feed is detached (PROTOCOL §6.8): the feed of an episode the player keeps after its podcast's removal,
     /// or a removed podcast whose rows are going. Nothing of it is recorded.
     func isDetachedFeed(_ feedID: Int64) throws -> Bool {
-        guard serverContext != nil else { return false }
         return try database.scalar("SELECT (SELECT count(*) FROM pinned_feed_removals WHERE feed_id = ?) + (SELECT count(*) FROM ntp_hidden_feeds h WHERE h.feed_id = ? AND h.state = 'removing' AND NOT \(Self.mergedPodcastSQL("h.podcast_id")))",
                                    [.integer(feedID), .integer(feedID)]) > 0
     }
@@ -1027,7 +1030,7 @@ extension FeedLibraryStore {
     /// Nothing is recorded or completed; every other episode and podcast stays as it is. Returns whether rows changed.
     @discardableResult
     public func releaseDetachedEpisodes(now: Date = Date()) throws -> Bool {
-        guard serverContext != nil else { return false }
+        guard isServerLibrary else { return false }
         let detached = "SELECT id FROM episodes WHERE feed_id IN (SELECT feed_id FROM pinned_feed_removals UNION SELECT h.feed_id FROM ntp_hidden_feeds h WHERE h.state = 'removing' AND NOT \(Self.mergedPodcastSQL("h.podcast_id")))"
         let cleared = try syncTransactions(ServerTransactionKind.bookkeeping) { () throws -> Bool in
             try ensureServerExchangeTables()
@@ -1050,7 +1053,7 @@ extension FeedLibraryStore {
     }
 
     private func releaseServerPinsLabelled(now: Date) throws -> Bool {
-        guard let context = serverContext else { return false }
+        let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         let selection = try playbackSelectionEpisodeID(), session = try playbackSession()?.episodeID
         let pinned = Set([selection, session].compactMap { $0 })
@@ -1183,7 +1186,6 @@ extension FeedLibraryStore {
     }
 
     private func deleteHiddenRemovalBatchLabelled(limit: Int, now: Date) throws -> (progressed: Bool, remaining: Bool) {
-        guard serverContext != nil else { return (false, false) }
         // Not synced to disk one by one: a transaction a crash loses leaves its rows hidden, and the deletion resumes.
         return try write(.remote, durable: false) {
             let pinned = Set([try playbackSelectionEpisodeID(), try playbackSession()?.episodeID].compactMap { $0 })
@@ -1231,7 +1233,6 @@ extension FeedLibraryStore {
 
     /// Whether a hidden removal has rows left to delete now.
     func hasHiddenRemovals() throws -> Bool {
-        guard serverContext != nil else { return false }
         return try database.scalar("SELECT count(*) FROM ntp_hidden_feeds WHERE state = 'removing'") > 0
     }
 }

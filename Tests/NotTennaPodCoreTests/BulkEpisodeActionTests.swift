@@ -61,7 +61,7 @@ import Testing
         let (b, feedB) = try await prepared(directory.appendingPathComponent("b.sqlite"))
         do {
             #expect(try await outcome(a, feedA.id) == outcome(b, feedB.id))
-            let ids = feedA.displayEpisodes.map(\.id)
+            let ids = FullReloadReference.sortedEpisodes(feedA).map(\.id)
             _ = try await a.snapshot()
             let commits = await a.writeCommits, reloads = await a.feedEpisodeReads
             try await bulk(a, ids)
@@ -100,7 +100,7 @@ import Testing
         let (store, feed) = try await prepared(directory.appendingPathComponent("library.sqlite"))
         do {
             let executor = EpisodeListActionExecutor(store: store, download: { _ in }, delete: { _ in }, reset: { _ in })
-            let items = feed.displayEpisodes.map { EpisodeListItem(episode: $0, local: false) }
+            let items = FullReloadReference.sortedEpisodes(feed).map { EpisodeListItem(episode: $0, local: false) }
             for (action, expected) in [(EpisodeListAction.markPlayed, count), (.markUnplayed, count),
                                        (.removeInbox, items.filter { $0.episode.userState.playState == .new }.count),
                                        (.addFavorite, items.filter { !$0.episode.userState.isFavorite }.count)] {

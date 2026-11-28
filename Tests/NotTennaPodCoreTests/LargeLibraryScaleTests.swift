@@ -8,8 +8,10 @@ import Testing
 ///
 /// The library is generated deterministically in Android's own schema (`LargeAndroidLibrary`); expected
 /// orders and counts come from the generated rows. Budgets are human-scale for this debug host build;
-/// the mounted lists' budgets on the Simulator are in `LargeLibraryViewTests`.
-@Suite(.serialized) struct LargeLibraryScaleTests {
+/// the mounted lists' budgets on the Simulator are in `LargeLibraryViewTests`. The full set only (FULL): the small
+/// interchange oracles run per change.
+@Suite(.serialized, .enabled(if: TestSeeds.full, "a 50,000-episode library: the full set"))
+struct LargeLibraryScaleTests {
     private func temp() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GapRobustScale-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -41,27 +43,37 @@ import Testing
         #expect(snapshot.feeds.count == 500 && snapshot.feeds.reduce(0) { $0 + $1.episodes.count } == 50_000)
         #expect(snapshot.queue.map(\.id) == summary.queue, "queue order kept")
 
-        // Each list's complete content in Android's order, each well under a second of work.
-        let (inbox, inboxTime) = await timed { EpisodeListQueries.inbox(snapshot.feeds, sort: .dateNewest) }
-        #expect(inbox.map(\.episode.id) == summary.inboxOrder && inbox.count > 900)
-        let (history, historyTime) = await timed { EpisodeListQueries.history(snapshot.feeds) }
-        #expect(history.map(\.episode.id) == summary.historyOrder && history.count > 4_000)
-        let (favorites, favoritesTime) = await timed { EpisodeListQueries.favorites(snapshot.feeds, sort: .dateNewest) }
-        #expect(Set(favorites.map(\.episode.id)) == summary.favorites)
-        let (all, allTime) = await timed {
-            EpisodeListQueries.episodes(snapshot.feeds.flatMap { feed in feed.episodes.map { (feed: feed, episode: $0) } },
-                                        filter: .init(), sort: .dateNewest)
+        // The screens open as the app opens them: the screens' library read once, then each list's index over it. Each
+        // list's complete content in Android's order, each well under a second of work.
+        let (mirror, openTime) = try await timed { LibraryScreenMirror(try await store.screenSnapshot()) }
+        #expect(openTime < .seconds(3), "the screens' library took \(openTime)")
+        // Each list's time includes its candidates, built anew for every open as `openIndexedList` builds them.
+        func open(_ spec: EpisodeListSpec) async -> (EpisodeListIndex, Duration) {
+            await timed {
+                let candidates = mirror.feeds.flatMap { feed in feed.episodes.map { (feed: feed, episode: $0) } }
+                return EpisodeListIndex(spec: spec, candidates: candidates, queued: mirror.queuedIDs)
+            }
         }
-        #expect(all.count == 50_000 && all.first?.episode.id == summary.episodes.max { ($0.pubDate, -$0.id) < ($1.pubDate, -$1.id) }?.id)
+        let (inbox, inboxTime) = await open(.inbox(.dateNewest))
+        #expect(inbox.allIDs == summary.inboxOrder && inbox.count > 900)
+        let (history, historyTime) = await open(.history)
+        #expect(history.allIDs == summary.historyOrder && history.count > 4_000)
+        let (favorites, favoritesTime) = await open(.favorites(.dateNewest))
+        #expect(Set(favorites.allIDs) == summary.favorites)
+        // Episodes over every podcast, whatever its subscription state.
+        let (all, allTime) = await open(.episodes(AllEpisodesFilter(FeedEpisodeFilter(values: ["include_subscribed", "include_archived", "include_not_subscribed"])), .dateNewest))
+        #expect(all.count == 50_000 && all.allIDs.first == summary.episodes.max { ($0.pubDate, -$0.id) < ($1.pubDate, -$1.id) }?.id)
+        let preferences = SubscriptionDisplayPreferences()
         let (subscriptions, subscriptionsTime) = await timed {
-            SubscriptionListQueries.load(snapshot.feeds, preferences: .init(), state: .subscribed, globalAutoDownload: false)
+            mirror.subscriptionList(preferences: preferences, state: .subscribed, globalAutoDownload: false,
+                                    latest: preferences.order == .mostRecentEpisode ? FeedLatestDates(mirror) : FeedLatestDates())
         }
         #expect(Set(subscriptions.feeds.map(\.id)) == summary.subscribedFeedIDs)
         for (name, time) in [("Inbox", inboxTime), ("History", historyTime), ("Favorites", favoritesTime),
                              ("Episodes", allTime), ("Subscriptions", subscriptionsTime)] {
             #expect(time < .seconds(1), "\(name) took \(time)")
         }
-        print("GAP-ROBUST timing: restore \(restore), load \(load), inbox \(inboxTime), history \(historyTime), favorites \(favoritesTime), episodes \(allTime), subscriptions \(subscriptionsTime)")
+        print("GAP-ROBUST timing: restore \(restore), load \(load), screens' library \(openTime), inbox \(inboxTime), history \(historyTime), favorites \(favoritesTime), episodes \(allTime), subscriptions \(subscriptionsTime)")
 
         // Search: a rare word finds exactly its episodes, newest first; a common word stays capped and quick.
         let (rare, rareTime) = try await timed { try await store.search(query: summary.searchWord) }
@@ -83,7 +95,8 @@ import Testing
         #expect(String(decoding: opml, as: UTF8.self).components(separatedBy: "<outline ").count - 1 == summary.subscribedFeedIDs.count)
         let (html, htmlTime) = try await timed { HTMLExportWriter.subscriptions(try await store.feeds()) }
         #expect(String(decoding: html, as: UTF8.self).components(separatedBy: "<li>").count - 1 == summary.subscribedFeedIDs.count)
-        let (backup, backupTime) = try await timed { try await AndroidDatabaseBackup.data(library: store, speeds: .init(), credentials: { _ in nil }) }
+        // Collected under the library gate and encoded, as the app's export does: the whole payload is timed.
+        let (backup, backupTime) = try await timed { try await DatabaseExportPayload.data(store, root: directory) }
         for (name, time) in [("OPML", opmlTime), ("HTML", htmlTime), ("database", backupTime)] {
             #expect(time < .seconds(10), "\(name) export took \(time)")
         }

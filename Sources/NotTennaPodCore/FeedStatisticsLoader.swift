@@ -19,9 +19,6 @@ public final class FeedStatisticsLoader {
     private var pending: Task<Void, Never>?
 
     public init(read: @escaping Read) { self.read = read }
-    public convenience init(store: FeedLibraryStore) {
-        self.init { id, now, zone in try await store.statisticsSnapshot(feedID: id, now: now, timeZone: zone) }
-    }
     deinit { pending?.cancel() }
 
     @discardableResult

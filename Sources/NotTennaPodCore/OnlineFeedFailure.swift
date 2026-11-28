@@ -27,7 +27,7 @@ public struct OnlineFeedFailure: Equatable, Sendable {
             self.init(labelKey: "download_error_wrong_size", details: DownloadDiagnostic.wrongSize(expected: expected, received: received))
         case .websiteInsteadOfFeed, .unsupportedFeed, .missingFeedTitle, .missingEpisodeTitle:
             self.init(labelKey: "download_error_parser_exception", details: message)
-        case .parsing(let parsing): self.init(labelKey: "download_error_parser_exception", details: FeedDocumentClassifier.parserMessage(parsing))
+        case .parsing(let parsing): self.init(labelKey: "download_error_parser_exception", details: parsing.message)
         }
     }
     /// A website without feed links: manual or non-manual wording; any other document: broken feed.

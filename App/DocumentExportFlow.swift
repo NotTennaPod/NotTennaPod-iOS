@@ -29,9 +29,11 @@ import NotTennaPodCore
             name: UIScene.didEnterBackgroundNotification, object: nil)
     }
 
+#if DEBUG
     private weak var newest: DocumentExportOperation?
     /// Most recently started attempt, for mounted tests that deliver a picker result.
     var pendingOperationForTesting: DocumentExportOperation? { newest }
+#endif
 
     func begin() {
         guard let host else { return }
@@ -39,7 +41,9 @@ import NotTennaPodCore
         do { operation = try makeOperation() }
         catch { showError(error); return }
         operations[ObjectIdentifier(operation)] = operation
+#if DEBUG
         newest = operation
+#endif
         operation.onEvent = { [weak self, weak operation] event in
             guard let self, let operation else { return }
             handle(event, from: operation)

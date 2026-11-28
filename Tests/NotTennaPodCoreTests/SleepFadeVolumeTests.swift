@@ -97,8 +97,10 @@ import Testing
         var transports: [GainRecordingTransport] = []
         var timer: TimerModel?
         var ticks = 0
-        /// Media position each output started at (load, seek, resume rewind, recovery).
+        /// Media position each output was asked to start at (load, seek, resume rewind, recovery).
         var starts: [ObjectIdentifier: Int64] = [:]
+        /// The frame each output's audio starts at, once it plays (`noteStart`).
+        var startFrames: [ObjectIdentifier: Int64] = [:]
         /// What the test commanded on each output, where: built from ticks and actions, never from the renderer.
         var expected: [ObjectIdentifier: [VolumeOracle.Expected]] = [:]
         var current: GainRecordingTransport { transports.last! }
@@ -115,12 +117,12 @@ import Testing
                 validator: nil, permanentRedirectURL: nil))
             try await store.updatePreferences(feedID: 1) { $0.volumeAdaptation = setting }
             // The production queue size, as the factory computes it.
-            var sizing = try PCMRecoveryFactory(url: url, makeTransport: { GainRecordingTransport() })
+            var sizing = try PCMRecoveryFactory(nativeSourceURL: url, makeTransport: { GainRecordingTransport() })
             sizing.minimumQueuedSeconds = PCMRecoveryFactory.productionQueuedSeconds
             queueBuffers = sizing.queuedBuffers(sampleRate: rate)
             var made: (@MainActor (GainRecordingTransport) -> Void)?
             engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), makeFactory: { url in
-                var factory = try PCMRecoveryFactory(url: url, makeTransport: {
+                var factory = try PCMRecoveryFactory(nativeSourceURL: url, makeTransport: {
                     let transport = GainRecordingTransport(); made?(transport); return transport
                 })
                 factory.minimumQueuedSeconds = PCMRecoveryFactory.productionQueuedSeconds
@@ -153,6 +155,7 @@ import Testing
             }
             try await wait { self.transports.last?.playing == true }
             #expect(starts[ObjectIdentifier(current)] == position)
+            try await noteStart()
             try await settle()
         }
 
@@ -212,10 +215,50 @@ import Testing
             } else { #expect(player.sleepTimer == nil, sourceLocation: sourceLocation) }
         }
 
+        /// Where the current output's audio starts, before any of it is presented. The app's downloaded-WAV source starts
+        /// a seek within the audio it already decoded at its first whole decoded buffer at or after the target, as Media3's
+        /// seek drops whole buffers before its target (`NativeAudioSeekAdmission.wholeBuffer`), and a seek outside it
+        /// exactly at the target; the engine shows the start to the millisecond. In the first case the frame within that
+        /// millisecond is the one whose fresh stream best matches the audio that arrived (a boost reshapes the waveform a
+        /// little, so the match is high, not exact).
+        func noteStart(sourceLocation: SourceLocation = #_sourceLocation) async throws {
+            let output = current, id = ObjectIdentifier(output)
+            let asked = (starts[id] ?? 0) * Int64(rate) / 1000
+            let shown = Int64(engine.reading?.sample.positionMilliseconds ?? 0)
+            // A seek outside the decoded audio starts exactly at the target.
+            if shown == starts[id] ?? 0 { startFrames[id] = asked; return }
+            // Sample-to-sample differences: neighbouring frames of slowly varying audio look alike; their changes do not.
+            func changes(_ samples: [Int16]) -> [Double] { zip(samples.dropFirst(), samples).map { Double($0) - Double($1) } }
+            let arrived = changes(Array(output.payload.prefix(2048 * output.channels)))
+            var best: (frame: Int64, match: Double)?
+            for frame in max(0, shown * Int64(rate) / 1000 - 1)...((shown + 1) * Int64(rate) / 1000 + 1) {
+                let fresh = changes(try await processed(from: frame, frames: 2048))
+                let n = min(arrived.count, fresh.count)
+                let dot = (0..<n).reduce(0.0) { $0 + arrived[$1] * fresh[$1] }
+                let norms = (0..<n).reduce(0.0) { $0 + arrived[$1] * arrived[$1] } * (0..<n).reduce(0.0) { $0 + fresh[$1] * fresh[$1] }
+                let match = norms > 0 ? dot / norms.squareRoot() : 0
+                if match > best?.match ?? -2 { best = (frame, match) }
+            }
+            let found = try #require(best, sourceLocation: sourceLocation)
+            #expect(found.match > 0.9 && found.frame >= asked && found.frame - asked <= 4096,
+                    "output starts at frame \(found.frame) (match \(found.match)), asked \(asked)", sourceLocation: sourceLocation)
+            startFrames[id] = found.frame
+        }
+
+        /// The first `frames` of processed PCM from `frame`, from a fresh stream.
+        private func processed(from frame: Int64, frames: Int) async throws -> [Int16] {
+            let stream = try LocalPCMPlaybackStream(url: url, start: CMTime(value: frame, timescale: Int32(rate)),
+                skipSilence: skip, speed: speed, maximumOutputFrames: 4096)
+            var samples: [Int16] = []
+            while samples.count < frames, let packet = try await stream.nextPacket() { samples += packet.samples }
+            await stream.cancel()
+            return samples
+        }
+
         /// The PCM before the volume stage of an output, from a fresh identical stream.
         func input(of transport: GainRecordingTransport, frames: Int) async throws -> [Int16] {
-            let start = try #require(starts[ObjectIdentifier(transport)])
-            let stream = try LocalPCMPlaybackStream(url: url, start: CMTime(value: start, timescale: 1000),
+            let start = try #require(startFrames[ObjectIdentifier(transport)])
+            let stream = try LocalPCMPlaybackStream(url: url, start: CMTime(value: start, timescale: Int32(rate)),
                 skipSilence: skip, speed: speed, maximumOutputFrames: 4096)
             var samples: [Int16] = []
             while samples.count < frames + 4096, let packet = try await stream.nextPacket() { samples += packet.samples }
@@ -246,7 +289,9 @@ import Testing
 
     nonisolated static let modes: [(speed: Float, skip: Bool)] = [(1, false), (1, true), (1.75, false), (1.75, true), (3, false), (3, true)]
 
-    @Test(arguments: [44_100, 8_000], Array(0..<modes.count))
+    /// The short set runs one case: 8 kHz at 3× with skip silence, the case with the queued-boost checks. Every case
+    /// fades on the test's own clock, presenting the renderer's output by hand (`Run.second()`); none waits in real time.
+    @Test(arguments: TestSeeds.pick([44_100, 8_000], short: [8_000]), TestSeeds.pick(Array(0..<modes.count), short: [5]))
     func fadesFollowAndroidThroughExpiry(rate: Int, mode: Int) async throws {
         let (speed, skip) = Self.modes[mode]
         let seconds = Int(14 * speed) + 6
@@ -299,7 +344,7 @@ import Testing
             #expect(commands.last { $0.processed < final }.map { $0.v > 1 } == true, "\(label)")
             #expect(commands.contains { $0.processed == final && $0.v < 1 }, "\(label)")
         }
-        let start = try #require(run.starts[ObjectIdentifier(transport)])
+        let start = try #require(run.startFrames[ObjectIdentifier(transport)])
         if inputs[start] == nil { inputs[start] = try await run.input(of: transport, frames: Int(Double(seconds) / Double(run.speed) * Double(run.rate)) + run.rate) }
         try await run.expectHeard(transport, input: inputs[start], label: label)
     }
@@ -350,6 +395,7 @@ import Testing
                             try await run.wait { run.current.playing }
                             // A resume may rewind (a new output); either way the renderer starts once more.
                             if run.transports.count == before { plays += 1 } else {
+                                try await run.noteStart()
                                 plays = 1
                                 let old = run.transports[before - 1]
                                 try await run.expectHeard(old, label: "\(name) before resume")
@@ -363,6 +409,7 @@ import Testing
                             try await run.player.seek(to: max(0, position - 2_000))
                             try await run.wait { run.transports.count == 2 && run.current.playing }
                             #expect(run.starts[ObjectIdentifier(run.current)] == max(0, position - 2_000))
+                            try await run.noteStart()
                             plays = 1
                             try await run.settle()
                         }
@@ -374,6 +421,7 @@ import Testing
                     plays += 1
                     try await run.player.play()
                     try await run.wait { run.current.playing }
+                    if run.startFrames[ObjectIdentifier(run.current)] == nil { try await run.noteStart() } // A rewind made a new output.
                     for _ in 0..<3 { _ = try await run.second() }
                 }
                 let transport = run.current

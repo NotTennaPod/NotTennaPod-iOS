@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
@@ -125,5 +126,60 @@ import Testing
         try await fixture.store.dismissServerAttention(items[0])
         #expect(try await fixture.store.serverAttentionItems().map(\.identifier) == ["s-1", "rejected"])
         await fixture.close()
+    }
+}
+
+extension ServerAttentionTests {
+    /// A stale subscription resolved by another device's subscription, and shown so by a read of the page between two
+    /// commits of one catch-up, stays cleared when the next commit of that catch-up removes the podcast again: through the
+    /// exchange's end and, in the second case, a relaunch. The resolution's remote evidence is the podcast's
+    /// current subscription, which a later commit can take back; the read that shows the item resolved deletes it.
+    @Test(arguments: [false, true])
+    func aResolvedStaleSubscriptionStaysClearedWhenTheAccountRemovesThePodcastAgain(relaunch: Bool) async throws {
+        try await ExchangeWorld.run { world in
+            let a = try await world.attach("A"), b = try await world.attach("B")
+            let feed = try await a.store.insert(Agreement.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 3))
+            try await Agreement.waitForCatalog(a, feedID: feed.id)
+            #expect(try await a.store.requestFeedDeletion(feedID: feed.id))
+            await a.exchange()
+            _ = try await b.store.insert(Agreement.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 3))
+            await b.exchange(); await b.exchange()
+            let stale = try #require(try await b.store.serverAttentionItems().first)
+            #expect(try await b.store.serverAttentionCount() == 1)
+            let registration = try #require(stale.ids.first)
+            let podcast = try #require(try b.rows("SELECT podcast_id FROM ntp_registrations WHERE op_id = '\(registration)'").first?.first ?? nil)
+
+            // Another device subscribes the podcast again, then removes it again: two commits, both on the server before B pulls.
+            let again = try await a.store.insert(Agreement.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 3))
+            try await Agreement.waitForCatalog(a, feedID: again.id)
+            #expect(try await a.store.requestFeedDeletion(feedID: again.id))
+            await a.exchange()
+
+            // B's one catch-up, read at the gate after the commit that subscribes the podcast again, before the next.
+            struct Read: Sendable { var seq: Int64; var more: Bool; var items: Int; var count: Int }
+            let reads = Mutex<[Read]>([])
+            let store = b.store, phone = b
+            let subscribed: @Sendable () throws -> Bool = {
+                try phone.rows("SELECT CAST(value AS TEXT) FROM ntp_records WHERE entity = 'podcast' AND id = '\(podcast)' AND field_group = 'subscription'")
+                    .first?.first??.contains("\"subscribed\"") == true
+            }
+            #expect(try !subscribed(), "B holds the podcast removed before its catch-up")
+            await b.engine.setAfterUnit { seq, more in
+                guard reads.withLock({ $0.isEmpty }), (try? subscribed()) == true else { return }
+                let items = (try? await store.serverAttentionItems().count) ?? -1
+                let count = (try? await store.serverAttentionCount()) ?? -1
+                reads.withLock { $0.append(Read(seq: seq, more: more, items: items, count: count)) }
+            }
+            await b.run([.pull, .apply])
+            await b.engine.setAfterUnit(nil)
+            let read = try #require(reads.withLock { $0.first }, "the catch-up passed a commit that subscribes the podcast again")
+            #expect(read.more, "the read is between two commits of the catch-up: another one waited")
+            #expect(read.items == 0 && read.count == 0, "resolved at the read: \(read)")
+            #expect(try !subscribed(), "the catch-up's later commit removed the podcast again")
+            if relaunch { try await b.relaunch() }
+            #expect(try await b.store.serverAttentionItems().isEmpty, "the resolved item stays cleared")
+            #expect(try await b.store.serverAttentionCount() == 0)
+            #expect(try b.rows("SELECT count(*) FROM ntp_attention WHERE kind = 'stale_subscribe'") == [["0"]])
+        }
     }
 }

@@ -64,6 +64,10 @@ final class ShownotesWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
     /// be loading now: nil when there is none (not rendered, retired, or ended with its process).
     private var documentClasses: ShownotesFormatter.SubresourceClasses = []
     private var liveClasses: ShownotesFormatter.SubresourceClasses?
+    /// The live notes document's navigation, and whether it has finished (its load event: every load the document
+    /// started while loading has ended).
+    private var notesNavigation: WKNavigation?
+    private var notesLoadFinished = false
     private(set) var policyRetirements = 0
     var recoveriesUsed: Int { recoveries }
     /// Notes to show wait for the content rules (compiled once per process) before their first load.
@@ -164,10 +168,15 @@ final class ShownotesWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
     }
 
     /// The policy changed. Rules change first, so nothing newly denied starts. Loads a live document already has of a
-    /// newly denied class end now, also in covered notes and pager neighbours, by replacing the document: shown notes
-    /// are rebuilt at once at the position read, hidden ones when next shown. (`stopLoading()` alone would leave notes
-    /// stopped before their load event never ready: no restored position and no reading checkpoints.) Newly allowed
-    /// classes the notes use load in a rebuild when shown.
+    /// newly denied class end now, also in covered notes and pager neighbours. Notes without media or frames that
+    /// have finished loading keep their document and what it shows when pictures, styles and fonts become denied:
+    /// only loads started since (a lazy picture scrolled to) can still run, all of them denied, and `stopLoading()`
+    /// ends them. Otherwise the document is replaced: shown notes are rebuilt at once at the position read, hidden
+    /// ones when next shown. `stopLoading()` stops every load of the page, so media or a frame still allowed would
+    /// be left stopped, where a rebuild loads it again; media and frames newly denied end with their document; notes
+    /// still loading never become ready after `stopLoading()` (no restored position and no reading checkpoints); a
+    /// Content-Security-Policy (the rules failed to compile) cannot change in place. Newly allowed classes the notes
+    /// use load in a rebuild when shown.
     func networkPolicyChanged() {
         guard let previous = installedClasses else { return }
         let now = network.allowed
@@ -181,7 +190,7 @@ final class ShownotesWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
         let tightened = previous.subtracting(now).intersection(liveClasses ?? [])
         if !tightened.isEmpty {
             policyRetirements += 1
-            retireDocument()
+            if notesLoadFinished, lists != nil, liveClasses?.contains(.heavy) == false { stopLoading() } else { retireDocument() }
             return
         }
         // A rebuild that already waits (or an unavailable state's Retry) renders under the new policy anyway.
@@ -211,7 +220,7 @@ final class ShownotesWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
             return
         }
         documentGeneration = UUID()
-        documentReady = false; liveClasses = nil
+        documentReady = false; liveClasses = nil; notesNavigation = nil; notesLoadFinished = false
         selectionToolbarSuppressed = false; selectionInMainFrame = true; selectionProviders = []
         hideSelectionToolbar()
         // The empty document is not the notes: none of their scripts run in it.
@@ -495,6 +504,7 @@ final class ShownotesWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if navigation === notesNavigation { notesLoadFinished = true }
         updateAppearance()
         if selectionClearPending { clearSelection() }
     }
@@ -511,7 +521,7 @@ final class ShownotesWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
         selectionToolbarSuppressed = false; selectionInMainFrame = true; selectionProviders = []
         hideSelectionToolbar()
         appearancePending = false; selectionClearPending = false
-        liveClasses = nil
+        liveClasses = nil; notesNavigation = nil; notesLoadFinished = false
         guard loaded != nil, renderedHTML != nil, unavailableView == nil else { return }
         pendingScrollTarget = target
         if pendingLoad == nil { pendingLoad = .recovery }
@@ -694,7 +704,8 @@ final class ShownotesWebView: WKWebView, WKNavigationDelegate, WKUIDelegate {
                     visualViewport?.addEventListener('scroll', schedule);
                 })();
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .defaultClient))
-            loadHTMLString(document, baseURL: URL(string: "https://127.0.0.1"))
+            notesLoadFinished = false
+            notesNavigation = loadHTMLString(document, baseURL: URL(string: "https://127.0.0.1"))
         } catch { failure?(error) }
     }
 

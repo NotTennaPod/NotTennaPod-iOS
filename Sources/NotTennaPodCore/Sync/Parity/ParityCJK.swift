@@ -154,8 +154,10 @@ enum ParityCJK {
         }
     }
 
+    /// ISO-2022-JP as Java's decoder reads it (what Android shows): `ESC ( J` selects JIS X 0201 Roman, where 0x5C is
+    /// YEN SIGN and 0x7E OVERLINE (x/text reads it as ASCII).
     private static func iso2022JP(_ src: [UInt8], _ out: inout [UInt8], _ work: ParityCancellation?) throws {
-        enum State { case ascii, katakana, jis0208, jis0212 }
+        enum State { case ascii, roman, katakana, jis0208, jis0212 }
         var state = State.ascii
         var n = 0
         while n < src.count {
@@ -180,7 +182,7 @@ enum ParityCJK {
                             continue
                         }
                     } else if c1 == UInt8(ascii: "(") && (c2 == UInt8(ascii: "B") || c2 == UInt8(ascii: "J")) {
-                        state = .ascii
+                        state = c2 == UInt8(ascii: "J") ? .roman : .ascii
                         n += 3
                         continue
                     } else if c1 == UInt8(ascii: "(") && c2 == UInt8(ascii: "I") {
@@ -193,6 +195,8 @@ enum ParityCJK {
                 switch state {
                 case .ascii:
                     r = UInt32(c0)
+                case .roman:
+                    r = c0 == 0x5C ? 0xA5 : c0 == 0x7E ? 0x203E : UInt32(c0)
                 case .katakana:
                     if c0 >= 0x21 && c0 < 0x60 { r = UInt32(c0) + (0xFF61 - 0x21) }
                 case .jis0208, .jis0212:

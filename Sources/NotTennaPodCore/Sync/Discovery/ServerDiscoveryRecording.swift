@@ -165,7 +165,7 @@ extension FeedLibraryStore {
                 wire = try podcast.map { try wireEpisodeID(item.localID, podcast: $0, occurrence: (item.key.kind, item.key.value), s) }
                 canonical = try wire.flatMap { try serverRecord("episode", $0, "metadata") }
             }
-            observationTally.note(item.fields, canonical: ServerCatalogRecords.fields(ofCanonical: canonical))
+            serverState.observationTally.note(item.fields, canonical: ServerCatalogRecords.fields(ofCanonical: canonical))
             if ServerCatalogRecords.fields(ofCanonical: canonical) == item.fields {
                 notes.append(.init(local: item.localID, hash: item.hash, op: nil, catalogOnly: false))
                 continue

@@ -19,7 +19,6 @@ import Foundation
     private var generation = UUID()
     private var reading: Task<Void, Never>?
     private var confirmed: [OPMLDocument.Entry]?
-    private var job: Task<Void, Never>?
     private var nextIndex = 0
 
     public init(read: @escaping @Sendable (URL) async throws -> Data,
@@ -78,9 +77,9 @@ import Foundation
                 try await refresh() // global runOnce, also for an empty selection
                 state = .completed
             } catch { state = .commitFailed(error.localizedDescription) }
-            job = nil; publish()
+            publish()
         }
-        job = task; return task
+        return task
     }
     public func close() {
         isPresented = false; generation = UUID(); reading?.cancel(); reading = nil

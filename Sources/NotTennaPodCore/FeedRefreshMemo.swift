@@ -47,6 +47,8 @@ extension FeedLibraryStore {
         encoder.outputFormatting = .sortedKeys
         guard let feed = try? encoder.encode(fetched.feed) else { return nil }
         digest.add(feed)
+        // Which items' titles are evidence (the reconciliation reads it): not part of the parsed feed's encoding.
+        digest.add(String(fetched.titleEligible.map { $0 ? "1" : "0" }.joined()))
         if let catalog = fetched.catalog {
             guard !catalog.feedHash.isEmpty, catalog.items.allSatisfy({ !$0.hash.isEmpty }) else { return nil }
             digest.add("catalog")
@@ -68,8 +70,8 @@ extension FeedLibraryStore {
     }
 
     /// SHA-256 of what the merge reads besides the parse and the stored episodes: the refresh options, the header's
-    /// subscription and new-episode settings and format, and in a server library the podcast's binding, mapping, identity
-    /// rules and hidden state. Keyed reads only.
+    /// subscription and new-episode settings and format, in a standalone library the feed's reconciliation flags and keys,
+    /// and in a server library the podcast's binding, mapping, identity rules and hidden state. Keyed reads only.
     func refreshInputsDigest(header: LibraryFeed, options: FeedRefreshOptions) throws -> Data {
         var digest = RefreshDigest()
         digest.add(Self.refreshMemoVersion)
@@ -81,12 +83,13 @@ extension FeedLibraryStore {
         digest.add(String(header.newEpisodesAction.rawValue))
         digest.add(String(header.autoDownload.rawValue))
         digest.add(header.metadata.format.rawValue)
-        guard let context = serverContext else {
+        guard isServerLibrary else {
             digest.add("standalone")
+            for part in try reconciliationDigestParts(feedID: header.id) { digest.add(part) }
             return digest.finish()
         }
         digest.add("server")
-        digest.add(context.namespace)
+        digest.add(try serverLibraryContext().namespace)
         digest.add(String(describing: try storedBinding(header.id, isLocalFolder: false)))
         if let row = try database.rows("SELECT podcast_id, live_generation, pinned_removal FROM ntp_podcasts WHERE feed_id = ?", [.integer(header.id)]).first {
             digest.add(row[0].text)
@@ -131,8 +134,8 @@ extension FeedLibraryStore {
         var settings = options
         settings.validator = fetched.validator
         var feed = header
-        if serverContext != nil {
-            let catalog = fetched.catalog ?? ServerCatalogRecords.interim(fetched.feed)
+        if isServerLibrary {
+            let catalog = try fetched.serverCatalog()
             feed = try serverRefreshedHeader(fetched.feed, catalog: catalog, saved: header,
                                              registered: try serverPodcast(ofFeed: header.id)?.podcast, options: settings)
         } else {
@@ -142,7 +145,9 @@ extension FeedLibraryStore {
         var result = FeedRefreshResult(feed: feed, queueEpisodeIDs: [], removedEpisodes: [], duplicates: [], completedEpisodeSync: [])
         result.itemsUnchanged = true
         try recordRefreshRecovery(fetched, feedID: header.id, options: options, feed: &result.feed)
+#if NTP_TEST_SEAMS
         unchangedRefreshes += 1
+#endif
         return result
     }
 
@@ -179,9 +184,9 @@ extension FeedLibraryStore {
               activeCapture?.discovery?.releases.isEmpty ?? true,
               result.feed.episodes == before.episodes,
               !Self.ambiguousPool(stored: before.episodes.map(\.details), incoming: fetched.feed.episodes) else { return false }
-        guard serverContext != nil else { return true }
+        guard isServerLibrary else { return true }
         // A server library matches items by derived episode: every item identifiable, kept and its own.
-        let catalog = fetched.catalog ?? ServerCatalogRecords.interim(fetched.feed)
+        let catalog = try fetched.serverCatalog()
         guard catalog.items.count == fetched.feed.episodes.count, !catalog.feedHash.isEmpty,
               result.serverItems.count == catalog.items.count else { return false }
         var keys = Set<String>(), guids = Set<String>()
@@ -218,12 +223,12 @@ extension FeedLibraryStore {
 
     /// In a server library, whether its server tables carry the memo's triggers (checked once per opening).
     private func refreshMemoTriggersInstalled() throws -> Bool {
-        guard serverContext != nil else { return true }
-        if let known = refreshMemoGuarded { return known }
+        guard isServerLibrary else { return true }
+        if let known = serverState.refreshMemoTriggers { return known }
         let names = ContractJSON.array(ServerExchangeTables.refreshMemoTriggers.map { .string($0.name) }).canonicalText
         let installed = try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (SELECT value FROM json_each(?))",
                                             [.text(names)]) == ServerExchangeTables.refreshMemoTriggers.count
-        refreshMemoGuarded = installed
+        serverState.refreshMemoTriggers = installed
         return installed
     }
 }

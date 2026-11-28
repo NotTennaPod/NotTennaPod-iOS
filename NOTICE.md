@@ -70,6 +70,8 @@ Playback speed resolution, time display and queue aggregation adapt `ui/episodes
 
 `PCMPlaybackClock.swift` adapts the sink checkpoint/skipping and timestamp-scaling rules from AndroidX Media3 1.10.0 `DefaultAudioSink.java` and `Util.java` (copyright (C) 2016 The Android Open Source Project), plus `SonicAudioProcessor.java` (copyright (C) 2017 The Android Open Source Project), under Apache License 2.0 (`Licenses/Apache-2.0.txt`). Its comparison generator extracts those Java methods unchanged into a harness with controlled state/native-output bindings.
 
+`OggSeekBracket.swift` adapts the seek-position search of AndroidX Media3 1.10.0 `DefaultOggSeeker.java`, copyright (C) 2016 The Android Open Source Project, under Apache License 2.0 (`Licenses/Apache-2.0.txt`). It only chooses where FFmpeg's own Ogg seek starts searching.
+
 The live parameter drain and request-coalescing behavior in `LocalPCMPlaybackStream.swift` adapts AndroidX Media3 1.10.0 `ExoPlayerImpl.java` and `DefaultAudioSink.java`, copyright (C) 2016 The Android Open Source Project, under Apache License 2.0 (`Licenses/Apache-2.0.txt`).
 
 `PlaybackFocusPolicy.swift` adapts AndroidX Media3 1.10.0 `AudioFocusManager.java` (copyright (C) 2018 The Android Open Source Project), `ExoPlayerImplInternal.java` and `Util.java` (copyright (C) 2016 The Android Open Source Project), under Apache License 2.0 (`Licenses/Apache-2.0.txt`). The suppression-clear rewind behavior adapts the active AntennaPod 3.12.1 `Media3PlaybackService` listener from the pinned GPL-3.0 release.
@@ -104,7 +106,7 @@ The Opus playback adapter follows AOSP `C2SoftOpusDec.cpp` (copyright 2018 The A
 
 `MP3XingMetadata.swift`, `MP3SourceTimeline.swift` and `MP3RequiredID3Metadata.swift` adapt AndroidX Media3 1.10.0 MPEG Layer III, Xing/Info/VBRI and required ID3/MLLT metadata interpretation under Apache-2.0. Exact source paths, copyright and modifications are in `Licenses/Android-MP3-Metadata.txt`; Apple AudioFileStream remains the audio packet parser.
 
-`NativeAudioSourceTimeline.swift`, `NativeMP4SourceTimeline.swift`, `NativeMP4Input.swift`, `NativeFLACSeekIndex.swift`, `NativeFLACPacketTiming.swift` and `NativeAudioPacketProducer.swift` adapt the AndroidX Media3 1.10.0 MP4, ADTS, WAV and FLAC duration, seeking and synchronization rules under Apache-2.0; the source classes, archive hash and changes are in `Licenses/Android-Native-Audio-Metadata.txt`. The exact range-EOF rule of `HTTPMediaRangeEnd` and `HTTPCodecByteInput` follows Media3 1.10.0 `DefaultHttpDataSource`/`HttpUtil` under Apache-2.0 (`Licenses/Android-HTTP-Range-EOF.txt`).
+`NativeAudioSourceTimeline.swift`, `NativeMP4SourceTimeline.swift`, `NativeMP4Input.swift`, `NativeFLACSeekIndex.swift`, `NativeFLACPacketTiming.swift`, `NativeAudioPacketProducer.swift` and `ElementaryAudioSync.swift` adapt the AndroidX Media3 1.10.0 MP4, ADTS, WAV and FLAC duration, seeking and synchronization rules and its MP3, ADTS and FLAC sniffing rules under Apache-2.0; the source classes, archive hash and changes are in `Licenses/Android-Native-Audio-Metadata.txt`. The exact range-EOF rule of `HTTPMediaRangeEnd` and `HTTPCodecByteInput` follows Media3 1.10.0 `DefaultHttpDataSource`/`HttpUtil` under Apache-2.0 (`Licenses/Android-HTTP-Range-EOF.txt`).
 
 The usage-suggestion balloon's arrow is the Balloon 1.5.3 arrow drawable (skydoves, Apache-2.0), converted to a template PDF; see `Licenses/Balloon-arrow.txt`.
 

@@ -143,7 +143,8 @@ struct StreamingAccessProviderTests {
                                 monitor.update(.init(connected: connected, metered: metered, cellular: cellular, constrained: constrained))
                                 let result = try await provider.access(for: episode())
                                 #expect(result.needsStreaming)
-                                #expect(result.streamingAllowed == (allowed || !(metered || cellular || constrained)))
+                                // Offline is restricted too (Android's isActiveNetworkMetered without an active network).
+                                #expect(result.streamingAllowed == (allowed || (connected && !(metered || cellular || constrained))))
                                 #expect(!result.isCasting)
                             }
                         }
@@ -181,7 +182,8 @@ struct StreamingAccessProviderTests {
             #expect(monitor.pendingObservationCount == 0 && monitor.pendingWaitCount == 0)
             try preferences.setAllowed(.streaming, false)
             #expect(try await provider.access(for: item).streamingAllowed == false)
-            monitor.update(.init(connected: false, metered: false, cellular: false))
+            // The network is read again at each access: an unrestricted network allows it.
+            monitor.update(.init(connected: true, metered: false, cellular: false, transport: .wifi))
             #expect(try await provider.access(for: item).streamingAllowed)
         }
     }

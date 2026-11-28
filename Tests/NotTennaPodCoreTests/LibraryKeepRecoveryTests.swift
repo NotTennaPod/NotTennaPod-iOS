@@ -55,7 +55,7 @@ import Testing
         defer { fixture.remove(device) }
         let keep = device.keep { if $0 == .publishWrite { throw LibraryKeepInterruption() } }
         let manifest = try keep.request(source: LibraryKeepTests.source)
-        #expect(keep.run(manifest) == .notPublished(.interrupted))
+        #expect(keep.run(manifest) == .interrupted(committed: true))
         #expect(try keep.readManifest(manifest.operation).phase != .published)
         try removePrevious(device)
         let recovery = device.keep()

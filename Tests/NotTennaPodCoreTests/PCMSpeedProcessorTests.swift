@@ -50,4 +50,26 @@ struct PCMSpeedProcessorTests {
             #expect(processor.pendingInputFrames == 0 && processor.finish().isEmpty, context)
         }
     }
+
+    /// The speed a person hears: eight seconds of a voiced signal (two pitches, with pauses) at 44.1 kHz stereo,
+    /// fed in the renderer's 4096-frame pieces, plays for input / speed within 1 % at every speed a listener picks
+    /// often. The oracle cases above are too short for this: a 6 % error (1.5× played as 1.42×) stays under their
+    /// 20 ms bound.
+    @Test(arguments: [Float(0.75), 1.25, 1.5, 1.75, 2, 3])
+    func aLongSignalPlaysAtTheChosenSpeed(speed: Float) throws {
+        let rate = 44_100, channels = 2, frames = 8 * rate
+        var processor = try PCMSpeedProcessor(sampleRate: rate, channels: channels, speed: speed)
+        var output = 0
+        for start in stride(from: 0, to: frames, by: 4096) {
+            var input: [Int16] = []
+            input.reserveCapacity(4096 * channels)
+            for frame in start..<min(frames, start + 4096) {
+                for channel in 0..<channels { input.append(sample(frame: frame, channel: channel, pattern: 0)) }
+            }
+            output += try processor.process(input).count
+        }
+        output += processor.finish().count
+        let played = Double(output / channels) / Double(rate), expected = Double(frames) / Double(rate) / Double(speed)
+        #expect(abs(played / expected - 1) <= 0.01, "\(speed)×: \(played) s played, \(expected) s expected")
+    }
 }

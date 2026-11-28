@@ -4,22 +4,17 @@ import Foundation
 extension FeedLibraryStore {
     /// What one automatic download pass selects from, and the server library's pending releases (nil in a standalone
     /// library), from one read transaction: the feeds library-wide reads show (headers), and of their visible episodes only
-    /// those a pass can act on, from the derived keys: NEW (or the pending releases), queued and downloaded. Proportional
-    /// to those collections; no episode record is read. Before the derived keys are complete it reads the whole library,
-    /// as every pass did before.
+    /// those a pass can act on, from their derived keys (`LibrarySchema21.keys`, also while the background fill runs): NEW
+    /// (or the pending releases), queued and downloaded. Proportional to those collections; no episode record is read.
     public func automaticDownloadLibrary() throws -> (library: AutomaticDownloadPolicy.Library, releases: Set<Int64>?) {
         try database.transaction(write: false) {
-            let releases: Set<Int64>? = serverContext == nil ? nil : Set(try serverLedgerEntries(.pending).map(\.localID))
+            let releases: Set<Int64>? = isServerLibrary ? Set(try serverLedgerEntries(.pending).map(\.localID)) : nil
             return (try loadAutomaticDownloadLibrary(releases: releases), releases)
         }
     }
 
     /// `automaticDownloadLibrary()`'s library for the given releases, in the caller's read transaction.
     func loadAutomaticDownloadLibrary(releases: Set<Int64>?) throws -> AutomaticDownloadPolicy.Library {
-        guard keyedReads else {
-            snapshotReads += 1
-            return .init(try loadSnapshot())
-        }
         let feeds = try loadFeedHeaders(skippingPinnedRemovals: true)
         let columns = LibrarySchema21.keyColumns.map { "k.\($0)" }.joined(separator: ", ")
         var found: [Int64: EpisodeListKeys] = [:], order: [Int64] = []
@@ -29,17 +24,23 @@ extension FeedLibraryStore {
                 if found.updateValue(keys, forKey: keys.id) == nil { order.append(keys.id) }
             }
         }
+        // Every input is a set built once, each episode a member of it: the episodes the fill has not reached are read once
+        // per statement, whatever the number of releases or queued episodes.
         if let releases {
-            for chunk in LibraryReader.chunks(releases.sorted()) {
-                try add(database.rows("SELECT \(columns) FROM episode_list_keys k WHERE k.id IN (SELECT value FROM json_each(?)) AND k.hidden = 0", [.text(chunk)]))
-            }
+            let list = ContractJSON.array(releases.sorted().map(ContractJSON.integer)).canonicalText
+            try add(database.rows(LibrarySchema21.keys { "SELECT \(columns) FROM \($0) k WHERE k.id IN (SELECT value FROM json_each(?1)) AND k.hidden = 0" }, [.text(list)]))
         } else {
-            try add(database.rows("SELECT \(columns) FROM episode_list_keys k WHERE k.state = -1 AND k.hidden = 0"))
+            try add(database.rows(LibrarySchema21.keys { "SELECT \(columns) FROM \($0) k WHERE k.state = -1 AND k.hidden = 0" }))
         }
-        try add(database.rows("SELECT \(columns) FROM episode_list_keys k WHERE k.downloaded = 1 AND k.hidden = 0"))
-        let shown = hiddenFeedsCondition("k.feed_id").map { " AND " + $0 } ?? ""
-        let queue = try database.rows("SELECT \(columns) FROM queue q JOIN episode_list_keys k ON k.id = q.episode_id WHERE k.hidden = 0\(shown) ORDER BY q.position").map { row in
-            let keys = try EpisodeListKeys(row: row)
+        try add(database.rows(LibrarySchema21.keys { "SELECT \(columns) FROM \($0) k WHERE k.downloaded = 1 AND k.hidden = 0" }))
+        let shown = " AND " + LibraryVisibility.feedShown("k.feed_id")
+        // In queue order: the position is the last column, after the keys.
+        let queued = LibrarySchema21.keys {
+            "SELECT \(columns), (SELECT q.position FROM queue q WHERE q.episode_id = k.id) FROM \($0) k WHERE k.id IN (SELECT episode_id FROM queue) AND k.hidden = 0\(shown)"
+        }
+            + " ORDER BY \(LibrarySchema21.keyColumns.count + 1)"
+        let queue = try database.rows(queued).map { row in
+            let keys = try EpisodeListKeys(row: Array(row.dropLast()))
             if found.updateValue(keys, forKey: keys.id) == nil { order.append(keys.id) }
             return keys.id
         }

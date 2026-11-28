@@ -34,17 +34,29 @@ extension FeedLibraryStore {
             var state = try synchronizationState()
             if let expectedAccountID, state.accountID != expectedAccountID { throw CancellationError() }
             guard state.accountID != accountID else { return false }
-            let mobile = state.allowMobile, host = state.lastHost, previousSuccess = state.lastAttemptSuccessful
             var retired = state.credentialCleanup ?? []
             if let credential = state.account?.credentialID { retired.append(credential) }
-            state = SynchronizationState(); state.accountID = accountID; state.epoch = UUID(); state.allowMobile = mobile
-            state.lastHost = host; state.credentialCleanup = retired; state.lastAttemptSuccessful = previousSuccess
-            try database.execute("DELETE FROM synchronization_outbox")
+            state = try replacingSynchronizationAccount(state, accountID: accountID, account: nil, lastHost: state.lastHost, cleanup: retired)
             try saveSynchronizationState(state)
             try Task.checkCancellation()
             return true
         }
         if changed { synchronizationExecution = nil }
+    }
+
+    /// The state after the account changes (a login, a disconnection, gpodder.net's host step), as Android clears its
+    /// credentials, queue and timestamps (`SynchronizationCredentials.clear()`, `SynchronizationQueue.clear()`): a new
+    /// epoch fences everything begun before, the outbox and cursors start again, and only the "mobile updates" choice,
+    /// the last attempt's result, the host to show and the credentials waiting for removal carry over. Inside the
+    /// caller's transaction; the caller saves it and clears the execution lease after the commit.
+    func replacingSynchronizationAccount(_ previous: SynchronizationState, accountID: UUID?, account: SynchronizationAccount?,
+                                         lastHost: String?, cleanup: [UUID]) throws -> SynchronizationState {
+        var state = SynchronizationState()
+        state.accountID = accountID; state.account = account; state.epoch = UUID()
+        state.allowMobile = previous.allowMobile; state.lastAttemptSuccessful = previous.lastAttemptSuccessful
+        state.lastHost = lastHost; state.credentialCleanup = cleanup
+        try database.execute("DELETE FROM synchronization_outbox")
+        return state
     }
 
     public func setSynchronizationMobileAllowed(_ value: Bool) throws {
@@ -76,13 +88,20 @@ extension FeedLibraryStore {
             if full {
                 state.epoch = UUID(); state.subscriptionTimestamp = 0; state.episodeTimestamp = 0; state.lastAttempt = nil
             }
-            let request = SynchronizationRequest(notBefore: now.addingTimeInterval(immediately || full ? 0 : (synchronizationExecution == nil ? 20 : 120)), allowMobile: state.allowMobile,
-                announcesStart: synchronizationExecution == nil)
+            let request = nextSynchronizationRequest(now: now, immediately: immediately || full, allowMobile: state.allowMobile)
             state.request = request
             try saveSynchronizationState(state)
             try Task.checkCancellation()
             return request
         }
+    }
+
+    /// A new pass (`SynchronizationQueueImpl.getWorkRequest`): after 20 s so other changes can join it, or 120 s after
+    /// a pass that is still running (Android's debounce); at once when asked for. Its start is announced only when no
+    /// pass runs.
+    func nextSynchronizationRequest(now: Date, immediately: Bool, allowMobile: Bool) -> SynchronizationRequest {
+        SynchronizationRequest(notBefore: now.addingTimeInterval(immediately ? 0 : (synchronizationExecution == nil ? 20 : 120)),
+                               allowMobile: allowMobile, announcesStart: synchronizationExecution == nil)
     }
 
     public func beginSynchronization(_ request: SynchronizationRequest, now: Date = Date()) throws -> SynchronizationState {
@@ -202,8 +221,7 @@ extension FeedLibraryStore {
             try database.execute("INSERT INTO synchronization_outbox(phase, record) VALUES (?, ?)",
                 [.text(value.phase.rawValue), .blob(try JSONEncoder().encode(value))])
         }
-        state.request = SynchronizationRequest(notBefore: synchronizationClock().addingTimeInterval(synchronizationExecution == nil ? 20 : 120), allowMobile: state.allowMobile,
-            announcesStart: synchronizationExecution == nil)
+        state.request = nextSynchronizationRequest(now: synchronizationClock(), immediately: false, allowMobile: state.allowMobile)
         try saveSynchronizationState(state)
     }
 }

@@ -20,9 +20,15 @@ public struct RemoteChapterMediaReader: Sendable {
     private let proxy: PodcastProxy
     private let credentials: FeedCredentials?
     private let userAgent: String
+    /// The proxy client of one operation (tests observe the requests it is given).
+    private let client: @Sendable (PodcastProxy) throws -> any FeedHTTPTransport
 
     public init(proxy: PodcastProxy, credentials: FeedCredentials? = nil, userAgent: String = HTTPUserAgent.unversioned) {
-        self.proxy = proxy; self.credentials = credentials; self.userAgent = userAgent
+        self.init(proxy: proxy, credentials: credentials, userAgent: userAgent) { try URLSessionFeedTransport(proxy: $0) }
+    }
+    init(proxy: PodcastProxy, credentials: FeedCredentials? = nil, userAgent: String = HTTPUserAgent.unversioned,
+         client: @escaping @Sendable (PodcastProxy) throws -> any FeedHTTPTransport) {
+        self.proxy = proxy; self.credentials = credentials; self.userAgent = userAgent; self.client = client
     }
 
     /// On the unrestricted streamed-media budget.
@@ -41,7 +47,7 @@ public struct RemoteChapterMediaReader: Sendable {
                       blockCacheBytes: Int = BoundedChapterByteInput.cacheBytes) async throws -> (chapters: [ParsedChapter]?, consumed: Int) {
         try Task.checkCancellation()
         let budget = supplied ?? FeedTransferBudget(limit: allowance.bytes)
-        let input = BoundedChapterByteInput(url: url, transport: RedirectingProxyTransport(transport: try URLSessionFeedTransport(proxy: proxy)),
+        let input = BoundedChapterByteInput(url: url, transport: RedirectingProxyTransport(transport: try client(proxy)),
             credentials: credentials, userAgent: userAgent, budget: budget, allowance: allowance, cacheBytes: blockCacheBytes)
         defer { input.cancel() }
         let reader = Reader()
@@ -60,16 +66,19 @@ public struct RemoteChapterMediaReader: Sendable {
     }
 
     /// Only the picture's bytes are requested (Android's ChapterImageModelLoader range), through the configured
-    /// proxy client with its redirect, cookie and origin-credential rules, as other pictures. At most `budget` bytes
-    /// are read (the picture limit for the current network, `FeedBodyLimitExceeded` past it). A server that ignores
-    /// Range sends the file from its start: it is read only up to the picture's end, when that fits the budget, and
-    /// the transfer stops there, whatever the response's length.
-    public func artwork(_ reference: EmbeddedChapterImage, url: URL, budget: Int = MobileImageAccess.byteLimit) async throws -> Data {
-        try await artworkTransfer(reference, url: url, budget: budget).picture
+    /// proxy client with its redirect, cookie and origin-credential rules, as other pictures. The allowance is the
+    /// picture admission of the current network (`MobileImageAccess.admitted`): at most its bytes are read
+    /// (`FeedBodyLimitExceeded` past them), and an admission locked to its network constrains the request, as covers'.
+    /// A server that ignores Range sends the file from its start: it is read only up to the picture's end, when that
+    /// fits the budget, and the transfer stops there, whatever the response's length.
+    public func artwork(_ reference: EmbeddedChapterImage, url: URL,
+                        allowance: AuxiliaryNetworkAdmission.Allowance = MobileImageAccess.unlockedAllowance) async throws -> Data {
+        try await artworkTransfer(reference, url: url, allowance: allowance).picture
     }
 
     /// The picture and the body bytes taken for it (the picture, and with Range ignored the audio before it).
-    func artworkTransfer(_ reference: EmbeddedChapterImage, url: URL, budget: Int) async throws -> (picture: Data, received: Int) {
+    func artworkTransfer(_ reference: EmbeddedChapterImage, url: URL,
+                         allowance: AuxiliaryNetworkAdmission.Allowance) async throws -> (picture: Data, received: Int) {
         try Task.checkCancellation()
         guard reference.length > 0 else { return (Data(), 0) }
         let length = reference.length, end = reference.offset + Int64(length)
@@ -78,10 +87,11 @@ public struct RemoteChapterMediaReader: Sendable {
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let credentials { request.setValue(credentials.authorization(utf8: false), forHTTPHeaderField: "Authorization") }
-        let transport = RedirectingProxyTransport(transport: try URLSessionFeedTransport(proxy: proxy))
+        allowance.constrain(&request)
+        let transport = RedirectingProxyTransport(transport: try client(proxy))
         // A part ends at the picture's length; a whole response at the picture's end.
         let prefix = end > Int64(Int.max) ? Int.max : Int(end)
-        let response = try await transport.send(request, bodyLimit: budget) { status in
+        let response = try await transport.send(request, bodyLimit: allowance.bytes) { status in
             status == 206 ? length : status == 200 ? prefix : nil
         }
         try Task.checkCancellation()

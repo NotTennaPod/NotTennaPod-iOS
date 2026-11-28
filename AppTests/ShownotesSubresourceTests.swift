@@ -248,33 +248,51 @@ struct ShownotesSubresourceTests {
         Case(name: "f unknown network at first render", network: .unknown, images: true, streaming: false, small: false, heavy: false)
     ]
 
-    /// One minimal document per class form, each with its own counter, under every network case. Wi-Fi proves each
-    /// reachable form loads with its trigger, so the zero rows are not vacuous. `object`/`embed` were a classification
-    /// probe; their rows record what this WebKit does, and none may load when both options deny.
+    /// One minimal document per class form, each in its own notes and with its own counter, under every network case.
+    /// Wi-Fi proves each reachable form loads with its trigger, so the zero rows are not vacuous. `object`/`embed` are a
+    /// classification probe; their rows record what this WebKit does, and none may load when both options deny.
+    /// The forms' notes load side by side: each form's bounds count from its own start (its notes, its trigger), so a
+    /// denied form's wait for a request that must not come overlaps the others' instead of following them.
     @Test(arguments: ShownotesSubresourceTests.cases)
     func everyClassFollowsItsOptionOnEveryNetwork(_ testCase: Case) async throws {
         try await withFixture { server, identity, host in
             let environment = try Environment(testCase.network, images: testCase.images, streaming: testCase.streaming)
-            var opened: [String] = []
             var probes: [String] = []
+            /// One form's notes: its own document, counter path and opened links (a tap in other notes never counts).
+            @MainActor final class Loaded {
+                let form: Form, web: ShownotesWebView, counter: String, started = ContinuousClock.now
+                var opened: [String] = []
+                var triggered: ContinuousClock.Instant?
+                init(form: Form, web: ShownotesWebView, counter: String) { self.form = form; self.web = web; self.counter = counter }
+            }
+            var loaded: [Loaded] = []
+            defer { for item in loaded { item.web.removeFromSuperview() } }
             for form in Self.forms {
                 let base = server.url("/\(UUID().uuidString)/\(form.name)")
                 let web = notes(environment, form.html(base), in: host, trusting: identity)
-                web.openLink = { opened.append($0) }
-                defer { web.removeFromSuperview() }
                 let path = String(base.dropFirst("https://127.0.0.1:\(server.port)".count))
-                let counter = form.file.isEmpty ? path : "\(path)/\(form.file)"
+                let item = Loaded(form: form, web: web, counter: form.file.isEmpty ? path : "\(path)/\(form.file)")
+                web.openLink = { [weak item] in item?.opened.append($0) }
+                loaded.append(item)
+            }
+            // Each form's readiness, then its trigger (run at once, so the triggered loads proceed together).
+            for item in loaded {
+                let form = item.form
                 if form.kind == .slowEmbedded || form.kind == .embedded {
                     // Readiness follows the notes' own layout, so an embedded document's request is its completion.
                     // WebKit can start it late under load: the allowed (positive) row waits longer than the denied ones.
-                    let deadline = ContinuousClock.now + .seconds(testCase.small && testCase.heavy ? 30 : 10)
-                    while server.count(counter) == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+                    let deadline = item.started + .seconds(testCase.small && testCase.heavy ? 30 : 10)
+                    while server.count(item.counter) == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
                 } else {
-                    try await ready(web, "\(form.name) ready")
+                    try await ready(item.web, "\(form.name) ready")
                 }
-                if let trigger = form.trigger { _ = try await script(web, trigger) }
-                if let done = form.done {
-                    let deadline = ContinuousClock.now + .seconds(5)
+                if let trigger = form.trigger { _ = try await script(item.web, trigger) }
+                item.triggered = .now
+            }
+            for item in loaded {
+                let form = item.form, web = item.web, counter = item.counter
+                if let done = form.done, let triggered = item.triggered {
+                    let deadline = triggered + .seconds(5)
                     while server.count(counter) == 0, ContinuousClock.now < deadline,
                           try await script(web, done) as? Bool != true { try await Task.sleep(for: .milliseconds(50)) }
                 }
@@ -293,7 +311,7 @@ struct ShownotesSubresourceTests {
                     probes.append("\(form.name)=\(count)")
                 case .ping:
                     #expect(testCase.small ? count >= 1 : count == 0, "\(label)")
-                    try await Self.wait("the tapped link opens outside the notes") { opened.contains("https://example.invalid/target") }
+                    try await Self.wait("the tapped link opens outside the notes") { item.opened.contains("https://example.invalid/target") }
                 case .embedded:
                     #expect(testCase.small && testCase.heavy ? count >= 1 : count == 0, "\(label)")
                     probes.append("\(form.name)=\(count)")
@@ -322,7 +340,7 @@ struct ShownotesSubresourceTests {
             case .framePictureSmall, .framePictureHeavy: return "<iframe src='\(base)/heldframe.html'></iframe>" + ShownotesSubresourceTests.paragraphs
             }
         }
-        /// Heavy loads end with the document; Small loads by `stopLoading()`.
+        /// Each held load keeps the notes' load event back, or is media: it ends by replacing the document.
         var heavy: Bool { self == .media || self == .framePictureHeavy }
     }
 
@@ -349,8 +367,8 @@ struct ShownotesSubresourceTests {
         return offset
     }
 
-    /// A response the notes already receive ends when its class becomes denied, by rebuilding the notes: a new document,
-    /// ready, at the same position. The class becomes denied through the network (Heavy: Wi-Fi to cellular with
+    /// A response the notes still loading already receive ends when its class becomes denied, by rebuilding the notes: a
+    /// new document, ready, at the same position. The class becomes denied through the network (Heavy: Wi-Fi to cellular with
     /// Streaming off) and through an option (Small: Cover images off).
     @Test(arguments: ShownotesSubresourceTests.Held.allCases)
     func tighteningEndsLoadsAlreadyAllowed(_ held: Held) async throws {
@@ -581,6 +599,81 @@ struct ShownotesSubresourceTests {
         }
     }
 
+    /// A picture already shown stays shown when the reader moves to a network where pictures are denied (Cover images
+    /// off on cellular): its bytes are on screen and need no download, and Android 3.12.1 does not reload notes on a
+    /// network change. Loads still running of a denied class must still end (`tighteningEndsLoadsAlreadyAllowed`).
+    @Test func aPictureAlreadyShownStaysAfterMovingToCellular() async throws {
+        try await withFixture { server, identity, host in
+            let environment = try Environment(.wifi, images: false, streaming: false)
+            let path = "/\(UUID().uuidString)/shown"
+            let web = notes(environment, "<img src='\(server.url(path))/a.png'>" + Self.paragraphs, in: host, trusting: identity)
+            defer { web.removeFromSuperview() }
+            try await ready(web)
+            #expect(server.count(path) == 1)
+            #expect(try await script(web, "return document.querySelector('img').naturalWidth;") as? Int == 4)
+
+            try await environment.move(to: .cellular, expecting: [])
+            try await ready(web, "notes ready on cellular")
+            #expect(try await script(web, "return document.querySelector('img').naturalWidth;") as? Int == 4, "still shown")
+            #expect(server.count(path) == 1, "nothing requested again")
+        }
+    }
+
+    /// In notes that have finished loading, a picture that started loading later (a lazy picture scrolled to) still
+    /// ends when Cover images stop applying, and the notes keep their document and the picture already shown.
+    @Test func aLaterLoadEndsAndThePictureShownStays() async throws {
+        try await withFixture { server, identity, host in
+            let environment = try Environment(.wifi, images: false, streaming: false)
+            let path = "/\(UUID().uuidString)/later"
+            let base = server.url(path)
+            let web = notes(environment, "<img id='shown' src='\(base)/a.png'>" + Self.paragraphs + Self.paragraphs
+                + "<img id='lazy' loading='lazy' src='\(base)/held.png' width='10' height='10'>", in: host, trusting: identity)
+            defer { web.removeFromSuperview() }
+            try await ready(web)
+            #expect(server.count("\(path)/a.png") == 1 && server.count("\(path)/held.png") == 0)
+            _ = try await script(web, "document.getElementById('lazy').scrollIntoView(); return true;")
+            let exchanges = try await startHeld(.picture, web, server: server, path: "\(path)/held.png")
+            let document = try await documentID(web)
+
+            try await environment.move(to: .cellular, expecting: [])
+            try await Self.wait("the client ends the later load") { exchanges.allSatisfy(\.disconnected) }
+            for exchange in exchanges { #expect(await exchange.writeFails(), "later writes fail") }
+            #expect(web.isDocumentReady, "the notes stay ready")
+            #expect(try await documentID(web) == document, "the same document")
+            #expect(try await script(web, "return document.getElementById('shown').naturalWidth;") as? Int == 4, "still shown")
+            #expect(server.count("\(path)/a.png") == 1 && server.exchanges("\(path)/held.png").count == exchanges.count,
+                    "nothing requested again")
+        }
+    }
+
+    /// Finished notes with a frame still allowed (Streaming on) are rebuilt when Cover images stop applying:
+    /// stopping their loads would leave a lazy frame loading then stopped for good. The frame loads again and completes,
+    /// and nothing denied is requested.
+    @Test func aLaterFrameStillAllowedCompletes() async throws {
+        try await withFixture { server, identity, host in
+            let environment = try Environment(.wifi, images: false, streaming: true)
+            let path = "/\(UUID().uuidString)/laterframe"
+            let base = server.url(path), frame = "\(path)/slowframe.html"
+            let web = notes(environment, "<img src='\(base)/a.png'>" + Self.paragraphs + Self.paragraphs
+                + "<iframe id='frame' loading='lazy' src='\(base)/slowframe.html'></iframe>", in: host, trusting: identity)
+            defer { web.removeFromSuperview() }
+            try await ready(web)
+            #expect(server.count("\(path)/a.png") == 1 && server.count(frame) == 0, "the frame is not yet in view")
+            _ = try await script(web, "document.getElementById('frame').scrollIntoView(); return true;")
+            try await Self.wait("the frame is loading") { server.exchanges(frame).contains { !$0.disconnected } }
+
+            try await environment.move(to: .cellular, expecting: .heavy)
+            try await Self.wait("the rebuilt frame is loading again") {
+                server.exchanges(frame).count == 2 && server.exchanges(frame).filter { !$0.disconnected }.count == 1
+            }
+            let open = try #require(server.exchanges(frame).first { !$0.disconnected })
+            #expect(await open.release(), "the frame completes")
+            #expect(open.complete)
+            try await ready(web, "rebuilt notes")
+            #expect(server.count("\(path)/a.png") == 1, "the denied picture is not requested again")
+        }
+    }
+
     // MARK: Looser changes
 
     /// When the network or an option allows a class the notes use, they are rebuilt (when shown) and it loads once,
@@ -607,11 +700,16 @@ struct ShownotesSubresourceTests {
             #expect(abs(web.scrollView.contentOffset.y - target) <= web.defaultLineHeight)
             #expect(web.recoveriesUsed == 0)
 
-            // An option alone, on cellular: Streaming on loads nothing the notes do not use.
-            let rebuilt = try await documentID(web)
+            // An option alone, on cellular: Streaming on loads nothing the notes do not use. Back on cellular the
+            // picture's class is denied; the notes have finished loading, so they keep their document and the picture.
             try await environment.move(to: .cellular, expecting: [])
+            try await ready(web, "notes ready on cellular")
+            let onCellular = try await documentID(web)
             try environment.options(images: false, streaming: true)
-            #expect(try await documentID(web) == rebuilt, "no media or frames in these notes: no rebuild")
+            #expect(environment.policy.allowed == [.heavy])
+            try await ready(web, "no rebuild to wait for")
+            #expect(try await documentID(web) == onCellular, "no media or frames in these notes: no rebuild")
+            #expect(server.count(path) == 1)
         }
     }
 

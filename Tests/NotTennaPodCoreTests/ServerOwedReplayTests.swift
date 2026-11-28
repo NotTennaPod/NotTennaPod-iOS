@@ -397,10 +397,11 @@ extension ServerOwedReplayTests {
 
 extension FeedLibraryStore {
     func applyOwedSettlementForTesting(_ plan: OwedSettlementPlan, snapshot: OwedSettlementSnapshot) throws -> Bool {
-        guard let context = serverContext else { return false }
+        guard isServerLibrary else { return false }
+        let context = try serverLibraryContext()
         return try database.transaction(durable: false) {
             try database.savepoint("ntp_owed") {
-                try applyOwedSettlement(plan, snapshot: snapshot, writer: ServerOutboxWriter(database: database, context: context, failAfter: nil))
+                try applyOwedSettlement(plan, snapshot: snapshot, writer: ServerOutboxWriter(database: database, context: context))
             }
         }
     }
@@ -584,6 +585,7 @@ extension ServerOwedReplayTests {
         let fixture = try await ServerLibraryFixture()
         var fetched = ServerLibraryFixture.fetched(count: 3)
         fetched.feed.episodes[2].title = largeTitle
+        fetched.recatalog()
         let feed = try await fixture.subscribeRegistered(fetched).feed
         let ids = feed.episodes.map(\.id).sorted()
         let large = try #require(feed.episodes.first { $0.details.identifier == "guid-3" }).id
@@ -623,7 +625,7 @@ extension ServerOwedReplayTests {
             #expect(try fixture.newFacts(after: before).filter { Self.playback.contains($0.type) }.isEmpty, "nothing of it is numbered")
             #expect(await Self.refusals(store) == 1, "tried once")
             let items = try await store.serverAttentionItems()
-            #expect(items.map(\.kind) == [.refusedListening(episodeTitle: Self.largeTitle)])
+            #expect(items.map(\.kind) == [.refusedWork(.listening, title: Self.largeTitle)])
             #expect(!(try await store.serverExportOwedForTesting()), "nothing is owed: it is refused, never retried by itself")
             // Later saves, a resume and other writes do not try it again.
             try await player.play()
@@ -656,6 +658,7 @@ extension ServerOwedReplayTests {
             let store = fixture.store
             var fetched = ServerLibraryFixture.fetched(count: 3)
             fetched.feed.episodes[2].title = Self.largeTitle
+            fetched.recatalog()
             let feed = try await fixture.subscribeRegistered(fetched).feed
             let large = try #require(feed.episodes.first { $0.details.identifier == "guid-3" }).id
             let small = feed.episodes.map(\.id).filter { $0 != large }.sorted()
@@ -673,7 +676,7 @@ extension ServerOwedReplayTests {
             let wire = try #require(try fixture.wireID(small[0]))
             #expect(facts.map(\.type) == ["queue.add"] && facts.first?.episodeIDs == [wire])
             #expect(await Self.refusals(store) == 1)
-            #expect(try fixture.rows("SELECT intent FROM ntp_owed") == [["queue.add.refused"]])
+            #expect(try fixture.rows("SELECT o.intent, r.disposition FROM ntp_owed o LEFT JOIN ntp_refused r ON r.kind = 'queue_add' AND r.subject = o.subject") == [["queue.add", "refused"]])
             try await store.setFavorite(episodeID: small[1], favorite: true)
             try await store.replayOwedFacts()
             #expect(await Self.refusals(store) == 0, "never tried again")
@@ -682,12 +685,12 @@ extension ServerOwedReplayTests {
             #expect(differences.isEmpty, "\(differences.prefix(3))")
             // Needs attention names the episode; never dismissed, it is sent by Try again once it fits.
             let item = try #require(try await store.serverAttentionItems().first)
-            #expect(item.kind == .refusedQueueAdd(episodeTitle: Self.largeTitle))
+            #expect(item.kind == .refusedWork(.queueAddition, title: Self.largeTitle))
             try await store.dismissServerAttention(item)
             #expect(try await store.serverAttentionItems() == [item], "not dismissed")
             await store.setServerFactBoundForTesting(nil)
             let count = try fixture.outboxCount()
-            #expect(try await store.retryRefusedListening())
+            #expect(try await store.retryRefusedWork())
             try await store.replayOwedFacts()
             let added = try fixture.newFacts(after: count).filter { $0.type == "queue.add" }
             let largeWire = try #require(try fixture.wireID(large))
@@ -711,12 +714,12 @@ extension ServerOwedReplayTests {
             try await player.listen(65)
             try await player.pause()
             #expect(await Self.refusals(store) == 1)
-            #expect(try await store.retryRefusedListening())
+            #expect(try await store.retryRefusedWork())
             #expect(await Self.refusals(store) == 1, "tried once more, refused again")
             #expect(try await store.serverAttentionItems().count == 1, "still listed")
             let before = try fixture.outboxCount()
             await store.setServerFactBoundForTesting(nil)
-            #expect(try await store.retryRefusedListening())
+            #expect(try await store.retryRefusedWork())
             let facts = try fixture.newFacts(after: before).filter { Self.playback.contains($0.type) }
             #expect(facts.first?.type == "session.start" && facts.dropFirst().allSatisfy { $0.type == "session.checkpoint" } && facts.count >= 2,
                     "\(facts.map(\.type))")
@@ -724,7 +727,7 @@ extension ServerOwedReplayTests {
             #expect(facts.allSatisfy { $0.episodeIDs == [wire] })
             #expect(facts.last?.payload["position"]?.integerValue == 65_000)
             #expect(try await store.serverAttentionItems().isEmpty)
-            #expect(!(try await store.retryRefusedListening()), "nothing is refused any more")
+            #expect(!(try await store.retryRefusedWork()), "nothing is refused any more")
             _ = try await store.clearPlaybackHistory()
             await fixture.close()
         } catch { await fixture.close(); throw error }
@@ -745,7 +748,7 @@ extension ServerOwedReplayTests {
                           media: ParsedMedia(url: "https://media.example/one-\(number).mp3", size: 1_000, durationMilliseconds: 0))
         }
         return FetchedFeed(feed: ParsedFeed(format: .rss, title: "One", episodes: items), source: url, responseURL: URL(string: url)!,
-                           validator: nil, permanentRedirectURL: nil)
+                           validator: nil, permanentRedirectURL: nil).cataloged
     }
 
     /// The account's view on a fresh attachment matches this phone's, titles aside (this phone's own parse of the large
@@ -771,12 +774,12 @@ extension ServerOwedReplayTests {
             try await a.store.setFavorite(episodeID: large, favorite: true)
             await a.store.setServerFactBoundForTesting(Self.smallBound)
             try await ServerExchangeAgreementTests.waitForCatalog(a, feedID: feed.id)
-            #expect(try a.rows("SELECT kind, state FROM ntp_drafts") == [["favorite.set", "refused_too_large"]])
-            #expect(try await a.store.serverAttentionItems().map(\.kind) == [.refusedTooLarge(podcastTitle: "One")])
+            #expect(try a.rows(ServerLibraryFixture.draftStates) == [["favorite.set", "refused"]])
+            #expect(try await a.store.serverAttentionItems().map(\.kind) == [.refusedWork(.podcastChange, title: "One")])
             // The session goes on: its next checkpoint, small, waits behind the refused draft on the same author.
             try await player.play(); try await player.listen(5); try await player.pause()
-            let waiting = try a.rows("SELECT kind, state FROM ntp_drafts ORDER BY author_seq")
-            #expect(waiting.first == ["favorite.set", "refused_too_large"] && waiting.count >= 2
+            let waiting = try a.rows(ServerLibraryFixture.draftStates + " ORDER BY d.author_seq")
+            #expect(waiting.first == ["favorite.set", "refused"] && waiting.count >= 2
                     && waiting.dropFirst().allSatisfy { $0 == ["session.checkpoint", "waiting"] }, "\(waiting)")
             await a.exchange()
             // Still too large: Try again keeps it listed and the chain waiting.
@@ -815,7 +818,7 @@ extension ServerOwedReplayTests {
             try await a.store.replayOwedFacts()
             // Named by the episode's title as the library shows it (the server's parse of the feed).
             let shown = try await a.store.episode(id: large)?.details.title
-            #expect(try await a.store.serverAttentionItems().map(\.kind) == [.refusedQueueAdd(episodeTitle: shown)] && shown?.hasPrefix("One 3 and so on") == true)
+            #expect(try await a.store.serverAttentionItems().map(\.kind) == [.refusedWork(.queueAddition, title: shown)] && shown?.hasPrefix("One 3 and so on") == true)
             await a.exchange()
             await a.store.setServerFactBoundForTesting(nil)
             await a.engine.retryRefusedChanges()

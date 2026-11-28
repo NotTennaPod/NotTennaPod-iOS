@@ -27,11 +27,6 @@ final class StatisticsPieListView: UIView {
     private var rows: [UIControl] = []
     private var rowLabels: [(UILabel, UILabel, UILabel, EpisodeArtworkView)] = []
 
-    convenience init(feeds: [LibraryFeed], library: FeedLibraryStore?, formatter: StatisticsTextFormatter = .init()) throws {
-        try self.init(snapshot: SubscriptionStatisticsSnapshot(feeds: feeds,
-            request: .init(preferences: .init(), formatter: formatter)))
-    }
-
     convenience init(snapshot: SubscriptionStatisticsSnapshot) {
         let formatter = snapshot.request.formatter
         let values = snapshot.rows.map(\.statistics)

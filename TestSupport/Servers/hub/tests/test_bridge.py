@@ -74,22 +74,6 @@ class AppBridgeTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.bridge.command({"command": "run_server_sync", "work": "processing", "timeout": 0.2})
 
-    def test_keeps_the_apps_action_clock_offset_with_its_session(self) -> None:
-        self.bridge.hello({"session": "s3", "pid": os.getpid(), "library": "LIB-1", "clock_offset_ms": 259200000})
-        self.bridge.hello({"session": "s4", "pid": os.getpid(), "library": "LIB-1", "clock_offset_ms": -259200000})
-        self.bridge.hello({"session": "s5", "pid": os.getpid(), "library": "LIB-2"})
-        hellos = self.events.select(0, {"kind": "hello"})
-        self.assertEqual([event.get("clock_offset_ms") for event in hellos], [259200000, -259200000, None])
-        sessions = {entry["session"]: entry for entry in self.bridge.describe()["sessions"]}
-        self.assertEqual((sessions["s3"]["clock_offset_ms"], sessions["s3"]["library"]), (259200000, "LIB-1"))
-
-    def test_a_clock_offset_is_a_json_integer_or_the_hello_is_refused(self) -> None:
-        for invalid in (1.25, 1.0, True, False, "259200000", "three days", [1], {"ms": 1}):
-            with self.assertRaises(ValueError, msg=repr(invalid)):
-                self.bridge.hello({"session": f"bad-{invalid!r}", "pid": os.getpid(), "clock_offset_ms": invalid})
-        self.assertEqual(self.events.select(0, {"kind": "hello"}), [], "a refused hello records nothing")
-        self.assertEqual(self.bridge.describe()["sessions"], [])
-
     def test_kills_the_app_and_confirms_its_exit(self) -> None:
         stand_in = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
         try:
@@ -203,14 +187,9 @@ class SummaryTests(unittest.TestCase):
             {"seq": 2, "source": "server", "kind": "started", "pid": 1},
             {"seq": 5, "source": "server", "kind": "clock", "offset": "72h"},
             {"seq": 6, "source": "server", "kind": "started", "pid": 2, "clock_offset": "72h"},
-            {"seq": 9, "source": "app", "kind": "hello", "session": "s1", "pid": 3, "library": "LIB-1",
-             "clock_offset_ms": 259200000},
             {"seq": 12, "source": "app", "kind": "hello", "session": "s2", "pid": 4, "library": "LIB-1"},
         ]
         lines = clock_offsets(events)
-        self.assertEqual(len(lines), 3, lines)
+        self.assertEqual(len(lines), 2, lines)
         self.assertIn("72h", lines[0])
         self.assertIn("72h", lines[1])
-        self.assertIn("259200000", lines[2])
-        self.assertIn("LIB-1", lines[2])
-        self.assertIn("s1", lines[2])

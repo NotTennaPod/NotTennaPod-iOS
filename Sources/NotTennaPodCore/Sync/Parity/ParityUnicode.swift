@@ -223,9 +223,6 @@ enum GoStrings {
 
     /// strings.HasPrefix.
     @inline(__always) static func hasPrefix(_ s: String, _ prefix: String) -> Bool { s.utf8.starts(with: prefix.utf8) }
-
-    /// strings.Contains for an ASCII byte.
-    @inline(__always) static func contains(_ s: String, _ byte: UInt8) -> Bool { s.utf8.contains(byte) }
 }
 
 /// Java's String helpers the parse uses.

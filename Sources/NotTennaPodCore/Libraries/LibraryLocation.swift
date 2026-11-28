@@ -8,6 +8,11 @@ public struct LibraryLocation: Equatable, Sendable {
     public static let playbackLibraryName = "playback-library.json"
 
     public static let accountPoliciesName = "account-policies.json"
+    /// A library's downloads and other owned files (owned paths are written under it, `LibraryOwnedPaths`).
+    public static let mediaFolderName = "media"
+    public static let streamingCacheFolderName = "streaming-cache"
+    public static let syncDatabaseName = "sync.sqlite"
+    public static let stagingFolderName = "staging"
 
     /// Application Support, or a DEBUG test library's folder: device settings and `libraries.json`.
     public let root: URL
@@ -43,13 +48,19 @@ public struct LibraryLocation: Equatable, Sendable {
         converted = files
     }
 
+    /// The library syncs with a server: a server library, not one a Keep at logout converted (it keeps its server
+    /// reference and folder until its Keep is published, but is this phone's own library from the commit on).
+    public var syncsWithServer: Bool {
+        if case .server = reference { converted == nil } else { false }
+    }
+
     public static func serverLibraries(root: URL) -> URL {
         root.appendingPathComponent(serverLibrariesFolderName, isDirectory: true)
     }
 
     public var database: URL { converted?.database ?? folder.appendingPathComponent(Self.databaseName) }
-    public var media: URL { converted?.media ?? folder.appendingPathComponent("media", isDirectory: true) }
-    public var streamingCache: URL { converted?.streamingCache ?? folder.appendingPathComponent("streaming-cache", isDirectory: true) }
+    public var media: URL { converted?.media ?? folder.appendingPathComponent(Self.mediaFolderName, isDirectory: true) }
+    public var streamingCache: URL { converted?.streamingCache ?? folder.appendingPathComponent(Self.streamingCacheFolderName, isDirectory: true) }
     /// The folder that holds `media/` now (owned paths are normalized onto it, PROTOCOL §15.4).
     public var ownedRoot: URL { media.deletingLastPathComponent() }
     /// A server library's per-feed speeds and silence, current-episode speed and shownotes position (PROTOCOL §15.4);
@@ -60,16 +71,10 @@ public struct LibraryLocation: Equatable, Sendable {
     /// A converted library's account policies until its Keep is published (PROTOCOL §15.4 "Opening before publication").
     public var accountPoliciesFile: URL? { converted == nil ? nil : folder.appendingPathComponent(Self.accountPoliciesName) }
     /// The sync engine's database (archive, sync log, safeguards); server libraries only.
-    public var syncDatabase: URL? { reference == .standalone ? nil : folder.appendingPathComponent("sync.sqlite") }
+    public var syncDatabase: URL? { reference == .standalone ? nil : folder.appendingPathComponent(Self.syncDatabaseName) }
     /// Pull pages, snapshot spools and shadow projections; excluded from device backups. Server libraries only.
     public var staging: URL? {
-        reference == .standalone ? nil : folder.appendingPathComponent("staging", isDirectory: true)
-    }
-
-    /// Whether the library's folder exists (the standalone library's always does).
-    public var exists: Bool {
-        var directory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory) && directory.boolValue
+        reference == .standalone ? nil : folder.appendingPathComponent(Self.stagingFolderName, isDirectory: true)
     }
 
     /// Whether the library's folder is there: false only when the file system confirms it is missing (`ENOENT`) or it
@@ -127,8 +132,8 @@ public struct PreviousLibraryLocation: Equatable, Sendable {
     public static func folder(root: URL) -> URL { root.appendingPathComponent(folderName, isDirectory: true) }
     public var folder: URL { Self.folder(root: root).appendingPathComponent(id, isDirectory: true) }
     public var database: URL { folder.appendingPathComponent(LibraryLocation.databaseName) }
-    public var media: URL { folder.appendingPathComponent("media", isDirectory: true) }
-    public var streamingCache: URL { folder.appendingPathComponent("streaming-cache", isDirectory: true) }
+    public var media: URL { folder.appendingPathComponent(LibraryLocation.mediaFolderName, isDirectory: true) }
+    public var streamingCache: URL { folder.appendingPathComponent(LibraryLocation.streamingCacheFolderName, isDirectory: true) }
     public var playbackLibraryFile: URL { folder.appendingPathComponent(LibraryLocation.playbackLibraryName) }
     public var descriptionFile: URL { folder.appendingPathComponent(Self.descriptionName) }
 

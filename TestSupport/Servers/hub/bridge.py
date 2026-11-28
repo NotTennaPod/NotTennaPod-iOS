@@ -1,9 +1,8 @@
 """The app bridge (PROTOCOL §16): the endpoint the Debug app's `-test-hub-bridge <url>` reports to.
 
 From the app (each launch is a session, named by the app):
-  POST /bridge/hello {session, pid, library?, clock_offset_ms?, crash_at?}
-                                                    a launch, kept with its action clock offset; the hub watches the
-                                                    process for its exit
+  POST /bridge/hello {session, pid, library?, crash_at?}
+                                                    a launch; the hub watches the process for its exit
   POST /bridge/events {session, kind, ...}          crash points reached, saves journaled, exports recorded, background
                                                     leases taken, released or expired
   POST /bridge/crash {session, point}               the armed crash point (`-test-sync-crash-at`): logged, then answered
@@ -70,17 +69,12 @@ class AppBridge:
 
     def hello(self, body: dict) -> dict:
         session, pid = str(body["session"]), int(body["pid"])
-        # The action clock offset the launch used (-test-sync-clock-offset-ms), kept as evidence with its session: a JSON
-        # integer of milliseconds, nothing converted to one (no fraction, boolean or string).
-        offset = body.get("clock_offset_ms")
-        if offset is not None and (type(offset) is not int):
-            raise ValueError(f"clock_offset_ms must be a JSON integer of milliseconds, not {offset!r}")
         with self.lock:
             self.sessions[session] = {"session": session, "pid": pid, "exited": False, "library": body.get("library"),
-                                      "clock_offset_ms": offset, "crash_at": body.get("crash_at")}
+                                      "crash_at": body.get("crash_at")}
             self.latest = session
         event = self.events.emit("app", "hello", session=session, pid=pid, crash_at=body.get("crash_at"),
-                                 library=body.get("library"), clock_offset_ms=offset)
+                                 library=body.get("library"))
         watcher = threading.Thread(target=self._watch, args=(session, pid), daemon=True)
         with self.lock:
             if self.stopped:

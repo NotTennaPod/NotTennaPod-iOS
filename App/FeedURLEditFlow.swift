@@ -21,10 +21,12 @@ final class FeedURLEditFlow {
         self.didUpdateURL = didUpdateURL; self.failed = failed; self.makeCountdown = makeCountdown
     }
     convenience init(feed: LibraryFeed, store: FeedLibraryStore, enqueueForcedRefresh: @escaping (Int64) -> Void,
-                     didUpdateURL: @escaping (String) -> Void, failed: @escaping (any Error) -> Void) {
+                     didUpdateURL: @escaping (String) -> Void, failed: @escaping (any Error) -> Void,
+                     makeCountdown: @escaping () -> FeedURLConfirmationCountdown = { .init() }) {
         self.init(original: feed.source, save: { original, updated in
             try await store.updateFeedDownloadURL(original: original, updated: updated)
-        }, requestForcedRefresh: { enqueueForcedRefresh(feed.id) }, didUpdateURL: didUpdateURL, failed: failed)
+        }, requestForcedRefresh: { enqueueForcedRefresh(feed.id) }, didUpdateURL: didUpdateURL, failed: failed,
+            makeCountdown: makeCountdown)
     }
 
     @discardableResult

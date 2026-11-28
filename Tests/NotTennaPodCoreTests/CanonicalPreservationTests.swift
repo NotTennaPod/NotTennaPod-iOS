@@ -702,8 +702,8 @@ import Testing
     static let canonicalMutations: [String: (action: String, sql: String)] = [
         // A favorite's key update zeroes the episode's `pubdate` column (the order the canonical readers sort by).
         "lose_pubdate": ("favorite", "CREATE TRIGGER lose_pubdate AFTER UPDATE OF favorite ON episode_list_keys WHEN OLD.favorite IS NOT NEW.favorite BEGIN UPDATE episodes SET pubdate = 0 WHERE id = NEW.id; END"),
-        // A history key update resets the played time a listening checkpoint accumulates (the key's played time follows).
-        "lose_played_duration": ("listening checkpoint", "CREATE TRIGGER lose_played_duration AFTER UPDATE OF history_ms ON episode_list_keys WHEN NEW.history_ms IS NOT OLD.history_ms BEGIN UPDATE episodes SET record = CAST(json_set(CAST(record AS TEXT), '$.userState.playedDurationMilliseconds', 0) AS BLOB) WHERE id = NEW.id; UPDATE episode_list_keys SET played_ms = 0 WHERE id = NEW.id; END"),
+        // A history key update resets the played time a listening checkpoint accumulates (no key holds a played time).
+        "lose_played_duration": ("listening checkpoint", "CREATE TRIGGER lose_played_duration AFTER UPDATE OF history_ms ON episode_list_keys WHEN NEW.history_ms IS NOT OLD.history_ms BEGIN UPDATE episodes SET record = CAST(json_set(CAST(record AS TEXT), '$.userState.playedDurationMilliseconds', 0) AS BLOB) WHERE id = NEW.id; END"),
     ]
 
     /// The preservation assertion rejects each by name, at the action it corrupts.
@@ -748,15 +748,15 @@ import Testing
         try await store.close()
     }
 
-    /// The canonical-preservation assertion catches a derived trigger that deletes notes when a position changes, which
+    /// The canonical-preservation assertion catches a derived trigger that deletes notes when a favorite changes, which
     /// the derived-data oracle (keys from the records after the fact) cannot see.
     @Test func aDerivedTriggerDeletingNotesIsCaught() async throws {
         let (url, store, ids) = try await Self.richLibrary()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        try RawLibrary.execute(url, "CREATE TRIGGER corrupt_on_key_update AFTER UPDATE OF position ON episode_list_keys BEGIN UPDATE episodes SET record = CAST(json_remove(CAST(record AS TEXT), '$.details.description') AS BLOB) WHERE id = NEW.id; END")
+        try RawLibrary.execute(url, "CREATE TRIGGER corrupt_on_key_update AFTER UPDATE OF favorite ON episode_list_keys BEGIN UPDATE episodes SET record = CAST(json_remove(CAST(record AS TEXT), '$.details.description') AS BLOB) WHERE id = NEW.id; END")
         let before = try Snapshot.take(url)
-        try await store.updateEpisode(id: ids[5]) { $0.userState.positionMilliseconds = 9_000 }
-        let found = try Self.check(before, .editing(ids[5]) { $0.userState.positionMilliseconds = 9_000 }, Snapshot.take(url)).found
+        try await store.updateEpisode(id: ids[5]) { $0.userState.isFavorite = true }
+        let found = try Self.check(before, .editing(ids[5]) { $0.userState.isFavorite = true }, Snapshot.take(url)).found
         #expect(!found.isEmpty, "canonical preservation must fail")
         #expect(try DerivedDataOracle.mismatches(url) == [], "while the derived oracle alone stays green")
         print("MUTATION corrupt_on_key_update: canonical preservation: \(found.first?.prefix(160) ?? "")")

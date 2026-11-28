@@ -12,7 +12,7 @@ enum OtherScreenFault: Hashable, Sendable {
 nonisolated(unsafe) var otherScreenFaults: Set<OtherScreenFault> = []
 #endif
 
-/// Home's sections (`HomeSectionQueries`) kept from the screens' library patch by patch, so a routine change costs what it
+/// Home's sections (`HomeFragment`) kept from the screens' library patch by patch, so a routine change costs what it
 /// changed, never a scan of the library:
 /// - **Inbox:** the NEW episodes of subscribed podcasts in the Inbox order, an `EpisodeListIndex` (its first two and its
 ///   count);
@@ -96,10 +96,11 @@ public struct HomeScreenModel {
 
     // MARK: - Sections
 
-    /// `HomeSectionQueries.inbox`: the first `limit` NEW episodes in the Inbox order, and their total.
+    /// `getEpisodes(0, 2, NEW, inbox order)` and the total NEW count: the first `limit` NEW episodes of subscribed podcasts in
+    /// the Inbox order, and their total.
     public mutating func inbox(limit: Int = 2) -> (ids: [Int64], total: Int) { (inbox.ids(0..<limit), inbox.count) }
 
-    /// `HomeSectionQueries.surprise`: the picks, ordered by `(id·wrap32(seed·3)) % 46471` descending, then ID.
+    /// `getRandomEpisodes(8, seed)`: the picks, ordered by `(id·wrap32(seed·3)) % 46471` descending, then ID.
     public func surprise(limit: Int = 8) -> [Int64] {
         let seed3 = Int64(seed &* 3)
         return picks.values.sorted { lhs, rhs in
@@ -354,7 +355,4 @@ public struct HomeScreenModel {
 
     /// Tests: a podcast's pick.
     func pick(of feed: Int64) -> Int64? { picks[feed] }
-
-    /// Tests: the population of every subscribed podcast in order.
-    var populationIDs: [Int64: [Int64]] { populations.mapValues { $0.all.map(\.id) } }
 }

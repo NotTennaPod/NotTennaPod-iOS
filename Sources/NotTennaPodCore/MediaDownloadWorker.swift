@@ -31,7 +31,7 @@ public actor MediaDownloadWorker {
     private let artwork: @Sendable (URL) async throws -> Bool
     private let network: DownloadNetworkMonitor
     private let transcriptLoader: TranscriptLoader?
-    /// Tests: runs after the media transfer, before the transcript sidecar.
+    /// Host tests (`NTP_TEST_SEAMS`): runs after the media transfer, before the transcript sidecar; nothing otherwise.
     private let beforeSidecar: @Sendable () async -> Void
     private var running: [Int64: Running] = [:]
     private var cancelling: Set<Int64> = []
@@ -46,9 +46,11 @@ public actor MediaDownloadWorker {
                 duration: @escaping @Sendable (URL) async throws -> Int32? = MediaDownloadWorker.mediaDuration,
                 artwork: @escaping @Sendable (URL) async throws -> Bool = EpisodeArtworkReader.hasArtwork) {
         self.init(store: store, transfer: transfer, clock: clock, wait: wait, network: network, transcriptLoader: transcriptLoader,
-                  duration: duration, artwork: artwork, beforeSidecar: {})
+                  duration: duration, artwork: artwork, seam: {})
     }
 
+#if NTP_TEST_SEAMS
+    /// Host tests: `beforeSidecar` runs after the media transfer, before the transcript sidecar.
     init(store: FeedLibraryStore, transfer: any MediaTransferring = MediaDownloadTransfer(),
          clock: @escaping @Sendable () -> Date = { Date() },
          wait: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
@@ -57,6 +59,15 @@ public actor MediaDownloadWorker {
          duration: @escaping @Sendable (URL) async throws -> Int32? = MediaDownloadWorker.mediaDuration,
          artwork: @escaping @Sendable (URL) async throws -> Bool = EpisodeArtworkReader.hasArtwork,
          beforeSidecar: @escaping @Sendable () async -> Void) {
+        self.init(store: store, transfer: transfer, clock: clock, wait: wait, network: network, transcriptLoader: transcriptLoader,
+                  duration: duration, artwork: artwork, seam: beforeSidecar)
+    }
+#endif
+
+    private init(store: FeedLibraryStore, transfer: any MediaTransferring, clock: @escaping @Sendable () -> Date,
+                 wait: @escaping @Sendable (TimeInterval) async throws -> Void, network: DownloadNetworkMonitor,
+                 transcriptLoader: TranscriptLoader?, duration: @escaping @Sendable (URL) async throws -> Int32?,
+                 artwork: @escaping @Sendable (URL) async throws -> Bool, seam beforeSidecar: @escaping @Sendable () async -> Void) {
         self.beforeSidecar = beforeSidecar
         self.store = store
         self.transfer = transfer
@@ -138,7 +149,7 @@ public actor MediaDownloadWorker {
                 // Legacy local effects must not unlink external paths without a grant.
                 guard !source.isLocalFeedSource else { throw FeedLibraryError.invalidMutation }
                 // A server library re-checks current references before it deletes (post-commit work, PROTOCOL §15.2).
-                if await store.isServerLibrary {
+                if store.isServerLibrary {
                     try await store.deleteServerDownloadIfUnreferenced(file, remove: Self.deleteIfPresent)
                 } else {
                     try Self.deleteIfPresent(file)

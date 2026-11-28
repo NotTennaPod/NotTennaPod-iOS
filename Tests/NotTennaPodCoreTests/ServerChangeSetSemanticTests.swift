@@ -7,7 +7,8 @@ import Testing
 @Suite(.serialized) struct ServerChangeSetSemanticTests {
     /// Negative controls on a settled pair of phones: one canonical field or membership made wrong on the phone (B, which
     /// never parsed the feed itself) is reported; the clean phone is not.
-    @Test(arguments: ["played time", "duration", "title", "publication date", "statistics units", "subscription state",
+    @Test(.enabled(if: TestSeeds.full, "the oracle's negative controls: the full set"),
+          arguments: ["played time", "duration", "title", "publication date", "statistics units", "subscription state",
                       "a missing episode", "an extra episode", "favorite"])
     func theReadOracleReportsAWrongCanonicalField(field: String) async throws {
         try await ExchangeWorld.run { world in
@@ -46,7 +47,8 @@ import Testing
     /// The rest of the canonical record and the statistics as the library shows them: on B (which never parsed the feed)
     /// a wrong episode description or link, a wrong podcast description, or a statistics row of its own (played 777777
     /// ms) that no server unit holds is reported; the clean phone is not.
-    @Test(arguments: ["description", "link", "podcast description", "a library statistics unit"])
+    @Test(.enabled(if: TestSeeds.full, "the oracle's negative controls: the full set"),
+          arguments: ["description", "link", "podcast description", "a library statistics unit"])
     func goOracleMustCompareDescriptionAndLocalStatistics(field: String) async throws {
         try await ExchangeWorld.run { world in
             let (a, b, _, ids, _) = try await ServerExchangeConcurrencyTests.twoPhones(world)

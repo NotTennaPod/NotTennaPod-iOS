@@ -260,6 +260,76 @@
     "SHOW_NONE": 0,
     "SHOW_UNPLAYED": 41
    }
+  },
+  {
+   "after": {
+    "action": "download",
+    "at": 1700000000000,
+    "bytes": 1024,
+    "episode": 1
+   },
+   "feed_counters": {
+    "SHOW_DOWNLOADED": {
+     "1": 1
+    },
+    "SHOW_DOWNLOADED_UNPLAYED": {
+     "1": 1
+    },
+    "SHOW_NEW": {},
+    "SHOW_UNPLAYED": {
+     "1": 2,
+     "10": 1,
+     "17": 1,
+     "18": 1,
+     "19": 1,
+     "2": 12,
+     "3": 4,
+     "4": 8,
+     "8": 11
+    }
+   },
+   "inbox": 0,
+   "queue": 11,
+   "subscriptions_entry": {
+    "SHOW_DOWNLOADED": 1,
+    "SHOW_DOWNLOADED_UNPLAYED": 1,
+    "SHOW_NEW": 0,
+    "SHOW_NONE": 0,
+    "SHOW_UNPLAYED": 41
+   }
+  },
+  {
+   "after": {
+    "action": "markPlayed",
+    "episode": 1
+   },
+   "feed_counters": {
+    "SHOW_DOWNLOADED": {
+     "1": 1
+    },
+    "SHOW_DOWNLOADED_UNPLAYED": {},
+    "SHOW_NEW": {},
+    "SHOW_UNPLAYED": {
+     "1": 1,
+     "10": 1,
+     "17": 1,
+     "18": 1,
+     "19": 1,
+     "2": 12,
+     "3": 4,
+     "4": 8,
+     "8": 11
+    }
+   },
+   "inbox": 0,
+   "queue": 11,
+   "subscriptions_entry": {
+    "SHOW_DOWNLOADED": 1,
+    "SHOW_DOWNLOADED_UNPLAYED": 0,
+    "SHOW_NEW": 0,
+    "SHOW_NONE": 0,
+    "SHOW_UNPLAYED": 40
+   }
   }
  ]
 }

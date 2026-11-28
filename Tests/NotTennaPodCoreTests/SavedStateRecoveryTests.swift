@@ -118,7 +118,7 @@ import Testing
         let manifestFile = LibraryKeep.conversionsFolder(root: device.root).appendingPathComponent(manifest.operation)
             .appendingPathComponent(LibraryKeep.manifestName)
         let lock = try DatabaseLock(device.root.appendingPathComponent(LibraryLocation.databaseName))
-        #expect(unavailable { _ = try device.keep().unfinishedKeeps() })
+        // The start's opening reads the Keep's recovery (`unfinishedKeeps`) first: one wait for the lock checks both.
         #expect(unavailable { _ = try LibraryGraphStart.openingLibrary(root: device.root, keep: device.keep()) })
         lock.release()
         #expect(FileManager.default.fileExists(atPath: manifestFile.path), "the committed operation's manifest is kept")

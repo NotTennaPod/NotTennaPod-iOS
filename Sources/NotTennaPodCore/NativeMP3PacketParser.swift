@@ -2,7 +2,7 @@ import AudioToolbox
 import CoreMedia
 import Foundation
 
-/// Incremental compressed packets for Apple's audio renderer. Confined to its caller's
+/// Incremental compressed packets for the MP3 producer's decoder. Confined to its caller's
 /// executor; AudioFileStream invokes both callbacks synchronously inside parseBytes.
 /// Does not own networking, playback intent, or infer an end from a temporary lack of data.
 final class NativeMP3PacketParser {
@@ -48,14 +48,6 @@ final class NativeMP3PacketParser {
         var sampleRate: Int32 { Int32(format.audioStreamBasicDescription?.mSampleRate ?? Double(timing.sampleRate)) }
         var startTime: CMTime { sourceTime ?? CMTime(value: firstFrame, timescale: timing.sampleRate) }
         var duration: CMTime { CMTime(value: frameCount, timescale: sampleRate) }
-
-        var sampleBuffer: CMReadySampleBuffer<CMReadOnlyDataBlockBuffer> {
-            CMReadySampleBuffer(compressedAudioDataBuffer: CMReadOnlyDataBlockBuffer(bytes),
-                formatDescription: format,
-                presentationTimeStamp: CMTime(value: firstFrame,
-                    timescale: timing.sampleRate),
-                packetDescriptions: descriptions)
-        }
     }
     private var stream: AudioFileStreamID?
     private var format: CMAudioFormatDescription?
@@ -94,35 +86,6 @@ final class NativeMP3PacketParser {
     private enum LeadingTags { case header, body(Int64, footer: ID3v2Header?), footer(ID3v2Header), audio }
     private var derivedFormats: [MP3FrameConfiguration: CMAudioFormatDescription] = [:]
     func takeSourceFrame() -> MP3XingMetadata.SourceFrame? { xingMetadata.takeSourceFrame() }
-
-    struct SeekPosition: Sendable {
-        let bytePosition: Int64
-        let isEstimated: Bool
-    }
-    /// The returned byte position includes DataOffset. An estimated packet
-    /// ordinal is suitable for native parser bookkeeping, never an exact source
-    /// clock or declared end-count assertion in a positioned decoder.
-    func seek(toPacket packet: Int64) throws -> SeekPosition {
-        guard let stream, let basic = format?.audioStreamBasicDescription, timing != nil else {
-            throw Failure.invalidFormat
-        }
-        if let failure { throw failure }
-        guard packet >= 0 else { throw Failure.invalidPacket }
-        let (frame, overflow) = packet.multipliedReportingOverflow(by: Int64(basic.mFramesPerPacket))
-        guard !overflow else { throw Failure.invalidPacket }
-        var relative: Int64 = 0, flags: AudioFileStreamSeekFlags = []
-        let status = AudioFileStreamSeek(stream, packet, &relative, &flags)
-        guard status == noErr else { throw Failure.native(status) }
-        var dataOffset: Int64 = 0, size = UInt32(MemoryLayout<Int64>.size)
-        let offsetStatus = AudioFileStreamGetProperty(stream, kAudioFileStreamProperty_DataOffset, &size, &dataOffset)
-        guard offsetStatus == noErr else { throw Failure.native(offsetStatus) }
-        let (absolute, offsetOverflow) = (dataOffset + leadingBytes).addingReportingOverflow(relative)
-        guard !offsetOverflow, absolute >= 0 else { throw Failure.invalidPacket }
-        pendingBytes.removeAll(keepingCapacity: true); batches.removeAll(keepingCapacity: true)
-        parsedFrames = frame; finished = false; nextParseFlags = []
-        streamPackets = packet; parsedTime = nil; resynchronize()
-        return SeekPosition(bytePosition: absolute, isEstimated: flags.contains(.offsetIsEstimated))
-    }
 
     /// A source-owned index may select arbitrary encoded bytes. Discard a
     /// partial packet at that boundary using the supported native parse flag;

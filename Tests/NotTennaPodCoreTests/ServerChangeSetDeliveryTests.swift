@@ -59,7 +59,7 @@ import Testing
     /// Two subscribers from the start and a late one: every set reaches each, in order, with consecutive sequences, the
     /// right identity and origins; the late one gets exactly the suffix after its baseline; the store's close finishes all
     /// three and its receipt is the last set. A hub that drops delivery (a mutation) leaves the subscribers empty.
-    @Test(arguments: [false, true]) func everySubscriberGetsEverySetInOrder(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func everySubscriberGetsEverySetInOrder(mutated: Bool) async throws {
         let fixture = try await ServerLibraryFixture(server: false)
         let store = fixture.store
         let feed = try await store.insert(ServerLibraryFixture.fetched(count: 6))
@@ -104,7 +104,7 @@ import Testing
 
     /// A subscription made after (or while) the store closes finishes at once: no consumer of a closed library waits for
     /// sets that never come. Without the terminal state (a mutation), it never finishes.
-    @Test(arguments: [false, true]) func aSubscriptionAfterTheCloseFinishesAtOnce(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aSubscriptionAfterTheCloseFinishesAtOnce(mutated: Bool) async throws {
         let fixture = try await ServerLibraryFixture(server: false)
         let store = fixture.store
         if mutated { store.changes.setFaultsForTesting([.noTerminalFlag]) }
@@ -217,41 +217,48 @@ import Testing
         await fixture.close()
     }
 
-    /// The derived tables are model tables of relation `episode` covered by the capture's sources: every trigger the schema
-    /// keeps them with fires on a table the capture watches (or on a derived table itself), so no write changes them without
-    /// a change the capture reports in the same transaction.
+    /// The derived table is a model table of relation `episode` covered by the capture's sources: every trigger the schema
+    /// keeps it with fires on a table the capture watches (or on the derived table itself), so no write changes it without
+    /// a change the capture reports in the same transaction. The triggers that write it are exactly the episode and hidden
+    /// marker ones.
     @Test func everyDerivedTriggerFiresOnATableTheCaptureWatches() async throws {
         let fixture = try await ServerLibraryFixture()
         let rows = try RawLibrary.rows(fixture.url, "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'")
         let watched = Set(LibraryChangeCapture.modelTables + LibraryChangeCapture.derivedTables)
-        var derived = 0
+        var derived: [String: String] = [:]
         for row in rows {
             guard let name = row[0], let table = row[1], let sql = row[2],
                   LibraryChangeCapture.derivedTables.contains(where: { sql.contains("INTO \($0)") || sql.contains("UPDATE \($0)") || sql.contains("DELETE FROM \($0)") }) else { continue }
-            derived += 1
+            derived[name] = table
             #expect(watched.contains(table), "\(name) keeps the derived data from \(table), which the capture does not watch")
         }
-        #expect(derived >= 15, "the derived triggers were found: \(derived)")
+        #expect(derived == ["derived_keys_insert": "episodes", "derived_keys_update": "episodes", "derived_keys_delete": "episodes",
+                            "derived_hidden_insert": "ntp_hidden_episodes", "derived_hidden_delete": "ntp_hidden_episodes",
+                            "derived_hidden_update": "ntp_hidden_episodes"], "the derived triggers: \(derived)")
         await fixture.close()
     }
 
-    /// A negative control of the oracle's derived model: a derived key row (and its podcast's counts) changed directly, with
-    /// no change of what they derive from, is reported (the set covers nothing of it, and the data no longer equals the
-    /// records' derivation).
+    /// A negative control of the oracle's derived model: derived key rows changed directly, with no change of what they
+    /// derive from (a value, and a row's podcast), are reported (the set covers nothing of them, and the data no longer
+    /// equals the records' derivation).
     @Test func theOracleReportsADerivedChangeTheSetDoesNotCover() async throws {
         let fixture = try await ServerLibraryFixture(server: false)
         let store = fixture.store
         let feed = try await store.insert(ServerLibraryFixture.fetched(count: 3))
+        let other = try await store.insert(ServerLibraryFixture.fetched("https://example.test/other.xml", title: "Other", count: 1))
         let oracle = ChangeSetOracle()
         await store.installChangeOracleForTesting(oracle)
         try await store.setFavorite(episodeID: feed.episodes[0].id, favorite: true)
         #expect(oracle.mismatches.isEmpty, "a real write is covered: \(oracle.report)")
         try await store.databaseForTesting { db in
-            try db.transaction { try db.execute("UPDATE episode_list_keys SET favorite = 1 - favorite WHERE id = ?", [.integer(feed.episodes[1].id)]) }
+            try db.transaction {
+                try db.execute("UPDATE episode_list_keys SET favorite = 1 - favorite WHERE id = ?", [.integer(feed.episodes[1].id)])
+                try db.execute("UPDATE episode_list_keys SET feed_id = ? WHERE id = ?", [.integer(other.id), .integer(feed.episodes[2].id)])
+            }
         }
         let report = oracle.report
         #expect(report.contains("derived: expected") && report.contains("the key row of episode \(feed.episodes[1].id) changed")
-                    && report.contains("the counts of podcast \(feed.id) changed"), "\(report)")
+                    && report.contains("the key row of episode \(feed.episodes[2].id) changed"), "\(report)")
         #expect(report.contains("derived data"), "\(report)")
         await store.removeChangeOracleForTesting()
         await fixture.close()
@@ -269,7 +276,7 @@ import Testing
     /// commits; its knowledge reaches the adoption before the step returns, so the player adopts and Play starts at 25 s.
     /// Telling only at the exchange's end (a mutation) leaves the release untold while the exchange goes on: Play starts
     /// at the stale 10 s.
-    @Test(arguments: [false, true]) func aHoldsReleaseIsToldBeforeTheExchangeGoesOn(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aHoldsReleaseIsToldBeforeTheExchangeGoesOn(mutated: Bool) async throws {
         typealias Baseline = ServerAdoptionBaselineTests
         let (fixture, store, one, _) = try await Baseline.library(at: 10_000)
         let player = StorePlayer(store)
@@ -303,7 +310,7 @@ import Testing
     /// change to push. The Force full synchronization applies them as units, then pushes: at that request, and at every
     /// request of the engine, nothing it committed is left untold (the request barrier). Telling only at the exchange's
     /// end (a mutation) leaves the units untold at the push.
-    @Test(arguments: [false, true]) func nothingCommittedIsUntoldAtARequest(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func nothingCommittedIsUntoldAtARequest(mutated: Bool) async throws {
         try await ExchangeWorld.run { world in
             let (a, b, _, ids, _) = try await ServerExchangeConcurrencyTests.twoPhones(world)
             let onB = try await ServerExchangeConcurrencyTests.same(ids[0], from: a, on: b)

@@ -179,7 +179,7 @@ import Testing
                               media: ParsedMedia(url: "https://media.example/t-\(n).mp3", size: 1_000, durationMilliseconds: Int32(n * 60_000)))
             }
             let feed = try await a.store.insert(FetchedFeed(feed: ParsedFeed(format: .rss, title: "T", link: "https://example.com/", episodes: items),
-                                                            source: source, responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil))
+                                                            source: source, responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil).cataloged)
             try await ServerExchangeAgreementTests.waitForCatalog(a, feedID: feed.id)
             // The phone's observation of its copy is sent; its answer has not come back.
             await a.run([.push])
@@ -545,7 +545,7 @@ import Testing
             ParsedEpisode(identifier: "m-2", title: "M 2", publicationDate: Date(timeIntervalSince1970: 1_760_184_000), media: nil),
         ]
         return FetchedFeed(feed: ParsedFeed(format: .rss, title: "M", link: "https://example.com/", episodes: items), source: url,
-                           responseURL: URL(string: url)!, validator: nil, permanentRedirectURL: nil)
+                           responseURL: URL(string: url)!, validator: nil, permanentRedirectURL: nil).cataloged
     }
 
     /// Another client queues an episode without media (the web client's episode menu can). The server queues it and lists

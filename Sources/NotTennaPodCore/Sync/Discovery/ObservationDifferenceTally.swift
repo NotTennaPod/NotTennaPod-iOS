@@ -11,12 +11,9 @@ struct ObservationDifferenceTally: Equatable, Sendable {
     /// differs only after its `?`.
     private(set) var fields: [String: Int] = [:]
 
-    /// The episode record fields (`ServerCatalogRecords.item`) and the media members a difference is named by;
+    /// The episode record fields (`ParityItem.episodeFieldNames`) and the media members a difference is named by;
     /// anything else is `other`.
-    static let names: Set<String> = [
-        "title", "description", "link", "pub_date", "image_url", "payment_link", "media", "chapters", "chapter_url",
-        "transcript_url", "transcript_type", "social_interact_url",
-    ]
+    static let names = Set(ParityItem.episodeFieldNames)
     static let mediaNames: [String: String] = ["size": "media.size", "duration": "media.duration", "mime_type": "media.mime"]
 
     var isEmpty: Bool { items == 0 }

@@ -5,7 +5,7 @@ import Foundation
 /// first admitted chunk so the sink starts at its actual PTS, including seeks past the target.
 /// No filename routing or application engine selection is implied by this internal adapter.
 actor FFmpegPCMDecoder: PCMDecoding {
-    enum Failure: Error, Equatable { case invalidTimestamp, cancelled, concurrentRead }
+    enum Failure: Error, Equatable { case invalidTimestamp, cancelled }
     nonisolated let sampleRate: Int
     nonisolated let channels: Int
     nonisolated let startFrame: Int64
@@ -102,7 +102,7 @@ actor FFmpegPCMDecoder: PCMDecoding {
 
     func next() async throws -> NativePCMDecoder.Packet? {
         guard !cancelled else { throw Failure.cancelled }
-        guard !reading else { throw Failure.concurrentRead }
+        guard !reading else { throw NativePCMDecoder.Failure.concurrentRead }
         reading = true
         defer { reading = false }
         do {

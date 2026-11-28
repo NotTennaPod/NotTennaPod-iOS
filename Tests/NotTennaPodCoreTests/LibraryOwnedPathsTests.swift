@@ -177,6 +177,7 @@ import Testing
         let store = try FeedLibraryStore(url: url)
         var fetched = ServerLibraryFixture.fetched(count: 2)
         for index in fetched.feed.episodes.indices { fetched.feed.episodes[index].description = String(repeating: "Show notes. ", count: 190) }
+        fetched.recatalog()
         let feed = try await store.insert(fetched)
         let episodes = feed.episodes.map(\.id).sorted()
         let media = container.appendingPathComponent("media", isDirectory: true)

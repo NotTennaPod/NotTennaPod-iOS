@@ -21,8 +21,8 @@ import Testing
                    "PRAGMA user_version = 18"])
         let before = try fixture.libraryRows()
         let reopened = try FeedLibraryStore(url: fixture.url)
-        // Schema 19, then schema 20's library tables (PROTOCOL §15.2), then schema 21's derived tables.
-        #expect(try fixture.rows("PRAGMA user_version") == [["22"]])
+        // Schema 19, then schema 20's library tables (PROTOCOL §15.2), then schema 21's derived tables (narrowed by 23).
+        #expect(try fixture.rows("PRAGMA user_version") == [["24"]])
         #expect(try fixture.rows("PRAGMA application_id") == [["1095782212"]])
         // A schema-19 library made before the owed table existed gets it at open, without other changes.
         try await reopened.close()
@@ -67,7 +67,7 @@ import Testing
         _ = try await fixture.store.insert(ServerLibraryFixture.fetched("https://example.test/pending.xml", title: "Pending"))
         #expect(try fixture.rows("SELECT count(*) FROM ntp_registrations") == [["2"]])
         #expect(try fixture.rows("SELECT count(*) FROM ntp_local_items") != [["0"]], "the episodes' identities")
-        let data = try await AndroidDatabaseBackup.data(library: fixture.store, speeds: .init()) { _ in nil }
+        let data = try await DatabaseExportPayload.data(fixture.store, root: fixture.directory)
         let file = fixture.directory.appendingPathComponent("export.db")
         try data.write(to: file)
         var db: OpaquePointer?
@@ -122,7 +122,7 @@ import Testing
         items[0] = ParsedEpisode(identifier: "https://u:p@guid.example.test/1", title: "See https://x:y@example.test/a",
                                  publicationDate: items[0].publicationDate, media: ParsedMedia(url: "https://m:n@media.example.test/1.mp3", size: 1, durationMilliseconds: 1))
         fetched = FetchedFeed(feed: ParsedFeed(format: .rss, title: "Private", episodes: items), source: fetched.source,
-                              responseURL: fetched.responseURL, validator: nil, permanentRedirectURL: nil)
+                              responseURL: fetched.responseURL, validator: nil, permanentRedirectURL: nil).cataloged
         let feed = try await fixture.store.insert(fetched)
         let op = try fixture.registrationOp(feedID: feed.id)
         let ids = try fixture.created(op)
@@ -143,7 +143,7 @@ import Testing
         func withIdentifier(_ url: String) -> FetchedFeed {
             let base = ServerLibraryFixture.fetched(url, title: "Same")
             var feed = base.feed; feed.identifier = "podcast-guid"
-            return FetchedFeed(feed: feed, source: url, responseURL: base.responseURL, validator: nil, permanentRedirectURL: nil)
+            return FetchedFeed(feed: feed, source: url, responseURL: base.responseURL, validator: nil, permanentRedirectURL: nil).cataloged
         }
         let one = try await store.insert(withIdentifier("https://example.test/a.xml"))
         let two = try await store.insert(withIdentifier("https://example.test/b.xml"))

@@ -8,12 +8,16 @@ import Foundation
 /// element is found again by the order alone.
 public struct ChunkedOrderedList<Element> {
     /// What the list did: element moves within and between chunks, elements compared or copied out, directory entries
-    /// visited, and comparator calls.
+    /// visited, comparator calls, and the chunks split (a full one), merged (a small one joined a neighbour) and emptied
+    /// (its last member removed).
     public struct Metrics: Equatable, Sendable {
         public var elementsMoved = 0
         public var elementsVisited = 0
         public var directoryVisited = 0
         public var comparatorCalls = 0
+        public var splits = 0
+        public var merges = 0
+        public var chunksEmptied = 0
         public init() {}
     }
 
@@ -32,8 +36,6 @@ public struct ChunkedOrderedList<Element> {
         chunks = stride(from: 0, to: sorted.count, by: fill).map { Array(sorted[$0..<min(sorted.count, $0 + fill)]) }
         count = sorted.count
     }
-
-    public var isEmpty: Bool { count == 0 }
 
     private mutating func less(_ a: Element, _ b: Element) -> Bool {
         metrics.comparatorCalls += 1
@@ -97,6 +99,7 @@ public struct ChunkedOrderedList<Element> {
         count -= 1
         if chunks[chunk].isEmpty {
             chunks.remove(at: chunk)
+            metrics.chunksEmptied += 1
             metrics.directoryVisited += chunks.count - chunk
         } else if chunks[chunk].count < capacity / 4 {
             merge(chunk)
@@ -124,6 +127,7 @@ public struct ChunkedOrderedList<Element> {
         metrics.elementsMoved += tail.count
         chunks[chunk].removeSubrange(half...)
         chunks.insert(tail, at: chunk + 1)
+        metrics.splits += 1
         metrics.directoryVisited += chunks.count - chunk
     }
 
@@ -137,6 +141,7 @@ public struct ChunkedOrderedList<Element> {
         metrics.elementsMoved += chunks[second].count
         chunks[first].append(contentsOf: chunks[second])
         chunks.remove(at: second)
+        metrics.merges += 1
         metrics.directoryVisited += chunks.count - second
     }
 

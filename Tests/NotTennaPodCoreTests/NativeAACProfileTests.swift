@@ -108,7 +108,13 @@ struct NativeAACProfileTests {
     }
 
 
-    @Test(arguments: names, 0..<4)
+    /// Configurations: 0 direct and 1 proxy with the length unknown, 2 direct and 3 proxy with it declared. FULL crosses
+    /// every file with every configuration. Below FULL each file plays once and the configurations rotate so that every
+    /// profile (LC, HE, HEv2) meets the proxy and an unknown length, ADTS meets all four and MP4 both lengths.
+    static let profileRoutes: [(String, Int)] = TestSeeds.pick(names.flatMap { name in (0..<4).map { (name, $0) } }, short: [
+        ("lc-mono.aac", 1), ("lc-stereo.aac", 2), ("he-stereo.aac", 3), ("hev2-stereo.aac", 0), ("he-stereo.m4a", 0),
+        ("hev2-stereo.m4a", 3)])
+    @Test(arguments: profileRoutes)
     func capturedStreamingPreservesFullProfileAndFiniteOfflineReplay(name: String, configuration: Int) async throws {
         let proxyEnabled = configuration & 1 != 0, known = configuration & 2 != 0
         let bytes = try Data(contentsOf: fixture(name)), format = expected(name), expected = try baseline(name)
@@ -236,7 +242,7 @@ struct NativeAACProfileTests {
         let url = directory.appendingPathComponent(filename)
         try FileManager.default.copyItem(at: fixture(name), to: url)
         let expected = try baseline(name)
-        let decoder = try NativePCMDecoder(url: url)
+        let decoder = try PCMReferenceDecoder(url: url)
         #expect(decoder.sampleRate == 48000 && decoder.channels == 2)
         var actual = [Int16]()
         while let packet = try await decoder.next() {
@@ -251,7 +257,7 @@ struct NativeAACProfileTests {
     func downloadedProfileSeeksLandAndPlayRemainingAudio(name: String, seconds: Double) async throws {
         let target = CMTime(seconds: seconds, preferredTimescale: 48000)
         let expected = Array(try baseline(name).dropFirst(Int(target.value) * 2))
-        let decoder = try NativePCMDecoder(url: fixture(name), start: target)
+        let decoder = try PCMReferenceDecoder(url: fixture(name), start: target)
         try await expectSeek(decoder, target: target, remaining: expected, "\(name) @\(seconds)")
         await decoder.cancel()
     }
@@ -264,7 +270,7 @@ struct NativeAACProfileTests {
         let url = directory.appendingPathComponent("download.media")
         try FileManager.default.copyItem(at: fixture(name), to: url)
         let expected = try baseline(name)
-        let decoder = try NativePCMDecoder(url: url)
+        let decoder = try PCMReferenceDecoder(url: url)
         try FileManager.default.removeItem(at: url)
         var actual = [Int16]()
         while let packet = try await decoder.next() { actual += packet.samples }

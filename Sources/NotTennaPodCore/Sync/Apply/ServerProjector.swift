@@ -183,6 +183,7 @@ final class ServerProjector {
     private lazy var libraryHasStatisticsUnits = countsStatisticsUnits
         ? ((try? db.scalar("SELECT count(*) FROM statistics_units")) ?? 0) > 0
         : ((try? db.scalar("SELECT EXISTS (SELECT 1 FROM statistics_units)")) ?? 0) == 1
+#if NTP_TEST_SEAMS
     /// Only for the budget's performance mutation: the count the probe replaced.
     var countsStatisticsUnits = false
     /// Off only for its mutation check: last played and history include this device's unexported listening
@@ -194,6 +195,13 @@ final class ServerProjector {
 
     /// Test-only: a full projection that drops the device's own resume points (a mutation check).
     nonisolated(unsafe) static var dropsDevicePositionsForTesting = false
+#else
+    // The mutation checks' switches, fixed at the product's behaviour (test builds only, `NTP_TEST_SEAMS`).
+    var countsStatisticsUnits: Bool { false }
+    var journalAwareListening: Bool { true }
+    var listeningFromDisplayedRow: Bool { false }
+    static var dropsDevicePositionsForTesting: Bool { false }
+#endif
 
     /// In a full projection (Force full synchronization, a recovery's switch), whether the episode's displayed position is
     /// the device's own: nothing pending sets its position (no claim, register or completion overlay), and the base's
@@ -219,6 +227,9 @@ final class ServerProjector {
         return state.due
     }()
 
+    /// What this library refused, kept or ended (`ntp_refused`), read once: kept listening's local cuts apply.
+    private lazy var refusals: ServerRefusals = (try? ServerRefusals.read(db)) ?? ServerRefusals()
+
     /// This device's unexported listening of an episode (PROTOCOL §8.7, the pending entries): the activity of starts not
     /// recorded yet, of saves not exported and of ends covering such a save; for history also the entries of ends and
     /// transitions (leave, finalize) not recorded yet. They become overlays when recorded and accepted entries when applied.
@@ -231,7 +242,7 @@ final class ServerProjector {
             if historyCut.map({ time > $0 }) ?? true { history = max(history ?? time, time) }
         }
         for session in try ServerSyncSession.load(db, episode: localID) {
-            historyCut = session.exportRefused == .keptLocal ? session.localHistoryCut : nil
+            historyCut = refusals.state(session: session.id) == .kept ? session.localHistoryCut : nil
             if !session.startRecorded { note(session.startTime, listening: true) }
             for save in session.unexported { note(save.time, listening: true) }
             if let end = session.end, !end.recorded {
@@ -240,7 +251,9 @@ final class ServerProjector {
             }
         }
         historyCut = nil
-        for fact in dueTransitions where fact.transition.episodeID == localID && fact.showsHistory { note(fact.time, listening: false) }
+        for fact in dueTransitions where fact.transition.episodeID == localID && fact.showsHistory(kept: refusals.state(of: fact) == .kept) {
+            note(fact.time, listening: false)
+        }
         return (activity, history)
     }
 
@@ -309,8 +322,8 @@ final class ServerProjector {
     func owedQueue() throws -> ServerOwedQueue {
         if let owedCache { return owedCache }
         var owed = ServerOwedQueue()
-        // An add refused as too large (`queue.add.refused`) or kept on this device (`queue.add.kept`) stays this device's, as owed.
-        for row in try db.rows("SELECT intent, subject FROM ntp_owed WHERE intent IN ('queue.add', 'queue.place', 'queue.settle', 'queue.add.refused', 'queue.add.kept')") {
+        // An add refused as too large or kept on this device (`ntp_refused`) stays this device's, as owed.
+        for row in try db.rows("SELECT intent, subject FROM ntp_owed WHERE intent IN ('queue.add', 'queue.place', 'queue.settle')") {
             guard let intent = row[0].text, let subject = row[1].text else { continue }
             if intent == "queue.settle" { owed.unsettled = true; continue }
             guard subject.hasPrefix("episode:"), let id = Int64(subject.dropFirst("episode:".count)) else { continue }
@@ -493,8 +506,7 @@ final class ServerProjector {
                 let derived: String?
                 if key.kind == ContractIdentity.EpisodeKind.rssGUIDEnclosure.rawValue, evidence.guid.map({ rules.disputedGUIDs[$0] == nil }) ?? true {
                     if hasItems, let time = evidence.publicationTime,
-                       try db.scalar("SELECT count(*) FROM ntp_local_items WHERE feed_id = ? AND kind = ? AND value = ? AND local_id != ? AND publication_time < ?",
-                                     [.integer(feedID), .text(key.kind), .text(key.value), .integer(id), .integer(time - ServerEpisodeIdentity.releaseWindow)]) > 0 {
+                       try ServerEpisodeIdentity.isProvisionalRelease(db, feedID: feedID, key: key, localID: id, publicationTime: time) {
                         continue
                     }
                     derived = try ServerEpisodeIdentity.id(key, namespace: namespace, podcast: podcast)

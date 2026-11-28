@@ -136,14 +136,14 @@ import Testing
             } else {
                 await a.store.setServerFactBoundForTesting(ServerOwedReplayRefusedExchangeTests.smallBound)
                 try await Self.waitForCatalog(a, feedID: feed.id)
-                #expect(try a.rows("SELECT state FROM ntp_drafts").first == ["refused_too_large"])
+                #expect(try a.rows(ServerLibraryFixture.draftStates).first?.last == "refused")
                 copy = try await a.copy("A-copy", root: world.root)
                 await copy.store.setServerFactBoundForTesting(ServerOwedReplayRefusedExchangeTests.smallBound)
             }
             _ = await copy.engine.exchange()
             _ = try await copy.signInAgain()
             try await Self.waitForCatalog(copy, feedID: feed.id)
-            #expect(try copy.rows("SELECT count(*) FROM ntp_drafts WHERE state = 'refused_too_large'") == [["1"]], "refused on the copy")
+            #expect(try copy.rows("SELECT count(*) FROM ntp_drafts d JOIN ntp_refused r ON r.kind = 'draft' AND r.subject = d.op_id") == [["1"]], "refused on the copy")
             await c.exchange()
             let onC = try #require(try await c.store.feeds().first { $0.source.hasSuffix("one.xml") })
             _ = try await c.store.requestFeedDeletion(feedID: onC.id)
@@ -154,8 +154,8 @@ import Testing
                 #expect(missing.isEmpty, "\(phone.name): \(missing)")
             }
             // The copy's fork depends on the refused chain: it stays as it was, listed, with Try again.
-            #expect(try await copy.store.serverAttentionItems().map(\.kind) == [.refusedTooLarge(podcastTitle: "One")])
-            #expect(try copy.rows("SELECT count(*) FROM ntp_drafts WHERE state = 'refused_too_large'") == [["1"]])
+            #expect(try await copy.store.serverAttentionItems().map(\.kind) == [.refusedWork(.podcastChange, title: "One")])
+            #expect(try copy.rows("SELECT count(*) FROM ntp_drafts d JOIN ntp_refused r ON r.kind = 'draft' AND r.subject = d.op_id") == [["1"]])
             await copy.close(); await a.close(); await c.close()
         }
     }

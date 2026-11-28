@@ -76,9 +76,9 @@ struct ServerSynchronizationPageTests {
             #expect(loggedOut.condition == .loggedOut && loggedOut.rows == [.status, .stopPlayback, .keptLibraries])
             let waitingKeep = page([keeping], open: .server(a))
             #expect(waitingKeep.condition == .keeping && waitingKeep.rows == [.status, .stopPlayback])
-            for failure in [KeepFailure.storage, .other, .interrupted] {
+            for failure in [KeepFailure.storage, .other] {
                 let stalled = page([keeping], open: .server(a), failure: failure)
-                #expect(stalled.condition == .keepStalled(failure == .interrupted ? nil : failure), "\(failure)")
+                #expect(stalled.condition == .keepStalled(failure), "\(failure)")
                 #expect(stalled.playbackHold == hold && stalled.rows == [.status, .stopPlayback], "\(failure)")
             }
             for other in [page([entry(a, .ready)], open: .standalone, cast: true), page([entry(a, .inactive)], open: .server(a), cast: true),

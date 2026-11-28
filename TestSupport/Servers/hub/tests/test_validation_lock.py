@@ -24,7 +24,9 @@ class ValidationLockTests(unittest.TestCase):
         (self.folder / "Tools").mkdir()
         self.guard = self.folder / "Tools" / "validation-lock.py"
         shutil.copyfile(ROOT / "Tools" / "validation-lock.py", self.guard)
-        # Guard copies are intentionally self-contained: no Hub package is copied into this root.
+        # Guard copies are intentionally self-contained: Tools only (the lock and the process-group mechanics it
+        # shares with the hub, as a copied Tools folder has them); no Hub package is copied into this root.
+        shutil.copyfile(ROOT / "Tools" / "process_groups.py", self.folder / "Tools" / "process_groups.py")
         self.resolved = self.folder / "Package.resolved"
         self.original = b"original package bytes\n"
         self.resolved.write_bytes(self.original)

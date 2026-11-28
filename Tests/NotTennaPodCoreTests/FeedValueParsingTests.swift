@@ -2,7 +2,22 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
+/// Android's value rules as the feed parse reads them (`ParityDates`, `ParityValues`, `ParityHTMLText`), against the
+/// upstream regression expectations (DateUtils, DurationParser, parseTimeString, the Atom entity cases) and the
+/// unmodified Java implementation's durations.
 struct FeedValueParsingTests {
+    /// A time well after every date below (DateUtils' two-digit years and daylight names read it).
+    private static let now: Int64 = 1_800_000_000_000
+
+    private func date(_ input: String, now: Int64 = Self.now) -> Date? {
+        ((try? ParityDates.parse(input, now: now)) ?? nil).map { Date(timeIntervalSince1970: Double($0) / 1_000) }
+    }
+
+    private func dateOrNullIfFuture(_ input: String, now: Date) -> Date? {
+        let milliseconds = Int64((now.timeIntervalSince1970 * 1_000).rounded(.down))
+        return ((try? ParityDates.parseOrNullIfFuture(input, now: milliseconds)) ?? nil).map { Date(timeIntervalSince1970: Double($0) / 1_000) }
+    }
+
     private func utc(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int, _ second: Int,
                      milliseconds: Int = 0) -> Date {
         let components = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: TimeZone(secondsFromGMT: 0),
@@ -11,7 +26,6 @@ struct FeedValueParsingTests {
     }
 
     @Test func allUpstreamDateRegressionExpectations() throws {
-        let parser = FeedDateParser()
         let cases: [(String, Date)] = [
             ("2015-03-28T13:31:04.963870", utc(2015, 3, 28, 13, 31, 4, milliseconds: 963)),
             ("2015-03-28T13:31:04.96", utc(2015, 3, 28, 13, 31, 4, milliseconds: 960)),
@@ -33,7 +47,7 @@ struct FeedValueParsingTests {
             ("Sun 01 Mar 2015 01:00:00 GMT-0400 (EDT)", utc(2015, 3, 1, 5, 0, 0))
         ]
         for (input, expected) in cases {
-            let parsed = parser.parse(input)
+            let parsed = date(input)
             #expect(parsed != nil, "\(input)")
             guard let actual = parsed else { continue }
             #expect(abs(actual.timeIntervalSince(expected)) < 0.000_001, "\(input): \(actual) != \(expected)")
@@ -41,19 +55,20 @@ struct FeedValueParsingTests {
     }
 
     @Test func datesRejectGarbageAndFutureButIncludeNow() {
-        let parser = FeedDateParser()
         for input in ["", "tomorrow", "2025-02-30", "2020-01-01junk"] {
-            #expect(parser.parse(input) == nil, "\(input)")
+            #expect(date(input) == nil, "\(input)")
         }
         let now = utc(2020, 1, 1, 0, 0, 0)
-        #expect(parser.parse("2020-01-01T00:00:00Z", now: now) == now)
-        #expect(parser.parse("2020-01-01T00:00:00.001Z", now: now) == nil)
+        #expect(dateOrNullIfFuture("2020-01-01T00:00:00Z", now: now) == now)
+        #expect(dateOrNullIfFuture("2020-01-01T00:00:00.001Z", now: now) == nil)
+        #expect(dateOrNullIfFuture("2019-12-31T23:59:59Z", now: now) == utc(2019, 12, 31, 23, 59, 59))
+        #expect(dateOrNullIfFuture("tomorrow", now: now) == nil)
     }
 
-    @Test func allUpstreamDurationRegressionExpectations() {
+    @Test func allUpstreamDurationRegressionExpectations() throws {
         for (input, expected) in [("00:45", 45_000), ("7200", 7_200_000), ("05:10", 310_000),
                                   ("02:15:45", 8_145_000), ("00:00:00.123", 123)] {
-            #expect(FeedValueParsing.duration(input) == Int64(expected))
+            #expect(try ParityValues.durationMillis(input) == Int64(expected))
         }
     }
 
@@ -66,23 +81,23 @@ struct FeedValueParsingTests {
         let cases = try JSONDecoder().decode([Case].self, from: Data(contentsOf: url))
         #expect(cases.count >= 1_000)
         for fixture in cases {
-            #expect(FeedValueParsing.duration(fixture.input) == fixture.milliseconds, "\(fixture.input)")
+            #expect(try ParityValues.durationMillis(fixture.input) == fixture.milliseconds, "\(fixture.input)")
         }
     }
 
-    @Test func chapterTimeKeepsItsDistinctSingleValueAndFloatRules() {
+    @Test func chapterTimeKeepsItsDistinctSingleValueAndFloatRules() throws {
         for (input, expected) in [("12", Int64(0)), ("bad", 0), ("00:01.123", 1123),
                                   ("01:02:03", 3_723_000), ("1:2:3:4", 62_000)] {
-            #expect(FeedValueParsing.chapterTime(input) == expected)
+            #expect(try ParityValues.parseTimeString(input) == expected)
         }
-        #expect(FeedValueParsing.chapterTime("bad:time") == nil)
+        #expect(try ParityValues.parseTimeString("bad:time") == nil)
     }
 
     @Test func upstreamAtomHTMLEntityRegressions() throws {
         for (input, expected) in [("&gt;", ">"), (">", ">"), ("&lt;Fran&ccedil;ais&gt;", "<Français>"),
                                   ("ßÄÖÜ", "ßÄÖÜ"), ("&quot;", "\""), ("&szlig;", "ß"),
                                   ("&#8217;", "’"), ("&#x2030;", "‰"), ("&euro;", "€")] {
-            #expect(try FeedValueParsing.htmlText(input, compact: false) == expected)
+            #expect(try ParityHTMLText.text(input, compact: false, cancellation: ParityCancellation { false }) == expected)
         }
     }
 }

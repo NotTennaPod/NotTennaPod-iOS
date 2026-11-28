@@ -1,41 +1,9 @@
-import AudioToolbox
 import CFFmpegCodec
 import Foundation
 
-/// Content-only selection for the existing local readers. A probe identifies a
-/// candidate container; the selected reader still validates its streams/packets.
-enum PCMFileContainer: Equatable, Sendable {
-    case native, buffered
-
-    @concurrent static func select(url: URL) async throws -> Self {
-        guard url.isFileURL else { throw NativePCMDecoder.Failure.notLocal }
-        try Task.checkCancellation()
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        // Match the bundled demuxer's format-probe extent (PROBE_BUF_MIN/MAX).
-        // No filename or MIME hint is supplied, including for opaque downloads.
-        let maximum = 1 << 20
-        var target = 2048, bytes = Data()
-        while true {
-            try Task.checkCancellation()
-            let next = try file.read(upToCount: target - bytes.count) ?? Data()
-            bytes.append(next)
-            if isBufferedContainer(bytes) { return .buffered }
-            if next.isEmpty || bytes.count == maximum { return .native }
-            if bytes.count == target { target = min(maximum, target * 2) }
-        }
-    }
-
-    /// AVURLAsset may reject an otherwise readable file solely because its suffix
-    /// is unknown. Supply the actual native container MIME, never a feed's guess.
-    static func nativeContentType(url: URL) throws -> String? {
-        try Task.checkCancellation()
-        let input = try NativeAudioFileInput(url: url)
-        let values = try input.strings(kAudioFileGlobalInfo_MIMETypesForType)
-        try Task.checkCancellation()
-        return values.first
-    }
-
+/// Ogg and Matroska are identified by the bundled demuxer's own probe, before the native parser
+/// is asked; the typed demux still validates their streams.
+enum PCMFileContainer {
     static func isBufferedContainer(_ bytes: Data) -> Bool {
         guard !bytes.isEmpty else { return false }
         // libavformat requires zero padding after the available probe bytes.

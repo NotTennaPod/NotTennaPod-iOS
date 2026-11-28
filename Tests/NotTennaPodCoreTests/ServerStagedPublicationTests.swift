@@ -45,11 +45,13 @@ import Testing
         try fixture.outbox().filter { $0.type == "session.checkpoint" }.count
     }
 
-    /// A person listens all day: a 20,000-episode catalog arrives while audio plays and the player exports a checkpoint
-    /// every minute (here every save, to cover the staging's every window). It is staged and published while playing;
-    /// the exports, on another podcast, never make it stale.
-    @Test func aTwentyThousandEpisodeCatalogAppliesWhilePlayingWithMinuteExports() async throws {
-        let (fixture, small, engine) = try await Cutover.arrival(count: 20_000, playing: true)
+    /// A person listens all day: a 20,000-episode catalog arrives (2,000 in the short set, a changed experiment: the
+    /// same paths in fewer batches) while audio plays and the player exports a checkpoint every minute (here every save,
+    /// to cover the staging's every window). It is staged and published while playing; the exports, on another podcast,
+    /// never make it stale.
+    @Test(arguments: TestSeeds.pick([20_000], short: [2_000]))
+    func aLargeCatalogAppliesWhilePlayingWithMinuteExports(count: Int) async throws {
+        let (fixture, small, engine) = try await Cutover.arrival(count: count, playing: true)
         await engine.setBudgets(playingInterval: 0.001)
         let player = StorePlayer(fixture.store)
         try await player.load(small.episodes.map(\.id).sorted()[1])
@@ -59,9 +61,10 @@ import Testing
         let report = await engine.exchange()
         let saves = try await saver.stop()
         #expect(report.completed && report.appliedUnits == 1, "\(report)")
+        #expect(report.stagingBatches > 1, "staged in bounded transactions: \(report.stagingBatches)")
         let log = try await Self.log(engine)
         #expect(!log.contains { $0.contains("staged again") } && log.filter { $0.contains("staged in") }.count == 1, "\(log.prefix(8))")
-        #expect(try await Cutover.arrived(fixture.store)?.episodes.count == 20_000)
+        #expect(try await Cutover.arrived(fixture.store)?.episodes.count == count)
         let checkpoints = try Self.checkpoints(fixture)
         #expect(saves >= 3 && checkpoints >= 3, "the exports ran meanwhile: \(saves) saves, \(checkpoints) checkpoints")
         #expect(try await fixture.store.episode(id: player.episodeID ?? 0)?.userState.positionMilliseconds == player.position, "and are kept")

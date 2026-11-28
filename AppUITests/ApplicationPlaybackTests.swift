@@ -10,12 +10,7 @@ final class ApplicationPlaybackTests: XCTestCase {
         app.launchArguments = ["-test-library-id", run, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18803/feed.xml?mode=\(mode)&run=\(run)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18803/feed.xml?mode=\(mode)&run=\(run)")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 10))
         if live {
             app.buttons["episode-1"].tap()

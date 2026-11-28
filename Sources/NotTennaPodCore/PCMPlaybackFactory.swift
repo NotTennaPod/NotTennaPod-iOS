@@ -3,12 +3,6 @@ import Foundation
 /// One playback graph owns the factory across item changes and decoder recovery.
 /// Local reader selection follows content; remote identification reuses the captured authenticated connection.
 @MainActor final class PCMPlaybackFactory {
-    enum Source {
-        case local(URL)
-        case nativeLocal(URL)
-        case remote(URL, proxy: PodcastProxy, credentials: FeedCredentials? = nil)
-        case mp3(URL, proxy: PodcastProxy, credentials: FeedCredentials? = nil)
-    }
     private let cacheDirectory: URL
     private let maximumOutputFrames: Int
     private let maximumQueuedBuffers: Int
@@ -30,19 +24,26 @@ import Foundation
         self.makeTransport = makeTransport
     }
 
+    /// How an episode at an address plays: the processed path (native readers or FFmpeg), AVPlayer on an HLS
+    /// playlist's own address, or AVPlayer through its progressive source (a file the processed path cannot take, or streamed bytes its
+    /// identification left undecided). The playlist verdict is identification's, made once.
+    enum StreamRoute {
+        case processed(PCMRecoveryFactory)
+        case nativePlaylist
+        case avPlayer
+    }
+
     /// Select from captured bytes and actual tracks. Native elementary audio
     /// retains its proven decoder; container families use typed demux inspection
     /// before choosing audio-only processing or a joined audio/video session.
-    func processedIfSupported(url: URL, proxy: PodcastProxy, credentials: FeedCredentials?,
-                              userAgent: String) async throws -> PCMRecoveryFactory? {
-        try await unconfiguredProcessed(url: url, proxy: proxy, credentials: credentials, userAgent: userAgent).map(configured)
+    func streamRoute(url: URL, proxy: PodcastProxy, credentials: FeedCredentials?, userAgent: String) async throws -> StreamRoute {
+        if url.isFileURL { return try await processedLocal(file: LocalAudioBytes(url: url), url: url).map { .processed(configured($0)) } ?? .avPlayer }
+        return try await remoteRoute(url: url, proxy: proxy, credentials: credentials, userAgent: userAgent)
     }
 
     func processedIfSupported(document: LocalPlaybackDocument) async throws -> PCMRecoveryFactory? {
         try await unconfiguredProcessed(document: document).map(configured)
     }
-
-    func make(_ source: Source) async throws -> PCMRecoveryFactory { configured(try await unconfiguredMake(source)) }
 
     private func configured(_ factory: PCMRecoveryFactory) -> PCMRecoveryFactory {
         var factory = factory
@@ -50,25 +51,34 @@ import Foundation
         return factory
     }
 
-    private func unconfiguredProcessed(url: URL, proxy: PodcastProxy, credentials: FeedCredentials?,
-                                       userAgent: String) async throws -> PCMRecoveryFactory? {
-        if url.isFileURL { return try await processedLocal(file: LocalAudioBytes(url: url), url: url) }
+    private func remoteRoute(url: URL, proxy: PodcastProxy, credentials: FeedCredentials?,
+                             userAgent: String) async throws -> StreamRoute {
         let result = cacheResult ?? Result { try SharedStreamingCache(directory: cacheDirectory) }
         cacheResult = result
         let cache = try result.get()
         let remote: PCMRemoteInput
         do { remote = try await PCMRemoteInput.open(url: url, proxy: proxy, credentials: credentials, cache: cache, userAgent: userAgent,
                                                     reclaim: reclaim) }
-        catch StreamingAudioTypeError.requiresNativePlaylist { return nil }
-        catch StreamingAudioTypeError.unrecognized { return nil }
-        catch PCMRemoteInput.Failure.unidentified { return nil }
-        if remote.format == .mp3 || (try? NativeAudioSourceTimeline.Format(remote.format)).map({ $0 == .adts || $0 == .flac }) == true {
-            return try PCMRecoveryFactory(remote: remote, url: url, proxy: proxy, credentials: credentials, cache: cache,
-                maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
+        catch StreamingAudioTypeError.requiresNativePlaylist { return .nativePlaylist }
+        catch StreamingAudioTypeError.unrecognized { return .avPlayer }
+        catch PCMRemoteInput.Failure.unidentified { return .avPlayer }
+        let format = try? NativeAudioSourceTimeline.Format(remote.format)
+        if remote.format == .mp3 || format == .adts || format == .flac {
+            return .processed(configured(try PCMRecoveryFactory(remote: remote, url: url, proxy: proxy, credentials: credentials, cache: cache,
+                maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)))
         }
         let source = FFmpegPlaybackSource(remote: remote, url: url, proxy: proxy, credentials: credentials,
             cache: cache, maximumFrames: maximumOutputFrames)
-        return try await processedMedia(source)
+        // A streamed single-AAC MP4 plays through the source its downloaded copy plays through.
+        if format == .mp4 {
+            switch try await Self.mp4Route(metadata: source.prepareMediaMetadata(), timeline: remote.makeReadLease()) {
+            case .native:
+                return .processed(configured(try PCMRecoveryFactory(remote: remote, url: url, proxy: proxy, credentials: credentials, cache: cache,
+                    maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)))
+            case .media(let duration): await source.adoptTimelineDuration(microseconds: duration)
+            }
+        }
+        return .processed(configured(try await processedMedia(source)))
     }
 
     private func unconfiguredProcessed(document: LocalPlaybackDocument) async throws -> PCMRecoveryFactory? {
@@ -84,7 +94,7 @@ import Foundation
         catch StreamingAudioTypeError.native { return nil }
         catch PCMRemoteInput.Failure.unidentified { return nil }
         if identified == .mp3 {
-            return try PCMRecoveryFactory(localMP3Source: NativeMP3PlaybackSource(localURL: url, file: file),
+            return try PCMRecoveryFactory(mp3Source: NativeMP3PlaybackSource(localURL: url, file: file),
                 maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
         }
         let format = try? NativeAudioSourceTimeline.Format(identified)
@@ -97,23 +107,38 @@ import Foundation
             }
         }
         let source = FFmpegPlaybackSource(file: file, maximumFrames: maximumOutputFrames)
-        let metadata = try await source.prepareMediaMetadata()
-        // Native MP4 is retained only for its proven single-AAC-track contract.
-        // Actual video, additional audio choices and fragmented tables use the
-        // generalized source; no selected visual track disappears in an audio route.
-        if format == .mp4, metadata.selectedVideoTrackID == nil,
-           metadata.tracks.filter({ $0.kind == .audio }).count == 1,
-           metadata.tracks.first(where: { $0.kind == .audio })?.codec == "aac" {
-            let timeline: NativeAudioSourceTimeline?
-            do { timeline = try await NativeAudioSourceTimeline.read(input: file.lease(), format: .mp4) }
-            catch is NativeMP4SourceTimeline.Failure { timeline = nil }
-            if timeline?.supportsNativePacketTimeline == true {
+        if format == .mp4 {
+            switch try await Self.mp4Route(metadata: source.prepareMediaMetadata(), timeline: file.lease()) {
+            case .native:
                 return try PCMRecoveryFactory(nativeSource: NativeLocalAudioSource(url: url, maximumFrames: maximumOutputFrames,
                     file: file, format: .mp4), maximumOutputFrames: maximumOutputFrames,
                     maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
+            case .media(let duration): await source.adoptTimelineDuration(microseconds: duration)
             }
         }
         return try await processedMedia(source)
+    }
+
+    /// The generalized source carries Media3's duration when the native timeline has it and FFmpeg's may differ.
+    private enum MP4Route { case native, media(durationMicroseconds: Int64?) }
+
+    /// Native MP4 is retained only for its proven single-AAC-track contract, downloaded or streamed alike.
+    /// Actual video, additional audio choices and fragmented tables use the generalized source; no selected
+    /// visual track disappears in an audio route. So does AAC timed in other media ticks than it decodes to
+    /// (`NativeMP4SourceTimeline.AudioClock`): the generalized source keeps Media3's container timestamps, so its
+    /// positions and seek map, and plays with Media3's duration. An audio track without samples is no playable track.
+    private static func mp4Route(metadata: FFmpegMediaMetadata, timeline input: any MediaByteInput) async throws -> MP4Route {
+        guard metadata.selectedVideoTrackID == nil, metadata.tracks.filter({ $0.kind == .audio }).count == 1,
+              metadata.tracks.first(where: { $0.kind == .audio })?.codec == "aac" else { return .media(durationMicroseconds: nil) }
+        let timeline: NativeAudioSourceTimeline
+        do { timeline = try await NativeAudioSourceTimeline.read(input: input, format: .mp4) }
+        catch is NativeMP4SourceTimeline.Failure { return .media(durationMicroseconds: nil) }
+        guard timeline.supportsNativePacketTimeline else { return .media(durationMicroseconds: nil) }
+        switch timeline.mp4AudioClock {
+        case .empty?: throw PlaybackTrackSelectionError.unsupported
+        case .container?: return .media(durationMicroseconds: timeline.durationMicroseconds)
+        case .decoded?, nil: return .native
+        }
     }
 
     private func processedMedia(_ source: FFmpegPlaybackSource) async throws -> PCMRecoveryFactory {
@@ -132,94 +157,5 @@ import Foundation
         }
         return try PCMRecoveryFactory(mediaSource: source, maximumOutputFrames: maximumOutputFrames,
             maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-    }
-
-    /// Content-based app dispatch. Non-MP3 media keeps the existing native
-    /// engine; successful MP3 identification transfers the same captured input.
-    func mp3IfSupported(url: URL, proxy: PodcastProxy, credentials: FeedCredentials?,
-                        userAgent: String) async throws -> PCMRecoveryFactory? {
-        if url.isFileURL {
-            guard let identified = try await LocalAudioBytes.openIdentified(url: url), identified.format == .mp3 else { return nil }
-            return try PCMRecoveryFactory(localMP3Source: NativeMP3PlaybackSource(localURL: url, file: identified.file),
-                maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-        }
-        let result = cacheResult ?? Result { try SharedStreamingCache(directory: cacheDirectory) }
-        cacheResult = result
-        let cache = try result.get()
-        let input: PCMRemoteInput
-        do { input = try await PCMRemoteInput.open(url: url, proxy: proxy, credentials: credentials, cache: cache, userAgent: userAgent,
-                                                   reclaim: reclaim) }
-        catch StreamingAudioTypeError.requiresNativePlaylist { return nil }
-        catch StreamingAudioTypeError.unrecognized { return nil }
-        catch PCMRemoteInput.Failure.unidentified { return nil }
-        guard input.format == .mp3 else { return nil }
-        return try PCMRecoveryFactory(remote: input, url: url, proxy: proxy, credentials: credentials, cache: cache,
-            maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-    }
-
-    /// Registered files use the same identified bytes for every decoder lease.
-    /// Non-MP3 containers and native parser rejection keep the existing AV route;
-    /// access, cancellation and identity failures are never hidden by fallback.
-    func mp3IfSupported(document: LocalPlaybackDocument) async throws -> PCMRecoveryFactory? {
-        let file = try LocalAudioBytes(document: document)
-        let format: PCMRemoteInput.Format
-        do { format = try await file.identify() }
-        catch StreamingAudioTypeError.unrecognized { return nil }
-        catch StreamingAudioTypeError.native { return nil }
-        catch StreamingAudioTypeError.requiresNativePlaylist { return nil }
-        catch PCMRemoteInput.Failure.unidentified { return nil }
-        guard format == .mp3 else { return nil }
-        return try PCMRecoveryFactory(localMP3Source: NativeMP3PlaybackSource(
-            localURL: URL(string: "antennapod-local://\(UUID().uuidString)/media")!, file: file),
-            maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-    }
-
-    private func unconfiguredMake(_ source: Source) async throws -> PCMRecoveryFactory {
-        try Task.checkCancellation()
-        switch source {
-        case .nativeLocal(let url):
-            return try PCMRecoveryFactory(nativeSourceURL: url, maximumOutputFrames: maximumOutputFrames,
-                maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-        case .local(let url):
-            // Local media must remain usable even if shared-cache initialization fails.
-            if let identified = try await LocalAudioBytes.openIdentified(url: url) {
-                try Task.checkCancellation()
-                if identified.format == .buffered {
-                    return try PCMRecoveryFactory(bufferedFile: identified.file, maximumOutputFrames: maximumOutputFrames,
-                        maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-                }
-                if identified.format == .mp3 {
-                    return try PCMRecoveryFactory(localMP3Source: NativeMP3PlaybackSource(localURL: url, file: identified.file),
-                        maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers,
-                        makeTransport: makeTransport)
-                }
-                if let format = try? NativeAudioSourceTimeline.Format(identified.format) {
-                    let source = try NativeLocalAudioSource(url: url, maximumFrames: maximumOutputFrames,
-                        file: identified.file, format: format)
-                    return try PCMRecoveryFactory(nativeSource: source, maximumOutputFrames: maximumOutputFrames,
-                        maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-                }
-            }
-            return try PCMRecoveryFactory(url: url, maximumOutputFrames: maximumOutputFrames,
-                maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-        case let .remote(url, proxy, credentials):
-            let result = cacheResult ?? Result { try SharedStreamingCache(directory: cacheDirectory) }
-            cacheResult = result
-            let cache = try result.get()
-            let remote = try await PCMRemoteInput.open(url: url, proxy: proxy, credentials: credentials, cache: cache, reclaim: reclaim)
-            try Task.checkCancellation()
-            return try PCMRecoveryFactory(remote: remote, url: url, proxy: proxy, credentials: credentials, cache: cache,
-                maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers,
-                makeTransport: makeTransport)
-        case let .mp3(url, proxy, credentials):
-            // SimpleCache retains initialization failure for its owner lifetime;
-            // the active source doesn't enable IGNORE_CACHE_ON_ERROR.
-            let result = cacheResult ?? Result { try SharedStreamingCache(directory: cacheDirectory) }
-            cacheResult = result
-            let cache = try result.get()
-            return try PCMRecoveryFactory(mp3URL: url, proxy: proxy, credentials: credentials, cache: cache,
-                maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers,
-                makeTransport: makeTransport)
-        }
     }
 }

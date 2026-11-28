@@ -74,37 +74,42 @@ struct IncrementalScreenViewTests {
     func fixture(start: NavigationDestination, queued: Int = 0) async throws -> Fixture {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Incremental-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let store = try FeedLibraryStore(url: folder.appendingPathComponent("library.sqlite"))
-        var feeds: [Int64] = []
-        for (number, count) in [(0, 400), (1, 120), (2, 60)] {
-            feeds.append(try await store.insert(Self.fetched(number, count: count), options: .init(now: Self.now)).id)
-        }
-        // Some state for every list: favorites, history, a queue, downloads.
-        let all = try await store.feeds().flatMap(\.episodes).map(\.id)
-        try await store.setFavorite(episodeIDs: all.enumerated().filter { $0.offset % 17 == 0 }.map(\.element), favorite: true)
-        for id in all.enumerated().filter({ $0.offset % 13 == 0 }).map(\.element) {
-            try await store.updateEpisode(id: id) { $0.userState.lastPlayedHistoryMilliseconds = 1_700_000_000_000 + id * 1_000; $0.userState.playState = .played }
-        }
-        _ = try await store.enqueue(all.enumerated().filter { $0.offset % 23 == 0 }.map(\.element))
-        if queued > 0 {
-            let large = try await store.insert(Self.fetched(3, count: 5_500), options: .init(now: Self.now))
-            feeds.append(large.id)
-            _ = try await store.enqueue(Array(large.episodes.filter { $0.details.media != nil }.map(\.id).prefix(queued)))
-        }
-        // An Inbox: every third episode NEW.
-        for id in all.enumerated().filter({ $0.offset % 3 == 1 }).map(\.element) {
-            try await store.updateEpisode(id: id) { $0.userState.playState = .new }
-        }
-        let navigation = try NavigationPreferenceStore(file: folder.appendingPathComponent("navigation.json"))
-        var value = navigation.value
-        value.defaultPage = "remember"; value.lastPage = start.rawValue
-        try navigation.update(value)
-        let network = DownloadNetworkMonitor(startMonitoring: false)
-        network.update(.init(connected: false, metered: false, cellular: false))
-        let downloads = DownloadCoordinator(store: store, directory: folder.appendingPathComponent("media"), network: network,
-                                            preferences: { DownloadPreferences() })
-        return Fixture(folder: folder, store: store, navigation: navigation, downloads: downloads,
-                       playback: PlaybackCoordinator(store: store, engine: QuietEngine()), feeds: feeds)
+        let store: FeedLibraryStore
+        do { store = try FeedLibraryStore(url: folder.appendingPathComponent("library.sqlite")) }
+        catch { try? FileManager.default.removeItem(at: folder); throw error }
+        // A setup step that throws closes the library as a test's end does (`close(_:removing:)`).
+        do {
+            var feeds: [Int64] = []
+            for (number, count) in [(0, 400), (1, 120), (2, 60)] {
+                feeds.append(try await store.insert(Self.fetched(number, count: count), options: .init(now: Self.now)).id)
+            }
+            // Some state for every list: favorites, history, a queue, downloads.
+            let all = try await store.feeds().flatMap(\.episodes).map(\.id)
+            try await store.setFavorite(episodeIDs: all.enumerated().filter { $0.offset % 17 == 0 }.map(\.element), favorite: true)
+            for id in all.enumerated().filter({ $0.offset % 13 == 0 }).map(\.element) {
+                try await store.updateEpisode(id: id) { $0.userState.lastPlayedHistoryMilliseconds = 1_700_000_000_000 + id * 1_000; $0.userState.playState = .played }
+            }
+            _ = try await store.enqueue(all.enumerated().filter { $0.offset % 23 == 0 }.map(\.element))
+            if queued > 0 {
+                let large = try await store.insert(Self.fetched(3, count: 5_500), options: .init(now: Self.now))
+                feeds.append(large.id)
+                _ = try await store.enqueue(Array(large.episodes.filter { $0.details.media != nil }.map(\.id).prefix(queued)))
+            }
+            // An Inbox: every third episode NEW.
+            for id in all.enumerated().filter({ $0.offset % 3 == 1 }).map(\.element) {
+                try await store.updateEpisode(id: id) { $0.userState.playState = .new }
+            }
+            let navigation = try NavigationPreferenceStore(file: folder.appendingPathComponent("navigation.json"))
+            var value = navigation.value
+            value.defaultPage = "remember"; value.lastPage = start.rawValue
+            try navigation.update(value)
+            let network = DownloadNetworkMonitor(startMonitoring: false)
+            network.update(.init(connected: false, metered: false, cellular: false))
+            let downloads = DownloadCoordinator(store: store, directory: folder.appendingPathComponent("media"), network: network,
+                                                preferences: { DownloadPreferences() })
+            return Fixture(folder: folder, store: store, navigation: navigation, downloads: downloads,
+                           playback: PlaybackCoordinator(store: store, engine: QuietEngine()), feeds: feeds)
+        } catch { await ViewTestLibrary.close(store, removing: folder); throw error }
     }
 
     func controller(_ fixture: Fixture, full: Bool) -> LibraryViewController {
@@ -115,10 +120,13 @@ struct IncrementalScreenViewTests {
         return controller
     }
 
+    /// Closed as the app closes a library: the screens' work ends with playback and downloads, then the screens' readers
+    /// close (a read still running is interrupted and ends), then the writer, and only then do the files go.
     func close(_ fixture: Fixture) async {
         try? await fixture.playback.stop(); await fixture.downloads.stop()
-        try? await fixture.store.close(); try? FileManager.default.removeItem(at: fixture.folder)
+        await ViewTestLibrary.close(fixture.store, removing: fixture.folder)
     }
+
 
     func wait(_ stage: String, _ predicate: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(10)
@@ -195,15 +203,17 @@ struct IncrementalScreenViewTests {
     func run(_ destination: NavigationDestination?, feedPage: Bool = false, rtl: Bool, steps: Int, seed: UInt64) async throws {
         var fixture = try await fixture(start: destination ?? .home)
         var random = ViewTestRandom(state: seed)
-        weak var patchedScreen: LibraryViewController?, freshScreen: LibraryViewController?
-        // Everything is closed, and both screens freed, before the next test starts (no work left behind).
+        // Both screens freed, then everything closed, before the next test starts (no work left behind), on every way out.
         do {
-            let patched = controller(fixture, full: false), fresh = controller(fixture, full: true)
-            patchedScreen = patched; freshScreen = fresh
-            try await compare(patched, fresh, &fixture, &random, destination: destination, feedPage: feedPage, rtl: rtl, steps: steps)
+            weak var patchedScreen: LibraryViewController?, freshScreen: LibraryViewController?
+            do { // The screens' scope: they are freed when it ends.
+                let patched = controller(fixture, full: false), fresh = controller(fixture, full: true)
+                patchedScreen = patched; freshScreen = fresh
+                try await compare(patched, fresh, &fixture, &random, destination: destination, feedPage: feedPage, rtl: rtl, steps: steps)
+            }
+            try await wait("the screens are freed") { patchedScreen == nil && freshScreen == nil }
         } catch { await close(fixture); throw error }
         await close(fixture)
-        try await wait("the screens are freed") { patchedScreen == nil && freshScreen == nil }
     }
 
     func compare(_ patched: LibraryViewController, _ fresh: LibraryViewController, _ fixture: inout Fixture, _ random: inout ViewTestRandom,
@@ -242,7 +252,8 @@ struct IncrementalScreenViewTests {
                 let queuedBefore = patched.mirror.queuedIDs
                 let headersBefore = patched.displayedEpisodeValues.mapValues { RowPaint.Header($0.feed) }
                 let anchor = patched.episodeList.map { patched.captureItemAnchor($0) }
-                let visible = patched.episodeList?.views.keys.map { $0 } ?? []
+                // In ID order: a dictionary's order differs from one run to the next, and the walk must be the seed's.
+                let visible = patched.episodeList?.views.keys.sorted() ?? []
                 patched.episodeList?.metrics = .init()
                 try await perform(step, &fixture, random: &random, visible: visible)
                 await patched.reloadLibrary()?.value
@@ -304,7 +315,8 @@ struct IncrementalScreenViewTests {
 
     /// Each mutation of the patch is caught by the comparison with a fresh open: a reading position not kept, every
     /// built row built again, a full render on a routine change.
-    @Test(arguments: [ScreenPatchFault.readingPositionNotKept, .everyRowRebuilt, .renderEveryPatch])
+    // An oracle witness: in the full set only (`TestSeeds.full`, FULL), as the host suites' witnesses are.
+    @Test(.enabled(if: TestSeeds.full), arguments: [ScreenPatchFault.readingPositionNotKept, .everyRowRebuilt, .renderEveryPatch])
     func patchMutationsAreCaught(fault: ScreenPatchFault) async throws {
         screenPatchFaults = [fault]
         defer { screenPatchFaults = [] }
@@ -319,95 +331,111 @@ struct IncrementalScreenViewTests {
     /// each step the patched screen equals one reading the whole library, and no row of a removed podcast shows.
     @Test func aPodcastRemovedWhileHeldLeavesThePatchedListAsAFullReadShowsIt() async throws { try await heldDetach() }
 
-    /// Its mutation: a podcast that left the lists patched as a header change only keeps its rows on screen.
-    @Test func aHeldRemovalPatchedAsAHeaderChangeIsCaught() async {
+    /// Its mutation: a podcast that left the lists patched as a header change only keeps its rows on screen. Only a screen
+    /// check after the removal counts as catching it; any other issue (a setup error) fails the test.
+    // An oracle witness: in the full set only (`TestSeeds.full`, FULL), as the host suites' witnesses are.
+    @Test(.enabled(if: TestSeeds.full)) func aHeldRemovalPatchedAsAHeaderChangeIsCaught() async throws {
         screenModelFaults = [.feedResetIgnored]
         defer { screenModelFaults = [] }
-        await withKnownIssue("a feed reset ignored is caught") { try await heldDetach() }
+        try await withKnownIssue("a feed reset ignored is caught") { try await heldDetach() } matching: { issue in
+            guard case .expectationFailed = issue.kind else { return false }
+            return issue.comments.contains { comment in
+                ["removed while held:", "subscribed again while held:", "released:", "the podcast subscribed again shows in a feed of its own"]
+                    .contains { comment.rawValue.hasPrefix($0) }
+            }
+        }
     }
 
     func heldDetach() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("IncrementalHeld-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let store = try FeedLibraryStore(url: folder.appendingPathComponent("library.sqlite"))
         let namespace = ContractIdentity.randomUUID()
-        try await store.initializeServerLibrary(ServerLibraryIdentity(libraryID: ContractIdentity.randomUUID(), serverURL: "http://127.0.0.1:1",
-            serverID: nil, accountID: ContractIdentity.randomUUID(), namespace: namespace, username: nil,
-            installID: ContractIdentity.randomUUID(), deviceMarker: nil))
-        // Two podcasts the server knows.
-        var registered: [(feed: Int64, podcast: String, generation: String)] = []
-        for number in 0..<2 {
-            let feed = try await store.insert(Self.fetched(10 + number, count: 30), options: .init(now: Self.now))
-            let creating = try #require(try await store.registrationOpForViewTests(feedID: feed.id))
-            let podcast = try ContractIdentity.podcastID(namespace: namespace, creatingOpID: creating)
-            let generation = try ContractIdentity.generationID(namespace: namespace, podcastID: podcast, creatingOpID: creating)
-            try await store.resolveRegistration(opID: creating, .init(podcastID: podcast, generationID: generation, mode: "created", decisionID: nil))
-            registered.append((feed.id, podcast, generation))
-        }
-        try await store.retireFactsForViewTests()
-        let log = ContractIdentity.randomUUID()
-        var seq: Int64 = 0
-        func apply(_ records: [ServerRecord]) async throws {
-            seq += 1
-            let cursor = try SyncCursor(logID: log, epoch: 1, seq: seq, digest: ContractIdentity.sha256Hex(Array("\(log)\(seq)".utf8)))
-            _ = try await store.applyServerUnit(ServerUnitInput(commit: ServerCommit(epoch: 1, seq: seq, records: records), cursor: cursor,
-                                                                watermark: nil, now: 1_760_000_000_000), history: nil, maxWork: nil)
-        }
-        try await store.setCursorForViewTests(try SyncCursor(logID: log, epoch: 1, seq: 0, digest: String(repeating: "0", count: 64)))
-        let navigation = try NavigationPreferenceStore(file: folder.appendingPathComponent("navigation.json"))
-        var value = navigation.value; value.defaultPage = "remember"; value.lastPage = NavigationDestination.episodes.rawValue
-        try navigation.update(value)
-        weak var patchedScreen: LibraryViewController?, freshScreen: LibraryViewController?
+        let store: FeedLibraryStore
         do {
-            let patched = LibraryViewController(library: store, startupError: nil, downloads: nil, playback: nil, timeDisplayPreferences: nil,
-                navigationPreferences: navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
-            let fresh = LibraryViewController(library: store, startupError: nil, downloads: nil, playback: nil, timeDisplayPreferences: nil,
-                navigationPreferences: navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
-            fresh.useFullReadsForTesting()
-            patchedScreen = patched; freshScreen = fresh
-            try await withViewTestWindow { host, _ in
-                for controller in [fresh, patched] {
-                    host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
-                    controller.view.frame = host.view.bounds
-                    controller.view.layoutIfNeeded()
-                }
-                defer { for controller in [patched, fresh] { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() } }
-                for controller in [patched, fresh] { await controller.reloadLibrary()?.value; controller.view.layoutIfNeeded() }
-                @MainActor func compare(_ label: String, removed: Int64?) async throws {
-                    await patched.reloadLibrary()?.value
-                    await fresh.reloadLibrary()?.value
-                    patched.view.layoutIfNeeded(); fresh.view.layoutIfNeeded()
-                    #expect(shown(patched).ids == shown(fresh).ids, "\(label): rows")
-                    #expect(shown(patched).frames == shown(fresh).frames, "\(label): frames")
-                    #expect(shown(patched).badge == shown(fresh).badge, "\(label): Inbox badge")
-                    if let removed {
-                        #expect(patched.feeds.allSatisfy { $0.id != removed }, "\(label): the removed podcast is in no list")
-                        #expect(patched.displayedEpisodeValues.values.allSatisfy { $0.feed.id != removed }, "\(label): no row of it shows")
-                    }
-                }
-                try await compare("open", removed: nil)
-                // The player holds an episode of the first podcast; the server removes the podcast.
-                let held = try #require(try await store.feed(id: registered[0].feed)?.episodes.first { $0.details.media != nil }).id
-                _ = try await store.beginPlayback(episodeID: held)
-                try await apply([ServerRecord(entity: "podcast", id: registered[0].podcast, fieldGroup: "subscription",
-                                              value: ["state": "removed", "generation_id": .string(registered[0].generation)])])
-                try await compare("removed while held", removed: registered[0].feed)
-                // Subscribed again: a fresh subscription in a feed of its own.
-                let next = try ContractIdentity.generationID(namespace: namespace, podcastID: registered[0].podcast, creatingOpID: ContractIdentity.randomUUID())
-                try await apply([ServerRecord(entity: "podcast", id: registered[0].podcast, fieldGroup: "subscription",
-                                              value: ["state": "subscribed", "generation_id": .string(next)])])
-                try await compare("subscribed again while held", removed: registered[0].feed)
-                #expect(patched.feeds.count == 2 && patched.feeds.contains { $0.id != registered[0].feed && $0.id != registered[1].feed },
-                        "the podcast subscribed again shows in a feed of its own")
-                // The player leaves the episode: the release deletes the detached rows.
-                try await store.resetPlaybackPosition(episodeID: held)
-                _ = try await store.releaseServerPins()
-                try await compare("released", removed: registered[0].feed)
-                #expect(try await store.episode(id: held) == nil, "the held row is gone after the release")
+            try FeedLibraryStore.initializeServerLibrary(at: folder.appendingPathComponent("library.sqlite"), ServerLibraryIdentity(
+                libraryID: ContractIdentity.randomUUID(), serverURL: "http://127.0.0.1:1", serverID: nil, accountID: ContractIdentity.randomUUID(),
+                namespace: namespace, username: nil, installID: ContractIdentity.randomUUID(), deviceMarker: nil))
+            store = try FeedLibraryStore(url: folder.appendingPathComponent("library.sqlite"))
+        } catch { try? FileManager.default.removeItem(at: folder); throw error }
+        // The whole time the library is open, setup and the screens' release included: any throw closes it (readers,
+        // writer, then the files) before it leaves.
+        do {
+            // Two podcasts the server knows.
+            var registered: [(feed: Int64, podcast: String, generation: String)] = []
+            for number in 0..<2 {
+                let feed = try await store.insert(await Self.fetched(10 + number, count: 30).asFetched(by: store), options: .init(now: Self.now))
+                let creating = try #require(try await store.registrationOpForViewTests(feedID: feed.id))
+                let podcast = try ContractIdentity.podcastID(namespace: namespace, creatingOpID: creating)
+                let generation = try ContractIdentity.generationID(namespace: namespace, podcastID: podcast, creatingOpID: creating)
+                try await store.resolveRegistration(opID: creating, .init(podcastID: podcast, generationID: generation, mode: "created", decisionID: nil))
+                registered.append((feed.id, podcast, generation))
             }
-        } catch { try? await store.close(); try? FileManager.default.removeItem(at: folder); throw error }
-        try await store.close(); try? FileManager.default.removeItem(at: folder)
-        try await wait("the screens are freed") { patchedScreen == nil && freshScreen == nil }
+            try await store.retireFactsForViewTests()
+            let log = ContractIdentity.randomUUID()
+            var seq: Int64 = 0
+            func apply(_ records: [ServerRecord]) async throws {
+                seq += 1
+                let cursor = try SyncCursor(logID: log, epoch: 1, seq: seq, digest: ContractIdentity.sha256Hex(Array("\(log)\(seq)".utf8)))
+                _ = try await store.applyServerUnit(ServerUnitInput(commit: ServerCommit(epoch: 1, seq: seq, records: records), cursor: cursor,
+                                                                    watermark: nil, now: 1_760_000_000_000), history: nil, maxWork: nil)
+            }
+            try await store.setCursorForViewTests(try SyncCursor(logID: log, epoch: 1, seq: 0, digest: String(repeating: "0", count: 64)))
+            let navigation = try NavigationPreferenceStore(file: folder.appendingPathComponent("navigation.json"))
+            var value = navigation.value; value.defaultPage = "remember"; value.lastPage = NavigationDestination.episodes.rawValue
+            try navigation.update(value)
+            weak var patchedScreen: LibraryViewController?, freshScreen: LibraryViewController?
+            do { // The screens' scope: they are freed when it ends.
+                let patched = LibraryViewController(library: store, startupError: nil, downloads: nil, playback: nil, timeDisplayPreferences: nil,
+                    navigationPreferences: navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
+                let fresh = LibraryViewController(library: store, startupError: nil, downloads: nil, playback: nil, timeDisplayPreferences: nil,
+                    navigationPreferences: navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
+                fresh.useFullReadsForTesting()
+                patchedScreen = patched; freshScreen = fresh
+                try await withViewTestWindow { host, _ in
+                    for controller in [fresh, patched] {
+                        host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
+                        controller.view.frame = host.view.bounds
+                        controller.view.layoutIfNeeded()
+                    }
+                    defer { for controller in [patched, fresh] { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() } }
+                    for controller in [patched, fresh] { await controller.reloadLibrary()?.value; controller.view.layoutIfNeeded() }
+                    @MainActor func compare(_ label: String, removed: Int64?) async throws {
+                        await patched.reloadLibrary()?.value
+                        await fresh.reloadLibrary()?.value
+                        patched.view.layoutIfNeeded(); fresh.view.layoutIfNeeded()
+                        #expect(shown(patched).ids == shown(fresh).ids, "\(label): rows")
+                        #expect(shown(patched).frames == shown(fresh).frames, "\(label): frames")
+                        #expect(shown(patched).badge == shown(fresh).badge, "\(label): Inbox badge")
+                        if let removed {
+                            #expect(patched.feeds.allSatisfy { $0.id != removed }, "\(label): the removed podcast is in no list")
+                            #expect(patched.displayedEpisodeValues.values.allSatisfy { $0.feed.id != removed }, "\(label): no row of it shows")
+                        }
+                    }
+                    try await compare("open", removed: nil)
+                    // The player holds an episode of the first podcast; the server removes the podcast.
+                    let held = try #require(try await store.feed(id: registered[0].feed)?.episodes.first { $0.details.media != nil }).id
+                    _ = try await store.beginPlayback(episodeID: held)
+                    try await apply([ServerRecord(entity: "podcast", id: registered[0].podcast, fieldGroup: "subscription",
+                                                  value: ["state": "removed", "generation_id": .string(registered[0].generation)])])
+                    try await compare("removed while held", removed: registered[0].feed)
+                    // Subscribed again: a fresh subscription in a feed of its own.
+                    let next = try ContractIdentity.generationID(namespace: namespace, podcastID: registered[0].podcast, creatingOpID: ContractIdentity.randomUUID())
+                    try await apply([ServerRecord(entity: "podcast", id: registered[0].podcast, fieldGroup: "subscription",
+                                                  value: ["state": "subscribed", "generation_id": .string(next)])])
+                    try await compare("subscribed again while held", removed: registered[0].feed)
+                    #expect(patched.feeds.count == 2 && patched.feeds.contains { $0.id != registered[0].feed && $0.id != registered[1].feed },
+                            "the podcast subscribed again shows in a feed of its own")
+                    // The player leaves the episode: the release deletes the detached rows.
+                    try await store.resetPlaybackPosition(episodeID: held)
+                    _ = try await store.releaseServerPins()
+                    try await compare("released", removed: registered[0].feed)
+                    #expect(try await store.episode(id: held) == nil, "the held row is gone after the release")
+                }
+            }
+            // The screens' work is over once they are freed; then the library closes.
+            try await wait("the screens are freed") { patchedScreen == nil && freshScreen == nil }
+        } catch { await ViewTestLibrary.close(store, removing: folder); throw error }
+        await ViewTestLibrary.close(store, removing: folder)
     }
 
     // MARK: - Rows painted from what they show
@@ -416,23 +444,25 @@ struct IncrementalScreenViewTests {
     func mounted(_ destination: NavigationDestination, queued: Int = 0,
                  _ body: @MainActor (LibraryViewController, LibraryViewController, Fixture) async throws -> Void) async throws {
         let fixture = try await fixture(start: destination, queued: queued)
-        weak var patchedScreen: LibraryViewController?, freshScreen: LibraryViewController?
         do {
-            let patched = controller(fixture, full: false), fresh = controller(fixture, full: true)
-            patchedScreen = patched; freshScreen = fresh
-            try await withViewTestWindow { host, _ in
-                for controller in [fresh, patched] {
-                    host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
-                    controller.view.frame = host.view.bounds
-                    controller.view.layoutIfNeeded()
+            weak var patchedScreen: LibraryViewController?, freshScreen: LibraryViewController?
+            do { // The screens' scope: they are freed when it ends.
+                let patched = controller(fixture, full: false), fresh = controller(fixture, full: true)
+                patchedScreen = patched; freshScreen = fresh
+                try await withViewTestWindow { host, _ in
+                    for controller in [fresh, patched] {
+                        host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
+                        controller.view.frame = host.view.bounds
+                        controller.view.layoutIfNeeded()
+                    }
+                    defer { for controller in [patched, fresh] { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() } }
+                    for controller in [patched, fresh] { await controller.reloadLibrary()?.value; controller.view.layoutIfNeeded() }
+                    try await body(patched, fresh, fixture)
                 }
-                defer { for controller in [patched, fresh] { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() } }
-                for controller in [patched, fresh] { await controller.reloadLibrary()?.value; controller.view.layoutIfNeeded() }
-                try await body(patched, fresh, fixture)
             }
+            try await wait("the screens are freed") { patchedScreen == nil && freshScreen == nil }
         } catch { await close(fixture); throw error }
         await close(fixture)
-        try await wait("the screens are freed") { patchedScreen == nil && freshScreen == nil }
     }
 
     /// The episode control VoiceOver reads for row `id` (label and value), from the row on screen.
@@ -596,7 +626,8 @@ struct IncrementalScreenViewTests {
 
     /// The oracle fails when a queue change does not repaint rows or a row is repainted only when its model is replaced
     /// (the mutations `queueRepaintSkipped` and `paintedStateIgnored`).
-    @Test func theOracleCatchesStaleRows() async {
+    // An oracle witness: in the full set only (`TestSeeds.full`, FULL), as the host suites' witnesses are.
+    @Test(.enabled(if: TestSeeds.full)) func theOracleCatchesStaleRows() async {
         screenPatchFaults = [.queueRepaintSkipped]
         await withKnownIssue("a queue change that does not repaint is caught") { try await run(.episodes, rtl: false, steps: 40, seed: 0xD2A4) }
         screenPatchFaults = [.paintedStateIgnored]
@@ -927,8 +958,8 @@ extension IncrementalScreenViewTests {
                 try #require(!preferences.value.locked)
                 #expect(misfits().isEmpty, "unlocked again, every row fits its title")
             }
-            try await store.close()
-        } catch { try? await store.close(); throw error }
+            await ViewTestLibrary.close(store, removing: nil)
+        } catch { await ViewTestLibrary.close(store, removing: nil); throw error }
     }
 
     /// Move to bottom from a Queue row's menu moves that episode although sync added another episode to the queue while
@@ -1154,23 +1185,25 @@ extension IncrementalScreenViewTests {
         let fixture = try await fixture(start: .queue)
         let engine = ScriptedEngine()
         let playback = PlaybackCoordinator(store: fixture.store, engine: engine)
-        weak var screen: LibraryViewController?
         do {
-            let controller = LibraryViewController(library: fixture.store, startupError: nil, downloads: fixture.downloads, playback: playback,
-                timeDisplayPreferences: try TimeDisplayPreferenceStore(file: fixture.folder.appendingPathComponent("time.json")),
-                navigationPreferences: fixture.navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
-            screen = controller
-            try await withViewTestWindow { host, _ in
-                host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
-                controller.view.frame = host.view.bounds
-                defer { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
-                await controller.reloadLibrary()?.value; controller.view.layoutIfNeeded()
-                try await body(controller, playback, engine, fixture)
+            weak var screen: LibraryViewController?
+            do { // The screen's scope: it is freed when it ends.
+                let controller = LibraryViewController(library: fixture.store, startupError: nil, downloads: fixture.downloads, playback: playback,
+                    timeDisplayPreferences: try TimeDisplayPreferenceStore(file: fixture.folder.appendingPathComponent("time.json")),
+                    navigationPreferences: fixture.navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
+                screen = controller
+                try await withViewTestWindow { host, _ in
+                    host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
+                    controller.view.frame = host.view.bounds
+                    defer { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
+                    await controller.reloadLibrary()?.value; controller.view.layoutIfNeeded()
+                    try await body(controller, playback, engine, fixture)
+                }
             }
+            try? await playback.stop()
+            try await wait("the screen is freed") { screen == nil }
         } catch { try? await playback.stop(); await close(fixture); throw error }
-        try? await playback.stop()
         await close(fixture)
-        try await wait("the screen is freed") { screen == nil }
     }
 
     /// An action the model holds before its patch, with the player's live position ahead of the stored one (a Played

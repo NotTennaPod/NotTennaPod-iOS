@@ -18,6 +18,7 @@ public final class GpodderAuthenticationFlow {
 
     private let accounts: SynchronizationAccounts
     private let deviceModel: String
+    private let text: SynchronizationAuthenticationText
     private var epoch: UUID?
     private var password = ""
     private var client: SynchronizationHTTPClient?
@@ -25,8 +26,8 @@ public final class GpodderAuthenticationFlow {
     private var operationID: UUID?
     private var cancelled = false
 
-    public init(accounts: SynchronizationAccounts, deviceModel: String) {
-        self.accounts = accounts; self.deviceModel = deviceModel
+    public init(accounts: SynchronizationAccounts, deviceModel: String, text: SynchronizationAuthenticationText) {
+        self.accounts = accounts; self.deviceModel = deviceModel; self.text = text
     }
 
     public func proceed(host: String) async {
@@ -43,7 +44,7 @@ public final class GpodderAuthenticationFlow {
         guard stage == .credentials, !busy, !cancelled else { return }
         // This is the release's explicit blacklist, not a stricter inferred grammar.
         if username.contains(where: { "!@#$%&*()+=|<>?{}[]~".contains($0) }) {
-            error = "Usernames may only contain letters, digits, hyphens and underscores."
+            error = text.usernameCharacters
             onChange?(); return
         }
         await perform {
@@ -53,7 +54,7 @@ public final class GpodderAuthenticationFlow {
             let devices = try await client.devices()
             try await self.requireCurrentEpoch()
             self.client = client; self.username = username; self.password = password; self.devices = devices
-            let base = "NotTennaPod on " + self.deviceModel
+            let base = String(format: self.text.deviceName, self.deviceModel)
             var name = base, number = 1
             while self.containsDevice(name: name) { name = base + " (\(number))"; number += 1 }
             self.suggestedDeviceName = name; self.stage = .devices
@@ -128,26 +129,6 @@ public final class GpodderAuthenticationFlow {
     }
 
     private func message(for error: any Error) -> String {
-        // Never display arbitrary transport/server descriptions: they can embed
-        // credential-bearing requests or echo submitted secrets.
-        if error is CancellationError { return "Synchronization failed" }
-        if let error = error as? SynchronizationError {
-            switch error {
-            case .invalidHost: return URLError(.badURL).localizedDescription
-            case .authentication: return "Wrong username or password"
-            case .httpStatus(let status):
-                let address = host.contains("://") ? host : "https://" + host
-                let baseHost = URLComponents(string: address)?.host ?? "invalid-hostname"
-                if status >= 500 { return "\(baseHost) is currently unavailable (code \(status))" }
-                // URLSession exposes the status code, not HTTP/1's optional wire
-                // reason phrase. Preserve the application's template and supply
-                // the native transport's localized status description.
-                return "Unable to connect to \(baseHost) (code \(status): \(HTTPURLResponse.localizedString(forStatusCode: status)))"
-            case .invalidResponse: return URLError(.cannotParseResponse).localizedDescription
-            default: break
-            }
-        }
-        if let error = error as? URLError { return URLError(error.code).localizedDescription }
-        return URLError(.unknown).localizedDescription
+        SynchronizationErrorMessage.text(for: error, backend: .gpodder, host: host, context: .login) ?? text.failed
     }
 }

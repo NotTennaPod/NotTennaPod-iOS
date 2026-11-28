@@ -31,6 +31,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 from xml.sax.saxutils import escape as xml_escape
 
+from fixture_range import byte_span, range_spec
+
 
 HOST = "127.0.0.1"
 PORT = 18813
@@ -511,29 +513,14 @@ class Handler(BaseHTTPRequestHandler):
         if not header:
             self._bytes(200, data, "audio/mpeg", send_body=send_body, extra={"Accept-Ranges": "bytes"})
             return
-        if not header.startswith("bytes=") or "," in header:
+        # The range is not trimmed: a space is part of a number, and refused. One without a hyphen is refused.
+        spec = range_spec(header)
+        first, separator, last = (spec or "").partition("-")
+        span = byte_span(first, last, len(data)) if spec is not None and separator else None
+        if span is None:
             self._range_not_satisfiable(len(data))
             return
-        start_text, separator, end_text = header[6:].partition("-")
-        if not separator:
-            self._range_not_satisfiable(len(data))
-            return
-        try:
-            if start_text:
-                start = int(start_text)
-                end = int(end_text) if end_text else len(data) - 1
-            else:
-                suffix = int(end_text)
-                if suffix <= 0:
-                    raise ValueError
-                start, end = max(0, len(data) - suffix), len(data) - 1
-        except ValueError:
-            self._range_not_satisfiable(len(data))
-            return
-        if start < 0 or start >= len(data) or end < start:
-            self._range_not_satisfiable(len(data))
-            return
-        end = min(end, len(data) - 1)
+        start, end = span
         body = data[start : end + 1]
         self._bytes(206, body, "audio/mpeg", send_body=send_body, extra={
             "Accept-Ranges": "bytes",

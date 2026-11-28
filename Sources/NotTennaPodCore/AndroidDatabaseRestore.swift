@@ -19,8 +19,6 @@ public enum AndroidDatabaseRestore {
         public var feedSilence: [Int64: PlaybackSilencePreference]
         /// Oldest first.
         public var downloadLog: [ImportedDownloadLog]
-        /// Rows Android would never show (orphans, duplicates) or values it cannot read, by reason.
-        public var skipped: [String: Int]
         public var sourceVersion: Int64
     }
 
@@ -118,9 +116,8 @@ public enum AndroidDatabaseRestore {
 
     // MARK: - Mapping
 
+    /// Rows Android never shows (orphans, duplicates) and values it cannot read are left out, as Android leaves them.
     private static func map(_ db: BackupSQLite) throws -> Library {
-        var skipped: [String: Int] = [:]
-        func skip(_ reason: String) { skipped[reason, default: 0] += 1 }
         var feeds: [LibraryFeed] = [], credentials: [Int64: FeedCredentials] = [:]
         var speeds: [Int64: Float] = [:], silence: [Int64: PlaybackSilencePreference] = [:]
         var feedIndex: [Int64: Int] = [:]
@@ -149,12 +146,11 @@ public enum AndroidDatabaseRestore {
             if let code = row.string("sort_order"), !code.isEmpty {
                 // Unknown or inter-feed codes throw in SortOrder.fromCodeString (default order).
                 if let value = Int(code), FeedEpisodeSortOrder(rawValue: value) != nil { feed.episodeSortOrderCode = value }
-                else { skip("Feeds.sort_order unsupported") }
             }
             // FeedPreferences.AutoDeleteAction.fromCode: unknown → NEVER.
             feed.autoDelete = FeedAutoDelete(rawValue: Int(row.int("auto_delete_action"))) ?? .never
+            // An unknown code throws in VolumeAdaptionSetting.fromInteger: the default stays.
             if let volume = FeedVolumeAdaptation(rawValue: Int(row.int("feed_volume_adaption"))) { feed.volumeAdaptation = volume }
-            else { skip("Feeds.feed_volume_adaption unsupported") }
             if let tags = row.string("tags"), !tags.isEmpty {
                 // FeedPreferencesCursor: String.split drops trailing empty strings.
                 var parts = tags.components(separatedBy: "\u{1E}")
@@ -162,12 +158,12 @@ public enum AndroidDatabaseRestore {
                 feed.tags = parts
             }
             feed.skipPreferences = .init(introSeconds: row.int("feed_skip_intro"), endingSeconds: row.int("feed_skip_ending"))
+            // None of the three states: Feed.STATE_SUBSCRIBED stays.
             if let state = FeedSubscriptionState(rawValue: Int(row.int("state"))) { feed.subscriptionState = state }
-            else { skip("Feeds.state unsupported") }
             feed.newEpisodesAction = NewEpisodesAction(storedValue: Int(row.int("new_episodes_action")))
             let speed = row.double("feed_playback_speed")
+            // -1 (and a value no player can use) is the global speed.
             if speed > 0, speed.isFinite { speeds[id] = Float(speed) }
-            else if speed != -1 { skip("Feeds.feed_playback_speed unsupported") }
             // FeedPreferences.SkipSilence.fromCode: unknown → GLOBAL (absent).
             let skipSilence = PlaybackSilencePreference(rawValue: Int(row.int("feed_skip_silence"))) ?? .global
             if skipSilence != .global { silence[id] = skipSilence }
@@ -183,7 +179,7 @@ public enum AndroidDatabaseRestore {
         for row in try db.named("SELECT * FROM FeedMedia ORDER BY id") {
             let item = row.long("feeditem")
             mediaOwner[row.long("id")] = item
-            if media[item] == nil { media[item] = row } else { skip("FeedMedia duplicate for item") }
+            if media[item] == nil { media[item] = row }
         }
         var chapters: [Int64: [ParsedChapter]] = [:]
         for row in try db.named("SELECT * FROM SimpleChapters ORDER BY id") {
@@ -194,8 +190,8 @@ public enum AndroidDatabaseRestore {
         var episodeFeed: [Int64: Int64] = [:]
         for row in try db.named("SELECT * FROM FeedItems ORDER BY id") {
             let id = row.long("id"), feedID = row.long("feed")
-            guard let index = feedIndex[feedID] else { skip("FeedItems without feed"); continue }
-            guard id > 0 else { skip("FeedItems invalid id"); continue }
+            guard let index = feedIndex[feedID] else { continue }  // An item without its feed.
+            guard id > 0 else { continue }
             var details = ParsedEpisode()
             details.identifier = row.string("item_identifier"); details.title = row.string("title")
             details.description = row.string("description"); details.link = row.string("link")
@@ -204,9 +200,10 @@ public enum AndroidDatabaseRestore {
             details.chapterURL = row.string("podcastindex_chapter_url")
             details.socialInteractionURL = row.string("social_interact_url")
             if let url = row.string("podcastindex_transcript_url") {
+                // An unsupported type is TranscriptType NONE.
                 if let format = FeedTranscript.Format(mimeType: row.string("podcastindex_transcript_type") ?? "") {
                     details.transcript = FeedTranscript(format: format, url: url)
-                } else { skip("FeedItems transcript type unsupported") }
+                }
             }
             let hasChapters = row.int("has_simple_chapters") > 0
             if hasChapters { details.chapters = chapters[id] ?? [] }
@@ -224,8 +221,8 @@ public enum AndroidDatabaseRestore {
                 state.lastPlayedTimeMilliseconds = media.long("last_played_time")
                 let completion = media.long("playback_completion_date")
                 state.lastPlayedHistoryMilliseconds = completion > 0 ? completion : nil
-                // Android file paths never exist on iOS → Android's own repaired state.
-                if media.long("downloaded") > 0 { skip("FeedMedia downloaded on Android (imported as not downloaded)") }
+                // A file downloaded on Android imports as not downloaded: Android paths never exist on iOS (Android's own
+                // repaired state).
             }
             episodeFeed[id] = feedID
             feeds[index].episodes.append(LibraryEpisode(id: id, details: details, userState: state, hasStoredChapters: hasChapters))
@@ -234,8 +231,8 @@ public enum AndroidDatabaseRestore {
         var queue: [Int64] = [], queued = Set<Int64>()
         for row in try db.named("SELECT feeditem FROM Queue ORDER BY id") {
             let item = row.long("feeditem")
-            guard episodeFeed[item] != nil else { skip("Queue without item"); continue }
-            guard queued.insert(item).inserted else { skip("Queue duplicate"); continue }
+            guard episodeFeed[item] != nil else { continue }  // A row naming no kept item (INNER JOIN).
+            guard queued.insert(item).inserted else { continue }  // An item queued twice counts once, where it came first.
             queue.append(item)
         }
 
@@ -244,7 +241,7 @@ public enum AndroidDatabaseRestore {
             let type = row.int("feedfile_type"), reason = row.int("reason"), file = row.long("feedfile")
             // Pre-1.7 type 1 (FeedImage) rows stay: Android lists them without a type label.
             // DownloadError.fromCode throws on unknown codes.
-            guard (0...22).contains(reason) else { skip("DownloadLog reason unsupported"); continue }
+            guard (0...22).contains(reason) else { continue }
             let episodeID = type == 2 ? mediaOwner[file].flatMap { episodeFeed[$0] != nil ? $0 : nil } : nil
             let feedID = type == 0 ? (feedIndex[file] != nil ? file : nil) : episodeID.flatMap { episodeFeed[$0] }
             log.append(.init(feedfile: type == 2 ? (episodeID ?? file) : file, type: type, reason: reason,
@@ -254,7 +251,7 @@ public enum AndroidDatabaseRestore {
                              completionMissing: row.isNull("completion_date") ? true : nil))
         }
         return Library(feeds: feeds, queue: queue, credentials: credentials, feedSpeeds: speeds, feedSilence: silence,
-                       downloadLog: log, skipped: skipped, sourceVersion: 0)
+                       downloadLog: log, sourceVersion: 0)
     }
 
     /// `FeedFunding.extractPaymentLinks` (model/FeedFunding.java:49–78).

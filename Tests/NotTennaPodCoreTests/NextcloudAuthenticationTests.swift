@@ -147,7 +147,7 @@ struct NextcloudAuthenticationFlowTests {
             let before = try await store.synchronizationState(), queue = try await store.synchronizationQueue()
             #expect(queue.count == 1)
             var browsers: [URL] = []
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { browsers.append($0); return true })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { browsers.append($0); return true })
             let work = Task { await flow.start(host: "entered.example.test/subfolder") }
             await transport.waitUntilSuspended()
             #expect(flow.busy && flow.error == nil && flow.connectedEpoch == nil)
@@ -189,7 +189,7 @@ struct NextcloudAuthenticationFlowTests {
             let old = originalAccount(); try await accounts.connect(old, password: "old", fullSync: false)
             let before = try await store.synchronizationState()
             var opened = 0
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in opened += 1; return true })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in opened += 1; return true })
             await flow.start(host: "cloud.test")
             #expect(flow.error == "Return code 503" && !flow.busy && flow.pendingSession == nil && opened == 0)
             #expect(try await store.synchronizationState() == before && vault.values == [old.credentialID: "old"])
@@ -205,7 +205,7 @@ struct NextcloudAuthenticationFlowTests {
             let old = originalAccount(); try await accounts.connect(old, password: "old", fullSync: true)
             let before = try await store.synchronizationState()
             var opened = 0
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in opened += 1; return true })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in opened += 1; return true })
             let work = Task { await flow.start(host: "cloud.test") }
             await transport.waitUntilSuspended()
             flow.cancel()
@@ -223,7 +223,7 @@ struct NextcloudAuthenticationFlowTests {
         let transport = NextcloudTestTransport([.json(nextcloudStartJSON), .json(nextcloudCredentialsJSON)], suspendAt: suspendAt)
         try await fixture(transport) { store, _, vault, accounts in
             var opened = 0
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in opened += 1; return true })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in opened += 1; return true })
             let work = Task { await flow.start(host: "cloud.test") }
             await transport.waitUntilSuspended()
             let replacement = originalAccount(); try await accounts.connect(replacement, password: "new-selection", fullSync: true)
@@ -239,7 +239,7 @@ struct NextcloudAuthenticationFlowTests {
         let transport = NextcloudTestTransport([.json(nextcloudStartJSON), .json(nextcloudCredentialsJSON), .json(nextcloudCredentialsJSON)], suspendAt: 1)
         try await fixture(transport) { store, _, _, accounts in
             var opened = 0
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in opened += 1; return true })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in opened += 1; return true })
             let work = Task { await flow.start(host: "cloud.test/base") }
             await transport.waitUntilSuspended()
             let saved = try #require(flow.pendingSession)
@@ -247,7 +247,7 @@ struct NextcloudAuthenticationFlowTests {
             let restored = try JSONDecoder().decode(NextcloudAuthenticationSession.self, from: encoded)
             #expect(restored == saved && !saved.description.contains("poll-secret"))
             flow.cancel(); await transport.resume(); await work.value
-            let resumed = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in opened += 1; return true })
+            let resumed = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in opened += 1; return true })
             await resumed.resume(session: restored)
             #expect(opened == 1 && resumed.connectedEpoch != nil && resumed.pendingSession == nil)
             #expect(try await store.synchronizationState().account?.username == "returned-user")
@@ -264,7 +264,7 @@ struct NextcloudAuthenticationFlowTests {
             let before = try await store.synchronizationState()
             let session = NextcloudAuthenticationSession(rawHost: "cloud.test", token: "obsolete-token",
                 endpoint: URL(string: "https://cloud.test/poll")!, expectedEpoch: epoch)
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in Issue.record("Stale session opened browser"); return true })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in Issue.record("Stale session opened browser"); return true })
             await flow.resume(session: session)
             #expect(await transport.requests.isEmpty)
             #expect(flow.error != nil && flow.pendingSession == nil && flow.connectedEpoch == nil)
@@ -278,7 +278,7 @@ struct NextcloudAuthenticationFlowTests {
         try await fixture(transport) { store, _, vault, accounts in
             let old = originalAccount(); try await accounts.connect(old, password: "original", fullSync: true)
             let before = try await store.synchronizationState()
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in true }, sleep: { try await sleeper.sleep($0) })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in true }, sleep: { try await sleeper.sleep($0) })
             let work = Task { await flow.start(host: "cloud.test") }
             await sleeper.waitFor(.seconds(1)); await sleeper.waitFor(.seconds(300))
             await sleeper.release(.seconds(300)); await work.value
@@ -294,7 +294,7 @@ struct NextcloudAuthenticationFlowTests {
             let old = originalAccount(); try await accounts.connect(old, password: "original", fullSync: true)
             let before = try await store.synchronizationState()
             vault.failInsert = true
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in true })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in true })
             await flow.start(host: "cloud.test")
             #expect(flow.error == URLError(.unknown).localizedDescription && flow.connectedEpoch == nil)
             #expect(flow.pendingSession == nil && !flow.busy)
@@ -307,7 +307,7 @@ struct NextcloudAuthenticationFlowTests {
         try await fixture(transport) { store, _, _, accounts in
             let old = originalAccount(); try await accounts.connect(old, password: "original", fullSync: true)
             let before = try await store.synchronizationState()
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in false })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in false })
             await flow.start(host: "")
             #expect(flow.error == URLError(.badURL).localizedDescription && !flow.busy)
             #expect(await transport.requests.isEmpty)
@@ -321,7 +321,7 @@ struct NextcloudAuthenticationFlowTests {
     @Test func arbitraryTransportDetailsCannotLeakIntoError() async throws {
         let transport = NextcloudTestTransport([.secretError])
         try await fixture(transport) { _, _, _, accounts in
-            let flow = NextcloudAuthenticationFlow(accounts: accounts, openBrowser: { _ in true })
+            let flow = NextcloudAuthenticationFlow(accounts: accounts, text: .english, openBrowser: { _ in true })
             await flow.start(host: "cloud.test")
             #expect(flow.error == URLError(.unknown).localizedDescription)
             #expect(flow.pendingSession == nil && !flow.busy)

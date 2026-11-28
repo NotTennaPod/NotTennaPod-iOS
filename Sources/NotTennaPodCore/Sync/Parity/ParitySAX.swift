@@ -1,4 +1,4 @@
-// The server's sax.go and TypeGetter (parse.go): the XML reader that feeds the namespace handlers, Expat with
+// The server's sax.go: the XML reader that feeds the namespace handlers, Expat with
 // namespace processing as Android's SAX parser, over Go's encoding/xml tokens; internal DTD entities expanded at
 // use as Expat does; and the budgets that bound what a hostile feed costs (Android has none: a feed over one fails
 // like a parser exception). The parse's cancellation is asked between tokens, every 64 KiB of input the decoder reads,
@@ -7,9 +7,6 @@
 
 enum ParitySAX {
     static let maxEntityText = 16 << 20  // expanded entity text in total
-    static let maxText = 64 << 20  // decoded text and attribute values in total
-    static let maxItems = 100_000
-    static let maxDepth = 256
     static let checkEvery = 1024  // tokens between cancellation checks
     // Expat's billion-laughs protection (Android has it): past the activation threshold, input plus expansions may be
     // at most this factor of the input.
@@ -35,47 +32,9 @@ enum ParitySAX {
 
     // MARK: TypeGetter
 
-    /// TypeGetter.getType: the first start tag decides; an Atom feed's xml:lang is its language.
+    /// TypeGetter.getType, read as Android's own pull parser reads it (ParityTypeGetter).
     static func typeOf(_ text: [UInt8], cancellation: ParityCancellation) throws -> (Kind, String?) {
-        var d = GoXMLDecoder(text, entities: GoXMLDecoder.htmlEntities, cancellation: cancellation)
-        var n = 1
-        while true {
-            if n % checkEvery == 0 { try cancellation.check() }
-            n += 1
-            guard let token = d.rawToken() else {
-                // The decoder stopped at cancellation, or it ended: an expired parse reports neither.
-                if d.failure == .cancelled { throw CancellationError() }
-                try cancellation.check()
-                if d.failure == .eof {
-                    throw ParityParseError(label: "unsupported_type", detail: "Unknown problem when trying to determine feed type")
-                }
-                throw try ParityWebsite.error(text, cancellation: cancellation)
-            }
-            switch token {
-            case .charData(let data):
-                if !(try blank(data, cancellation)) {
-                    throw try ParityWebsite.error(text, cancellation: cancellation)
-                }
-            case .start(let name, let attrs):
-                if name.local.is("feed") {
-                    var language: String?
-                    for i in 0..<attrs.count where attrs.space(i).is("xml") && attrs.local(i).is("lang") {
-                        language = String(decoding: attrs.value(i), as: UTF8.self)
-                    }
-                    return (.atom, language)
-                }
-                if name.local.is("rss") {
-                    var version: ArraySlice<UInt8>?
-                    for i in 0..<attrs.count where attrs.space(i).isEmpty && attrs.local(i).is("version") { version = attrs.value(i) }
-                    guard let version, !version.is("2.0") else { return (.rss20, nil) }
-                    if version.is("0.91") || version.is("0.92") { return (.rss091, nil) }
-                    throw ParityParseError(label: "unsupported_type", detail: "Unsupported rss version")
-                }
-                throw try ParityWebsite.error(text, cancellation: cancellation)
-            default:
-                continue
-            }
-        }
+        try ParityTypeGetter.typeOf(text, cancellation: cancellation)
     }
 
     // MARK: The XML reader
@@ -88,8 +47,16 @@ enum ParitySAX {
         // Declared general entities are substituted into the text first, so their replacement text is parsed as
         // content, as Expat does; every use counts against the budgets before anything is built.
         let cancellation = st.cancellation
-        let doc = try expandDocument(document, cancellation: cancellation)
-        var d = GoXMLDecoder(doc, cancellation: cancellation)
+        // The undeclared entities Expat skips are the decoder's, as empty text.
+        let limits = st.limits
+        let declaration: (document: [UInt8], standalone: Bool)
+        do { declaration = try ParityExpat.xmlDeclaration(document, cancellation: cancellation) }
+        catch is ParityParseError { throw cancellation.malformed(document, at: 0) }
+        let (doc, skipped, declares) = try expandDocumentReporting(declaration.document, standalone: declaration.standalone,
+                                                                    cancellation: cancellation)
+        if declares { st.decodingInvariant = false }  // an entity's text is no title evidence
+        var d = GoXMLDecoder(doc, entities: skipped, cancellation: cancellation)
+        defer { cancellation.tokenized = d.offset }
         var raw: [GoXMLName] = []  // the open elements, for well-formedness
         var scopes: [Int] = []  // the namespace declarations of each open element: how many bindings it pushed
         var namespaces = try NamespaceBindings(cancellation)
@@ -100,19 +67,23 @@ enum ParitySAX {
         while true {
             if n % checkEvery == 0 { try cancellation.check() }
             n += 1
+            let start = d.offset
             guard let token = d.rawToken() else {
                 if d.failure == .eof { break }
                 if d.failure == .cancelled { throw CancellationError() }
                 try cancellation.check()  // an expired parse is no parse error
-                throw ParityParseError.parserException
+                throw cancellation.malformed(doc, at: d.offset)
+            }
+            if try !ParityExpat.token(token, source: doc[start..<d.offset], cancellation: cancellation) {
+                throw cancellation.malformed(doc, at: d.offset)
             }
             switch token {
             case .directive:
-                if rooted { throw ParityParseError.parserException }
+                if rooted { throw cancellation.malformed(doc, at: d.offset) }
             case .start(let name, let attrs):
-                if closed { throw ParityParseError.parserException }  // junk after the document element
+                if closed { throw cancellation.malformed(doc, at: d.offset) }  // junk after the document element
                 rooted = true
-                if raw.count >= maxDepth { throw ParityParseError.parserException }
+                if let maxDepth = limits.depth, raw.count >= maxDepth { throw ParityParseError.parserException }
                 // Qualified names are unique (a qualified name is its prefix and local name); declarations follow
                 // Expat's namespace constraints: xml is bound only to its namespace and nothing else is; xmlns is
                 // never declared; a prefix cannot be undeclared.
@@ -136,16 +107,16 @@ enum ParitySAX {
                         try ParityNames.equal(attrs.space(j), space, cancellation)
                             && ParityNames.equal(attrs.local(j), attrs.local(i), cancellation)
                     })
-                    if duplicate { throw ParityParseError.parserException }  // duplicate attribute
+                    if duplicate { throw cancellation.malformed(doc, at: d.offset) }  // duplicate attribute
                     let local = attrs.local(i)
                     let v = attrs.value(i)
                     if space.is("xmlns") {
                         if local.is("xmlns") || local.is("xml") != v.elementsEqual(nsXML) || v.elementsEqual(nsXMLNS) || v.isEmpty {
-                            throw ParityParseError.parserException
+                            throw cancellation.malformed(doc, at: d.offset)
                         }
                         declarations.append(Int32(i))
                     } else if space.isEmpty && local.is("xmlns") {
-                        if v.elementsEqual(nsXML) || v.elementsEqual(nsXMLNS) { throw ParityParseError.parserException }
+                        if v.elementsEqual(nsXML) || v.elementsEqual(nsXMLNS) { throw cancellation.malformed(doc, at: d.offset) }
                         declarations.append(Int32(i))
                     }
                 }
@@ -156,7 +127,7 @@ enum ParitySAX {
                     st.startPrefixMapping(prefix, attrs.value(Int(i)))
                 }
                 guard let uri = try namespaces.resolve(name.space[...], cancellation) else {
-                    throw ParityParseError.parserException  // unbound prefix
+                    throw cancellation.malformed(doc, at: d.offset)  // unbound prefix
                 }
                 var attributes = ParityAttributes(attributes: attrs)
                 var expanded = Uniqueness(capacity: attrs.count)
@@ -169,7 +140,7 @@ enum ParitySAX {
                     if !space.isEmpty {
                         // resolve's rules: xmlns is never bound to an attribute's prefix, an undeclared prefix is
                         // unbound. The namespace is its number, given by value where it was declared.
-                        guard let number = try namespaces.number(space, cancellation) else { throw ParityParseError.parserException }
+                        guard let number = try namespaces.number(space, cancellation) else { throw cancellation.malformed(doc, at: d.offset) }
                         namespace = number
                     }
                     attributeNamespaces[i] = namespace
@@ -183,16 +154,16 @@ enum ParitySAX {
                         guard attributeNamespaces[j] == namespace else { return false }
                         return try ParityNames.equal(attrs.local(j), attrs.local(i), cancellation)
                     })
-                    if duplicate { throw ParityParseError.parserException }  // the same expanded name, as in Expat
+                    if duplicate { throw cancellation.malformed(doc, at: d.offset) }  // the same expanded name, as in Expat
                     attributes.included.append(Int32(i))
                     decoded += attrs.value(i).count
                 }
-                if decoded > maxText { throw ParityParseError.parserException }
+                if let maxText = limits.text, decoded > maxText { throw ParityParseError.parserException }
                 raw.append(name)
                 scopes.append(declarations.count)
                 try st.startElement(uri: uri, local: name.local, qName: name.qualified, attributes: attributes)
             case .end(let name):
-                guard let last = raw.last, last == name else { throw ParityParseError.parserException }  // mismatched tag
+                guard let last = raw.last, last == name else { throw cancellation.malformed(doc, at: d.offset) }  // mismatched tag
                 let uri = try namespaces.resolve(name.space[...], cancellation) ?? []
                 try st.endElement(uri: uri, local: name.local, qName: name.qualified)
                 let declared = scopes.removeLast()
@@ -204,17 +175,20 @@ enum ParitySAX {
                 if raw.isEmpty { closed = true }
             case .charData(let data):
                 if raw.isEmpty {
-                    if !(try blank(data, cancellation)) { throw ParityParseError.parserException }
+                    if !(try blank(data, cancellation)) { throw cancellation.malformed(doc, at: d.offset) }
                     continue
                 }
                 decoded += data.count
-                if decoded > maxText { throw ParityParseError.parserException }
-                st.characters(data)
+                if let maxText = limits.text, decoded > maxText { throw ParityParseError.parserException }
+                // Plain text: no reference, no CDATA section and no line end the decoder normalized (each makes the
+                // character data shorter than its source); a CDATA section's source starts with its markup.
+                let cdata = doc[start] == UInt8(ascii: "<")
+                st.characters(data, plain: d.offset - start == data.count && !cdata, cdata: cdata)
             case .comment, .procInst:
                 continue
             }
         }
-        if !rooted || !raw.isEmpty { throw ParityParseError.parserException }
+        if !rooted || !raw.isEmpty { throw cancellation.malformed(doc, at: doc.count) }  // no root, or an unclosed element
     }
 
     /// A start tag's attributes by number, for its uniqueness checks: compared one by one while there are few, then
@@ -325,15 +299,35 @@ enum ParitySAX {
     /// recursively, as Expat parses it at use (or the document itself when it declares none): character references
     /// are replaced when a declaration is read; the predefined entities stay for the decoder. Uses in comments,
     /// CDATA sections and processing instructions are not uses. Each use counts, in document order and before its
-    /// text is built, against Expat's amplification limit and the entity budget. Undefined, recursive or malformed
-    /// references are malformed, but only when used. Every step is counted against the parse's cancellation (the
-    /// server's entityWork): reading the declarations, replacing their references, expanding at use, and the scans
-    /// between uses (the server's scans between uses are unchecked; output is the same).
-    static func expandDocument(_ doc: [UInt8], cancellation work: ParityCancellation) throws -> [UInt8] {
-        guard let (table, root) = try prologEntities(doc, cancellation: work), table.count > 0 else { return doc }
+    /// text is built, against Expat's amplification limit and the entity budget. Recursive or malformed references
+    /// are malformed, but only when used. Every step is counted against the parse's cancellation (the server's
+    /// entityWork): reading the declarations, replacing their references, expanding at use, and the scans between
+    /// uses (the server's scans between uses are unchecked; output is the same).
+    ///
+    /// An undeclared entity is malformed too, unless the DOCTYPE names an external subset and the document is not
+    /// standalone="yes": Expat then skips it, in text and in attribute values, as an entity the unread subset may
+    /// declare (xmlparse.c, doContent and appendAttributeValue: hasParamEntityRefs and standalone). Such a reference
+    /// stays in the text, inside replacement texts too, and its name is returned in the skipped entities, empty text
+    /// for the decoder, which checks that it is a name. (A parameter entity reference in the internal subset,
+    /// Expat's other reason, never reaches this reader: Android's TypeGetter refuses it first.) No DTD is ever read.
+    static func expandDocument(_ doc: [UInt8], standalone: Bool = false, cancellation work: ParityCancellation) throws
+        -> (document: [UInt8], skipped: [[UInt8]: [UInt8]]) {
+        let expanded = try expandDocumentReporting(doc, standalone: standalone, cancellation: work)
+        return (expanded.document, expanded.skipped)
+    }
+
+    /// `expandDocument`, and whether the document declares a general entity (internal or external).
+    static func expandDocumentReporting(_ doc: [UInt8], standalone: Bool = false, cancellation work: ParityCancellation) throws
+        -> (document: [UInt8], skipped: [[UInt8]: [UInt8]], declares: Bool) {
+        var skipped: [[UInt8]: [UInt8]] = [:]
+        guard let (table, root, external) = try prologEntities(doc, cancellation: work) else { return (doc, skipped, false) }
+        let skip = external && !standalone
+        guard table.count > 0 || skip else { return (doc, skipped, table.count > 0) }
+        // Without declarations nothing is replaced: the document is only scanned for the undeclared entities to skip.
+        let build = table.count > 0
         // Character references are replaced when the declaration is read: a malformed one is malformed whether or
         // not the entity is used.
-        var x = try EntityExpander(table: table, work: work)
+        var x = try EntityExpander(table: table, work: work, skip: skip)
         // A '&' starts a use only when the next ';' ends a declared name. The next ';' is found once for a run of
         // '&', and each '&' of the run has its own candidate, as long as the rest of the run: copying and looking
         // each up is quadratic (and with names of many lengths, so is looking up only those of a declared length).
@@ -342,8 +336,10 @@ enum ParitySAX {
         var filter = try EntityFilter(declared: (0..<table.count).lazy.map { table.names.name($0) }, work: work)
         var semicolon = -1  // the next ';' at or after i, or doc.count when there is none
         var b: [UInt8] = []
-        b.reserveCapacity(doc.count)
-        b.append(contentsOf: doc[..<root])
+        if build {
+            b.reserveCapacity(doc.count)
+            b.append(contentsOf: doc[..<root])
+        }
         var indirect = 0
         var steps = 0
         var i = root
@@ -352,15 +348,15 @@ enum ParitySAX {
             if steps % checkEvery == 0 { try work.check() }
             if doc[i] == UInt8(ascii: "<") && doc[i...].starts(with: "<!--".utf8) {
                 let j = try skipPast(doc, i, commentEnd, work)
-                b.append(contentsOf: doc[i..<j])
+                if build { b.append(contentsOf: doc[i..<j]) }
                 i = j
             } else if doc[i] == UInt8(ascii: "<") && doc[i...].starts(with: "<![CDATA[".utf8) {
                 let j = try skipPast(doc, i, cdataEnd, work)
-                b.append(contentsOf: doc[i..<j])
+                if build { b.append(contentsOf: doc[i..<j]) }
                 i = j
             } else if doc[i] == UInt8(ascii: "<") && doc[i...].starts(with: "<?".utf8) {
                 let j = try skipPast(doc, i, processingInstructionEnd, work)
-                b.append(contentsOf: doc[i..<j])
+                if build { b.append(contentsOf: doc[i..<j]) }
                 i = j
             } else if doc[i] == UInt8(ascii: "&") {
                 if semicolon < i {
@@ -373,11 +369,15 @@ enum ParitySAX {
                     entity = try table.names.find(doc[(i + 1)..<semicolon], work)
                 }
                 guard let entity else {
-                    b.append(UInt8(ascii: "&"))  // a character reference, a predefined or an undefined entity: the decoder's
+                    // A character reference, a predefined or an undeclared entity: the decoder's.
+                    if skip { try skipUndeclared(doc[(i + 1)...], into: &skipped, work) }
+                    if build { b.append(UInt8(ascii: "&")) }
                     i += 1
                     continue
                 }
-                let n = try x.length(entity, depth: 0)
+                // A recursive or malformed reference inside the entity is malformed where it is used.
+                let n: Int
+                do { n = try x.length(entity, depth: 0) } catch is ParityParseError { throw work.malformed(doc, at: i) }
                 indirect += n
                 x.charged += n
                 let direct = semicolon + 1
@@ -393,12 +393,49 @@ enum ParitySAX {
                     try work.tick()
                     j += 1
                 }
-                b.append(contentsOf: doc[i..<j])
+                if build { b.append(contentsOf: doc[i..<j]) }
                 i = j
             }
         }
-        return b
+        skipped.merge(x.skipped) { a, _ in a }
+        return (build ? b : doc, skipped, build)
     }
+
+    /// Adds to skipped the entity a reference starting at s (just after its '&') names, when it could be an entity
+    /// Expat skips: the bytes up to the next ';' could all be bytes of a name without a colon (Expat with namespaces
+    /// reads no colon in an entity reference) and are no predefined entity's (the server's skipUndeclared). The
+    /// decoder decides whether they are a name. The bytes are read up to the first that could not be one, so a run of
+    /// '&' is read once.
+    static func skipUndeclared(_ s: ArraySlice<UInt8>, into skipped: inout [[UInt8]: [UInt8]], _ work: ParityCancellation) throws {
+        var k = s.startIndex
+        while k < s.endIndex && entityNameByte(s[k]) {
+            try work.tick()
+            k += 1
+        }
+        try work.tick()
+        if k > s.startIndex && k < s.endIndex && s[k] == UInt8(ascii: ";") && !isPredefined(s[..<k]) {
+            skipped[Array(s[..<k])] = []
+        }
+    }
+
+    /// Whether c can be a byte of an entity name Expat skips: an ASCII name character but the colon, or any byte of a
+    /// non-ASCII character (the decoder checks those against the name tables).
+    static func entityNameByte(_ c: UInt8) -> Bool {
+        c >= 0x80 || c >= 0x61 && c <= 0x7A || c >= 0x41 && c <= 0x5A || c >= 0x30 && c <= 0x39 || c == UInt8(ascii: ".")
+            || c == UInt8(ascii: "-") || c == UInt8(ascii: "_")
+    }
+
+    /// Whether a whole reference's name could be an entity Expat skips (skipUndeclared's test for a name already cut
+    /// out). Its bytes are counted.
+    static func skippableName(_ name: ArraySlice<UInt8>, _ work: ParityCancellation) throws -> Bool {
+        guard !name.isEmpty, !isPredefined(name) else { return false }
+        for c in name {
+            try work.tick()
+            if !entityNameByte(c) { return false }
+        }
+        return true
+    }
+
 
     /// Which candidate names of a run of '&' may be declared, without hashing each (the server's entityFilter): a
     /// polynomial hash modulo 2^61-1 with a random base, computed backward from the run's ';' in one pass, is compared
@@ -487,6 +524,32 @@ enum ParitySAX {
     }
 
     private static let entityOpener = Array("<!ENTITY".utf8)
+    private static let doctypeOpener = Array("<!DOCTYPE".utf8)
+
+    /// Whether a directive is a DOCTYPE with an external ID: "DOCTYPE", white space, the name, white space, then SYSTEM
+    /// or PUBLIC (Expat's XML_ROLE_DOCTYPE_SYSTEM_ID and XML_ROLE_DOCTYPE_PUBLIC_ID, which set hasParamEntityRefs; the
+    /// server's externalSubset). Its steps are counted.
+    static func externalSubset(_ dir: [UInt8], _ work: ParityCancellation) throws -> Bool {
+        guard dir.starts(with: "DOCTYPE".utf8) else { return false }
+        func space(_ c: UInt8) -> Bool { c == 0x20 || c == 0x09 || c == 0x0D || c == 0x0A }
+        var i = 7
+        while i < dir.count && space(dir[i]) {
+            try work.tick()
+            i += 1
+        }
+        var j = i
+        while j < dir.count && !space(dir[j]) && dir[j] != UInt8(ascii: "[") {
+            try work.tick()
+            j += 1
+        }
+        var k = j
+        while k < dir.count && space(dir[k]) {
+            try work.tick()
+            k += 1
+        }
+        guard i > 7, j > i, k > j else { return false }
+        return dir[k...].starts(with: "SYSTEM".utf8) || dir[k...].starts(with: "PUBLIC".utf8)
+    }
 
     /// The internal subset's general entities, numbered in declaration order (the first declaration of a name
     /// binds): their names, and their values kept one after another. A prolog of millions of declarations is a few
@@ -515,14 +578,23 @@ enum ParitySAX {
     }
 
     /// The prolog up to the document element: the internal subset's general entity declarations (the first
-    /// declaration of a name binds; external ones are empty, never fetched) and the document element's offset;
-    /// nil when the document declares no entity.
-    static func prologEntities(_ doc: [UInt8], cancellation work: ParityCancellation) throws -> (EntityTable, Int)? {
-        guard try firstIndex(of: entityOpener, in: doc, from: 0, work) != nil else { return nil }
+    /// declaration of a name binds; external ones are empty, never fetched), the document element's offset, and
+    /// whether the DOCTYPE names an external subset (a SYSTEM or PUBLIC ID; the subset is never read); nil when the
+    /// document has neither an entity declaration nor a DOCTYPE.
+    static func prologEntities(_ doc: [UInt8], cancellation work: ParityCancellation) throws -> (EntityTable, Int, Bool)? {
+        guard try firstIndex(of: entityOpener, in: doc, from: 0, work) != nil
+            || firstIndex(of: doctypeOpener, in: doc, from: 0, work) != nil else { return nil }
         var d = GoXMLDecoder(doc, cancellation: work)
         var declared = EntityTable()
+        var external = false
         while true {
             let offset = d.offset
+            // The document element starts here: it is not read, so that its attributes' entities, which only the
+            // expansion knows, are not decoded. (Whatever is malformed there, the parse itself finds.)
+            if offset + 1 < doc.count && doc[offset] == UInt8(ascii: "<")
+                && doc[offset + 1] != UInt8(ascii: "!") && doc[offset + 1] != UInt8(ascii: "?") && doc[offset + 1] != UInt8(ascii: "/") {
+                return (declared, offset, external)
+            }
             guard let token = d.rawToken() else {
                 if d.failure == .cancelled { throw CancellationError() }
                 try work.check()  // an expired parse is no parse error
@@ -530,8 +602,9 @@ enum ParitySAX {
             }
             switch token {
             case .start:
-                return (declared, offset)
+                return (declared, offset, external)
             case .directive(let text):
+                if try externalSubset(text, work) { external = true }
                 try entityDeclarations(text, work: work) { name, value in
                     try declared.declare(name, value, work)  // empty for SYSTEM and PUBLIC
                 }
@@ -633,11 +706,14 @@ enum ParitySAX {
         private var built: [UInt8] = []  // expanded texts of used entities
         private var values: [Int: Range<Int>] = [:]
         var charged = 0  // entity text charged so far: uses and built expansions
+        let skip: Bool  // undeclared entities are skipped (expandDocument)
+        var skipped: [[UInt8]: [UInt8]] = [:]  // the undeclared entities skipped so far
 
         /// Replaces every declaration's character references.
-        init(table: EntityTable, work: ParityCancellation) throws {
+        init(table: EntityTable, work: ParityCancellation, skip: Bool) throws {
             self.table = table
             self.work = work
+            self.skip = skip
             literalEnds.reserveCapacity(table.count)
             for i in 0..<table.count {
                 try ParitySAX.appendReplacingCharacterReferences(table.value(i), to: &literals, work: work)
@@ -647,8 +723,8 @@ enum ParitySAX {
 
         private func literal(_ i: Int) -> ArraySlice<UInt8> { literals[(i == 0 ? 0 : literalEnds[i - 1])..<literalEnds[i]] }
 
-        /// The entity's fully expanded length, saturated just past the budget; a recursive or undefined reference
-        /// inside is malformed.
+        /// The entity's fully expanded length, saturated just past the budget; a recursive reference inside is
+        /// malformed, and so is an undeclared one, unless it is skipped: it then stays, as text.
         mutating func length(_ entity: Int, depth: Int) throws -> Int {
             if let n = lengths[entity] {
                 if n < 0 { throw ParityParseError.parserException }  // recursion
@@ -658,7 +734,12 @@ enum ParitySAX {
             lengths[entity] = -1
             var total = 0
             try ParitySAX.forReferences(literal(entity), work: work, text: { total += $0.count }, reference: { ref in
-                guard let inner = try table.names.find(ref, work) else { throw ParityParseError.parserException }  // undefined
+                guard let inner = try table.names.find(ref, work) else {
+                    guard skip, try ParitySAX.skippableName(ref, work) else { throw ParityParseError.parserException }  // undeclared
+                    skipped[Array(ref)] = []
+                    total += ref.count + 2
+                    return
+                }
                 total += try length(inner, depth: depth + 1)
             })
             lengths[entity] = min(total, ParitySAX.maxEntityText + 1)
@@ -674,7 +755,13 @@ enum ParitySAX {
             var b: [UInt8] = []
             b.reserveCapacity(lengths[entity] ?? 0)
             try ParitySAX.forReferences(literal(entity), work: work, text: { b.append(contentsOf: $0) }, reference: { ref in
-                if let inner = try table.names.find(ref, work) { b.append(contentsOf: try value(inner, depth: depth + 1)) }
+                if let inner = try table.names.find(ref, work) {
+                    b.append(contentsOf: try value(inner, depth: depth + 1))
+                } else {
+                    b.append(UInt8(ascii: "&"))  // skipped: length has checked it
+                    b.append(contentsOf: ref)
+                    b.append(UInt8(ascii: ";"))
+                }
             })
             let start = built.count
             built.append(contentsOf: b)

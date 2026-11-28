@@ -35,7 +35,7 @@ import Testing
         let report = await engine.exchange()
         #expect(report.completed && report.publishedUnits == 1, "\(report)")
         #expect(report.accountPoliciesChanged, "the account-policy facade is told to reload")
-        #expect(try await store.serverAccountPolicies()?.enqueueLocation == .front)
+        #expect(try await store.serverAccountPolicies().enqueueLocation == .front)
         #expect(try await store.episode(id: first)?.userState.isFavorite == true)
         await engine.close()
         await fixture.close()

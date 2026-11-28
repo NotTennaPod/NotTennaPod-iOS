@@ -34,10 +34,14 @@ import Synchronization
         return samples
     }
 
-    @Test(arguments: ["changed206", "changed200", "changedLength", "lengthWithoutValidator", "omitted206", "unchanged200"],
-          [(false, false), (false, true), (true, false), (true, true)])
-    func seekAfterServerFileChangedNeverMixesOldAndNewAudio(response: String, mode: (Bool, Bool)) async throws {
-        let (proxyEnabled, shared) = mode
+    /// Every server response, direct and through the proxy (FULL); below FULL each response once, the proxy
+    /// alternating. A streamed episode always has the shared cache, as the app builds it.
+    nonisolated static let changedResponses: [(String, Bool)] = TestSeeds.pick(
+        ["changed206", "changed200", "changedLength", "lengthWithoutValidator", "omitted206", "unchanged200"].flatMap { [($0, false), ($0, true)] },
+        short: [("changed206", false), ("changed200", true), ("changedLength", false), ("lengthWithoutValidator", true),
+                ("omitted206", false), ("unchanged200", true)])
+    @Test(arguments: changedResponses)
+    func seekAfterServerFileChangedNeverMixesOldAndNewAudio(response: String, proxyEnabled: Bool) async throws {
         let original = try Data(contentsOf: fixture("playback-indexed-vbr-stereo"))
         var replacement = try Data(contentsOf: fixture("playback-indexed-vbri-3"))
         #expect(replacement.count == original.count && replacement != original)
@@ -70,7 +74,7 @@ import Synchronization
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("identity-source-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let cache = try SharedStreamingCache(directory: directory)
-        let source = NativeMP3PlaybackSource(url: remote, proxy: proxy, cache: shared ? cache : nil)
+        let source = NativeMP3PlaybackSource(url: remote, proxy: proxy, cache: cache)
         let first = try await source.makeDecoder(prepareSourceTimeline: true)
         await first.cancel()
         if changed {
@@ -92,7 +96,7 @@ import Synchronization
         } else {
             let decoder = try await source.makeDecoder(start: CMTime(value: 20, timescale: 1), prepareSourceTimeline: true)
             let actual = try await drain(decoder).flatMap(\.samples)
-            let baseline = try NativePCMDecoder(url: fixture("playback-indexed-vbr-stereo"))
+            let baseline = try PCMReferenceDecoder(url: fixture("playback-indexed-vbr-stereo"))
             var expected: [Int16] = []
             while let packet = try await baseline.next() { expected += packet.samples }
             await baseline.cancel(); await decoder.cancel()
@@ -177,7 +181,7 @@ import Synchronization
         } else {
             let decoder = try await source.makeDecoder(start: CMTime(value: 20, timescale: 1), prepareSourceTimeline: true)
             let actual = try await drain(decoder).flatMap(\.samples)
-            let baseline = try NativePCMDecoder(url: fixture("playback-indexed-vbr-stereo"))
+            let baseline = try PCMReferenceDecoder(url: fixture("playback-indexed-vbr-stereo"))
             var expected: [Int16] = []
             while let packet = try await baseline.next() { expected += packet.samples }
             await baseline.cancel(); await decoder.cancel()
@@ -186,10 +190,12 @@ import Synchronization
         }
     }
 
-    @Test(arguments: ["playback-30sec", "playback-indexed-vbr-low-rate", "playback-indexed-mllt-stereo-v3"],
-          [(false, false), (false, true), (true, false), (true, true)])
-    func seekPastEndEndsEpisodeAndLaterPlaybackIsComplete(name: String, mode: (Bool, Bool)) async throws {
-        let (proxyEnabled, shared) = mode
+    /// Every file direct and through the proxy (FULL); below FULL each file once, the proxy alternating.
+    nonisolated static let pastEndFiles: [(String, Bool)] = TestSeeds.pick(
+        ["playback-30sec", "playback-indexed-vbr-low-rate", "playback-indexed-mllt-stereo-v3"].flatMap { [($0, false), ($0, true)] },
+        short: [("playback-30sec", false), ("playback-indexed-vbr-low-rate", true), ("playback-indexed-mllt-stereo-v3", false)])
+    @Test(arguments: pastEndFiles)
+    func seekPastEndEndsEpisodeAndLaterPlaybackIsComplete(name: String, proxyEnabled: Bool) async throws {
         let local = fixture(name), media = try Data(contentsOf: local)
         let tag = media.starts(with: [0x49, 0x44, 0x33]) ? 10 + media[6...9].reduce(0) { ($0 << 7) | Int($1) } : 0
         let counter = Mutex(0)
@@ -213,7 +219,7 @@ import Synchronization
         let proxy = proxyEnabled ? PodcastProxy(kind: .http, host: "127.0.0.1", port: server.url.port!, username: "proxy", password: "saved") : PodcastProxy()
         let remote = proxyEnabled ? URL(string: "http://end.invalid/audio.mp3")! : server.url
         let source = NativeMP3PlaybackSource(url: remote, proxy: proxy,
-            credentials: FeedCredentials(username: "end", password: "saved"), cache: shared ? cache : nil)
+            credentials: FeedCredentials(username: "end", password: "saved"), cache: cache)
         let initial = try await source.makeDecoder(prepareSourceTimeline: true)
         let duration = try #require(initial.bufferState?.snapshot.durationMicroseconds)
         #expect((30_000_000...30_200_000).contains(duration))
@@ -231,7 +237,7 @@ import Synchronization
         await equal.cancel()
         let replay = try await source.makeDecoder(prepareSourceTimeline: true)
         let replayed = try await drain(replay)
-        let baseline = try NativePCMDecoder(url: local)
+        let baseline = try PCMReferenceDecoder(url: local)
         var expected: [Int16] = []
         while let packet = try await baseline.next() { expected += packet.samples }
         await baseline.cancel()

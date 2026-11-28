@@ -19,9 +19,6 @@ public struct LibraryMirrorRequest: Equatable, Sendable {
     public var queue = false
 
     public init() {}
-    public var isEmpty: Bool {
-        feeds.isEmpty && resetFeeds.isEmpty && episodes.isEmpty && statistics.isEmpty && localFolders.isEmpty && !queue
-    }
     /// The episodes the request names one by one (the catch-up cap counts these).
     public var episodeCount: Int { episodes.count }
 }
@@ -64,7 +61,7 @@ extension LibraryMirrorRead {
     static func read(_ database: LibrarySQLite, _ request: LibraryMirrorRequest) throws -> LibraryMirrorRead {
         var result = LibraryMirrorRead()
         result.sequence = try database.rows("SELECT seq FROM library_change_sequence WHERE id = 1").first?.first?.integer ?? 0
-        let listed = LibraryReader.listedFeedCondition
+        let listed = LibraryVisibility.feedShown
         func decode<T: Decodable>(_ value: LibrarySQLValue) throws -> T {
             guard let data = value.recordData else { throw FeedLibraryError.corruptRecord }
             result.recordsDecoded += 1
@@ -81,7 +78,7 @@ extension LibraryMirrorRead {
                 result.titles.updateValue(row[2].text, forKey: id)
             }
         }
-        let hidden = "NOT EXISTS (SELECT 1 FROM ntp_hidden_episodes h WHERE h.episode_id = e.id)"
+        let hidden = LibraryVisibility.episodeShown("e.id")
         // Episodes as lists show them: SQLite leaves out the show notes and chapters, never decoded.
         let record = LibraryEpisode.listProjectionSQL("e.record")
         for id in request.resetFeeds.sorted() where result.headers[id] ?? nil != nil {
@@ -154,7 +151,9 @@ extension FeedLibraryStore {
     /// The screens' open read (`snapshot()` with what patches need to keep it), in one read transaction. Its episodes are
     /// as lists show them (`LibraryEpisode.listProjection`): show notes and chapters are read only for an episode's page.
     public func screenSnapshot() throws -> LibraryScreenSnapshot {
+#if NTP_TEST_SEAMS
         snapshotReads += 1
+#endif
         return try database.transaction(write: false) {
             let snapshot = try loadSnapshot(projection: true)
             var pubdates: [Int64: Int64] = [:]

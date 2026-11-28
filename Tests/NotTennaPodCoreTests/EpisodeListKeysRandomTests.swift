@@ -139,14 +139,13 @@ import Testing
         statements.append(("COMMIT", []))
         try DerivedDataOracle.write(url, statements)
         try EpisodeListKeysTests.expectExact(url, "updated")
-        // The fill computes the same rows: every key and count taken out and filled again.
-        let triggered = try DerivedDataOracle.storedKeys(url), counted = try DerivedDataOracle.storedCounts(url)
-        try RawLibrary.execute(url, "DELETE FROM episode_list_keys; DELETE FROM feed_list_counts; INSERT INTO derived_fill(id, next_id, end_id) VALUES (1, 0, (SELECT max(id) FROM episodes))")
+        // The fill computes the same rows: every key taken out and filled again.
+        let triggered = try DerivedDataOracle.storedKeys(url)
+        try RawLibrary.execute(url, "DELETE FROM episode_list_keys; INSERT INTO derived_fill(id, next_id, end_id) VALUES (1, 0, (SELECT max(id) FROM episodes))")
         let refill = try FeedLibraryStore(url: url)
         #expect(!refill.derivedReady)
         try await refill.fillDerivedData(batch: 3_000)
         #expect(try DerivedDataOracle.storedKeys(url) == triggered)
-        #expect(try DerivedDataOracle.storedCounts(url) == counted)
         try EpisodeListKeysTests.expectExact(url, "filled")
         try await refill.close()
     }

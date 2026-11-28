@@ -48,15 +48,16 @@ import NotTennaPodCore
                     decoded = await ArtworkImageCache.cachedImage(key: embeddedKey, maxPixels: pixels, persist: false) {
                         // The mobile-updates rules of covers: Android's ChapterImageModelLoader fetches these without the
                         // "Cover images" check, but here they keep the same mobile-data protection as every picture.
-                        var budget = MobileImageAccess.byteLimit, restricted = false
-                        if let allowance = ArtworkImageCache.fetchAllowance {
-                            guard let limit = try await allowance() else { return nil }
+                        // Read under the network it runs on: a restricted network appearing during the read ends it, and it
+                        // is asked again with that network's limit.
+                        let read: @Sendable (AuxiliaryNetworkAdmission.Allowance) async throws -> Data? = { allowance in
                             // Its length is known before any byte is read: over the network's picture limit it waits.
-                            guard embedded.length <= limit.bytes else { throw ArtworkTooLarge(restricted: limit.restricted) }
-                            budget = limit.bytes; restricted = limit.restricted
+                            guard embedded.length <= allowance.bytes else { throw ArtworkTooLarge(restricted: allowance.restricted) }
+                            do { return try await access.artwork(embedded, episode: episode, allowance: allowance) }
+                            catch is FeedBodyLimitExceeded { throw ArtworkTooLarge(restricted: allowance.restricted) }
                         }
-                        do { return try await access.artwork(embedded, episode: episode, budget: budget) }
-                        catch is FeedBodyLimitExceeded { throw ArtworkTooLarge(restricted: restricted) }
+                        guard let admittedFetch = ArtworkImageCache.admittedFetch else { return try await read(MobileImageAccess.unlockedAllowance) }
+                        return try await admittedFetch(read)
                     }
                 } else if let embedded {
                     guard let bytes = try await access.artwork(embedded, episode: episode) else { return }

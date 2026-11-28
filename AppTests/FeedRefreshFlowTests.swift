@@ -23,6 +23,32 @@ struct FeedRefreshFlowTests {
         func existingIdentifiers() async -> Set<String> { [] }
         func publish(_ publication: EpisodeNotificationPublication) async throws { Issue.record("Permission denied") }
     }
+    /// The Edit URL guard's clock: it stands still, and the countdown's sleeps wait, until `finish` moves it to the end of
+    /// the fifteen seconds; from then on each sleep moves it on by its own length, so the guard reaches its end whether it
+    /// started before or after `finish` (the guard itself is `FeedURLConfirmationCountdownTests`' and `FeedURLEditViewTests`').
+    private final class CountdownClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var elapsed: Duration = .zero, finished = false
+        private var sleepers: [CheckedContinuation<Void, Never>] = []
+        var now: Duration { lock.withLock { elapsed } }
+        func sleep(_ delay: Duration) async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let resume = lock.withLock { () -> Bool in
+                    if finished { elapsed += delay; return true }
+                    sleepers.append(continuation); return false
+                }
+                if resume { continuation.resume() }
+            }
+        }
+        func finish() {
+            let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                elapsed += .seconds(15); finished = true
+                defer { sleepers = [] }
+                return sleepers
+            }
+            for sleeper in waiting { sleeper.resume() }
+        }
+    }
     private actor Transport: FeedHTTPTransport {
         var requested: URL?
         private var continuation: CheckedContinuation<Void, Never>?
@@ -79,6 +105,8 @@ struct FeedRefreshFlowTests {
         delivery.onChange = { [weak controller] _ in controller?.refreshProgressChanged() }
         refresh.onChange = { [weak controller] state in controller?.refreshStateChanged(state) }
         try await withViewTestWindow { host, _ in
+            let countdown = CountdownClock()
+            controller.makeFeedURLCountdown = { FeedURLConfirmationCountdown(now: { countdown.now }, sleep: { await countdown.sleep($0) }) }
             host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
             defer {
                 controller.dismiss(animated: false)
@@ -103,6 +131,7 @@ struct FeedRefreshFlowTests {
             let confirm: UIButton = try #require(element("editFeedURLConfirm", in: confirmation.view))
             #expect(!confirm.isEnabled)
             #expect(try await store.feed(id: feed.id)?.source == original)
+            countdown.finish()
             try await wait { confirm.isEnabled }
             try tap("editFeedURLConfirm", in: confirmation)
             try await wait { await transport.requested != nil && controller.presentedViewController == nil }

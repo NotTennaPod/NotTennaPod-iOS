@@ -89,11 +89,10 @@ final class ChangeSetOracle: @unchecked Sendable {
         var undo: [Int64: Image] = [:]
         var folders: [Int64: Image] = [:]
         var queue: [Int64] = []
-        /// The derived keys and counts (schema 21), raw by episode and by podcast, and whether they are complete (the lists
-        /// read them only then). Model tables of relation `episode`: not part of the visible images above,
-        /// whose sources they derive from; `derivedUncovered` checks every change of them is covered by the set.
+        /// The derived keys (schema 21, every column schema 23 keeps), raw by episode, and whether they are complete. A
+        /// model table of relation `episode`: not part of the visible images above, whose sources it derives from;
+        /// `derivedUncovered` checks every change of it is covered by the set.
         var derivedKeys: [Int64: (feed: Int64?, bytes: Data)] = [:]
-        var derivedCounts: [Int64: Data] = [:]
         var derivedReady = false
     }
 
@@ -128,7 +127,7 @@ final class ChangeSetOracle: @unchecked Sendable {
             let expected = Self.difference(before, after)
             let uncovered = Self.derivedUncovered(before, after, commit?.set)
             // The derived data equals what the records give, after every transaction (`LibrarySchema21.discrepancies`).
-            let derived = after.derivedKeys.isEmpty && after.derivedCounts.isEmpty ? [] : try LibrarySchema21.discrepancies(db)
+            let derived = after.derivedKeys.isEmpty ? [] : try LibrarySchema21.discrepancies(db)
             lock.withLock {
                 transactions += 1
                 if !expected.isEmpty { visibleTransactions += 1 }
@@ -212,37 +211,31 @@ final class ChangeSetOracle: @unchecked Sendable {
             model.folders[id] = Image(feed: nil, bytes: bytes(row[1]))
         }
         model.queue = try db.rows("SELECT episode_id FROM queue ORDER BY position").compactMap { $0[0].integer }.filter { visible[$0] != nil }
-        if tables.contains("episode_list_keys"), tables.contains("feed_list_counts"), tables.contains("derived_fill") {
-            model.derivedReady = try db.scalar("SELECT EXISTS (SELECT 1 FROM derived_fill)") == 0
-            for row in try db.rows("SELECT * FROM episode_list_keys") {
-                guard let id = row[0].integer else { continue }
-                model.derivedKeys[id] = (row[1].integer, row.reduce(Data()) { $0 + bytes($1) })
-            }
-            for row in try db.rows("SELECT * FROM feed_list_counts") {
-                guard let id = row[0].integer else { continue }
-                model.derivedCounts[id] = row.reduce(Data()) { $0 + bytes($1) }
-            }
+        // Every library the store opens has the derived keys: without them the oracle cannot check them, and says so.
+        guard tables.contains("episode_list_keys"), tables.contains("derived_fill") else { throw OracleError.missingDerivedTables }
+        model.derivedReady = try db.scalar("SELECT EXISTS (SELECT 1 FROM derived_fill)") == 0
+        for row in try db.rows("SELECT \(LibrarySchema21.keyColumns.joined(separator: ", ")) FROM episode_list_keys") {
+            guard let id = row[0].integer else { continue }
+            model.derivedKeys[id] = (row[1].integer, row.reduce(Data()) { $0 + bytes($1) })
         }
         return model
     }
 
-    /// Whether a transaction changed any derived key or counts row of what is shown, once they are complete.
+    enum OracleError: Error { case missingDerivedTables }
+
+    /// Whether a transaction changed any derived key row of what is shown, once they are complete.
     static func derivedChanged(_ before: Model, _ after: Model) -> Bool {
         guard before.derivedReady, after.derivedReady else { return false }
-        if before.derivedCounts != after.derivedCounts { return true }
         return Set(before.derivedKeys.keys).union(after.derivedKeys.keys).contains { before.derivedKeys[$0]?.bytes != after.derivedKeys[$0]?.bytes }
     }
 
-    /// The derived keys and counts a transaction changed that its set does not cover, once they are complete. A key row of
-    /// an episode shown before or after must belong to an episode the set names, or to a podcast it names (a podcast's
-    /// change carries its episodes); a counts row of a podcast shown before or after, to a podcast the set names or one an
-    /// episode it names belongs or belonged to. Rows of what is not shown (staged, hidden) are no visible change.
+    /// The derived keys a transaction changed that its set does not cover, once they are complete. A key row of an episode
+    /// shown before or after must belong to an episode the set names, or to a podcast it names (a podcast's change carries
+    /// its episodes). Rows of what is not shown (staged, hidden) are no visible change.
     static func derivedUncovered(_ before: Model, _ after: Model, _ set: LibraryChangeSet?) -> [String] {
         guard before.derivedReady, after.derivedReady else { return [] }
         let feeds = Set(set.map { Array($0.feeds.keys) } ?? [])
         let episodes = set?.episodes ?? [:]
-        var episodeFeeds = Set<Int64>()
-        for change in episodes.values { if let feed = change.feed { episodeFeeds.insert(feed) }; if let former = change.formerFeed { episodeFeeds.insert(former) } }
         var found: [String] = []
         for id in Set(before.derivedKeys.keys).union(after.derivedKeys.keys) {
             let old = before.derivedKeys[id], new = after.derivedKeys[id]
@@ -251,10 +244,6 @@ final class ChangeSetOracle: @unchecked Sendable {
             if let feed = old?.feed, feeds.contains(feed) { continue }
             if let feed = new?.feed, feeds.contains(feed) { continue }
             found.append("the key row of episode \(id) changed")
-        }
-        for id in Set(before.derivedCounts.keys).union(after.derivedCounts.keys) where before.derivedCounts[id] != after.derivedCounts[id] {
-            guard before.feeds[id] != nil || after.feeds[id] != nil, !feeds.contains(id), !episodeFeeds.contains(id) else { continue }
-            found.append("the counts of podcast \(id) changed")
         }
         return found.sorted()
     }

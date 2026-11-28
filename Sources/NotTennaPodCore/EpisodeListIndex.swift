@@ -23,7 +23,7 @@ public enum EpisodeListSpec: Equatable, Sendable {
     /// A podcast's list: its filter, and its order with the global default already applied.
     case feed(Int64, FeedEpisodeFilter, FeedEpisodeSortOrder)
 
-    /// A podcast's list as its page shows it (`LibraryFeed.filteredDisplayEpisodes`).
+    /// A podcast's list as its page shows it: its filter, in its sort order (the global default when it has none).
     public static func feed(_ feed: LibraryFeed, globalSort: FeedEpisodeSortOrder) -> Self {
         let order = feed.episodeSortOrderCode.flatMap(FeedEpisodeSortOrder.init(rawValue:)) ?? .global
         let resolved = order == .global ? (globalSort == .global ? .dateNewest : globalSort) : order
@@ -107,7 +107,7 @@ public enum EpisodeListSpec: Equatable, Sendable {
         }
     }
 
-    /// `EpisodeListQueries.sorted`: nil when the keys are equal; NULL first ascending, last descending.
+    /// One sort column (`FeedItemSortQuery`): nil when the keys are equal; SQLite's NULL first ascending, last descending.
     private static func column(_ a: EpisodeListMember, _ b: EpisodeListMember, ascending: Bool) -> Bool? {
         guard case .integer(let left) = a.key, case .integer(let right) = b.key else { return nil }
         if left == right { return nil }
@@ -195,7 +195,6 @@ public struct EpisodeListIndex {
     }
 
     public var count: Int { list.count }
-    public func contains(_ id: Int64) -> Bool { members[id] != nil }
     public var metrics: ChunkedOrderedList<EpisodeListMember>.Metrics {
         get { list.metrics }
         set { list.metrics = newValue }
@@ -205,7 +204,6 @@ public struct EpisodeListIndex {
     public mutating func ids(_ range: Range<Int>) -> [Int64] { list.elements(range).map(\.id) }
     /// Every member in order (explicit: select all, the pager, tests).
     public var allIDs: [Int64] { list.all.map(\.id) }
-    public mutating func rank(of id: Int64) -> Int? { members[id].flatMap { list.rank(of: $0) } }
 
     /// Applies the current state of changed episodes: `changes[id]` is the episode with its podcast now, or nil when it is
     /// gone from the library. An episode not named keeps its place.
@@ -269,14 +267,15 @@ extension EpisodeListIndex {
 }
 
 extension LibraryScreenMirror {
-    /// The Inbox badge and drawer row: NEW episodes of subscribed feeds (`NavigationCounters.inbox`), from the counts.
+    /// The Inbox badge and drawer row: NEW episodes of subscribed feeds (`NavigationCounters.inbox`), from the counts; the frozen whole-library reference is `FullReloadReference.inboxCount`.
     public var inboxCount: Int {
         feeds.reduce(0) { total, feed in
             feed.subscriptionState == .subscribed ? total + Int(counts[feed.id]?.new ?? 0) : total
         }
     }
 
-    /// Each subscribed feed's counter under `counter` when above zero (`SubscriptionListQueries.counters`), from the counts.
+    /// Each subscribed feed's counter under `counter` when above zero (`DBReader.getNavDrawerData`'s feed counters), from
+    /// the counts.
     public func counters(_ counter: FeedCounter) -> [Int64: Int] {
         guard counter != .showNone else { return [:] }
         var result: [Int64: Int] = [:]

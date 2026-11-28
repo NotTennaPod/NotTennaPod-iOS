@@ -4,7 +4,11 @@ import Foundation
 /// The standalone library keeps it in `shownotes-scroll.json`; a server library in its `playback-library.json`.
 @MainActor
 public final class ShownotesScrollStore {
-    private struct Position: Codable, Equatable {
+    /// A saved-data identifier, never renamed.
+    public nonisolated static let fileName = "shownotes-scroll.json"
+
+    /// `shownotes-scroll.json`'s format.
+    struct Position: Codable, Equatable {
         let episodeID: Int64
         let offset: Double
     }
@@ -17,9 +21,12 @@ public final class ShownotesScrollStore {
     public init(file: URL) throws {
         self.file = file
         library = nil
-        if let data = try SavedState.contents(of: file) {
-            position = try JSONDecoder().decode(Position.self, from: data)
-        }
+        position = try Self.value(in: file)
+    }
+
+    /// The position saved in `file`, as the store reads it; nil when there is none.
+    nonisolated static func value(in file: URL) throws -> Position? {
+        try SavedState.contents(of: file).map { try JSONDecoder().decode(Position.self, from: $0) }
     }
 
     /// A server library's position, kept in its `playback-library.json`.

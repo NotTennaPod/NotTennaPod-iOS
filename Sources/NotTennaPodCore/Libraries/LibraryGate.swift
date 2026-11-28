@@ -115,23 +115,13 @@ public final class LibraryGate: Sendable {
         for waiter in wake { waiter.resume(true) }
     }
 
-    /// Whether anything holds the gate (tests).
+#if DEBUG || NTP_TEST_SEAMS
+    /// Whether anything holds the gate (host and view tests).
     public var isHeld: Bool { state.withLock { $0.writer || $0.readers > 0 } }
 
-    /// Whether anyone waits for the gate (tests).
+    /// Whether anyone waits for the gate (host and view tests).
     public var hasWaiters: Bool { state.withLock { !$0.waiting.isEmpty } }
-
-    public func withShared<T>(_ body: () async throws -> T) async rethrows -> T {
-        await acquireShared()
-        defer { releaseShared() }
-        return try await body()
-    }
-
-    public func withExclusive<T>(_ body: () async throws -> T) async rethrows -> T {
-        await acquireExclusive()
-        defer { releaseExclusive() }
-        return try await body()
-    }
+#endif
 
     /// In arrival order: the first waiting writer alone once nobody holds the gate, or every reader before the first
     /// waiting writer.

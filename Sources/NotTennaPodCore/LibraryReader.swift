@@ -6,9 +6,7 @@ import Synchronization
 /// `bulk` for opens, search and statistics, so a long scan never delays a keyed read.
 ///
 /// Requests carry a token; `interrupt(_:)` cancels only that token's request: a running one is interrupted and rolls
-/// back, one not yet started is cancelled before it begins, and either throws `CancellationError`. The derived keys and
-/// counts are read only once the background fill is complete (`Failure.derivedDataNotReady` before, checked in the same
-/// read transaction).
+/// back, one not yet started is cancelled before it begins, and either throws `CancellationError`.
 public actor LibraryReader {
     public enum Role: String, Sendable { case quick, bulk }
 
@@ -17,16 +15,10 @@ public actor LibraryReader {
         public init() {}
     }
 
-    public enum Failure: Error, Equatable, Sendable {
-        case derivedDataNotReady
-    }
-
     /// What this reader did (all its calls, all builds): read transactions, rows, records decoded and their bytes, and
     /// SQLite's virtual-machine steps and page-cache lookups.
     public struct Metrics: Equatable, Sendable {
         public var readTransactions = 0
-        public var keyRows = 0
-        public var countRows = 0
         public var recordRows = 0
         public var recordsDecoded = 0
         public var bytesDecoded = 0
@@ -138,11 +130,11 @@ public actor LibraryReader {
         case .run: break
         }
         defer { control.state.withLock { state in state.running = nil; state.cancelled.remove(token) } }
-        let steps = connection.statementSteps, pages = connection.pageLookups
+        let steps = connection.statementSteps, pages = connection.pagesFetched
         defer {
             metrics.readTransactions += 1
             metrics.statementSteps += connection.statementSteps - steps
-            metrics.pagesFetched += connection.pageLookups - pages
+            metrics.pagesFetched += connection.pagesFetched - pages
         }
         do {
             let result = try connection.transaction(write: false) { try body(connection) }
@@ -153,73 +145,6 @@ public actor LibraryReader {
         }
     }
 
-    /// Whether the background fill is complete in this reader's snapshot.
-    public func derivedReady(token: Token? = nil) throws -> Bool {
-        try read(token: token) { try Self.isReady($0) }
-    }
-
-    private static func isReady(_ database: LibrarySQLite) throws -> Bool { try LibrarySchema21.isComplete(database) }
-
-    private static func requireReady(_ database: LibrarySQLite) throws {
-        guard try isReady(database) else { throw Failure.derivedDataNotReady }
-    }
-
-    /// The list keys of `ids` (hidden ones included, flagged), in the order given; IDs with no episode are left out.
-    public func keys(ids: [Int64], token: Token? = nil) throws -> [EpisodeListKeys] {
-        let found: [Int64: EpisodeListKeys] = try read(token: token) { database in
-            try Self.requireReady(database)
-            var found: [Int64: EpisodeListKeys] = [:]
-            for chunk in Self.chunks(ids) {
-                for row in try database.rows("SELECT \(Self.keyList) FROM episode_list_keys WHERE id IN (SELECT value FROM json_each(?))", [.text(chunk)]) {
-                    let keys = try EpisodeListKeys(row: row)
-                    found[keys.id] = keys
-                }
-            }
-            return found
-        }
-        metrics.keyRows += found.count
-        return ids.compactMap { found[$0] }
-    }
-
-    /// The list keys of one feed's episodes (hidden ones included, flagged), newest first, equal dates by ID.
-    public func keys(feed: Int64, token: Token? = nil) throws -> [EpisodeListKeys] {
-        let keys = try read(token: token) { database in
-            try Self.requireReady(database)
-            return try database.rows("SELECT \(Self.keyList) FROM episode_list_keys WHERE feed_id = ? ORDER BY pub_ms DESC, id", [.integer(feed)])
-                .map(EpisodeListKeys.init(row:))
-        }
-        metrics.keyRows += keys.count
-        return keys
-    }
-
-    /// The visible counts of `feeds` (every feed when nil) that lists show: a pinned removal or a hidden podcast has none.
-    /// A shown feed with no episodes has zero counts.
-    public func counts(feeds: [Int64]? = nil, token: Token? = nil) throws -> [Int64: FeedListCounts] {
-        let counts: [Int64: FeedListCounts] = try read(token: token) { database in
-            try Self.requireReady(database)
-            let columns = "c.feed_id, " + LibrarySchema21.countColumns.map { "c.\($0)" }.joined(separator: ", ")
-            var result: [Int64: FeedListCounts] = [:]
-            let shown = Self.listedFeedCondition("f.id")
-            func add(_ rows: [[LibrarySQLValue]]) throws { for row in rows { let value = try FeedListCounts(row: row); result[value.feedID] = value } }
-            if let feeds {
-                for chunk in Self.chunks(feeds) {
-                    try add(database.rows("SELECT \(columns) FROM feed_list_counts c JOIN feeds f ON f.id = c.feed_id WHERE c.feed_id IN (SELECT value FROM json_each(?)) AND \(shown)", [.text(chunk)]))
-                    for row in try database.rows("SELECT f.id FROM feeds f WHERE f.id IN (SELECT value FROM json_each(?)) AND \(shown)", [.text(chunk)]) {
-                        if let id = row[0].integer, result[id] == nil { result[id] = FeedListCounts(feedID: id) }
-                    }
-                }
-            } else {
-                try add(database.rows("SELECT \(columns) FROM feed_list_counts c JOIN feeds f ON f.id = c.feed_id WHERE \(shown)"))
-                for row in try database.rows("SELECT f.id FROM feeds f WHERE \(shown)") {
-                    if let id = row[0].integer, result[id] == nil { result[id] = FeedListCounts(feedID: id) }
-                }
-            }
-            return result
-        }
-        metrics.countRows += counts.count
-        return counts
-    }
-
     /// The headers (no episodes) of the feeds lists show, title order (`FeedLibraryStore.feeds()`'s order).
     public func listFeedHeaders(token: Token? = nil) throws -> [LibraryFeed] {
         try read(token: token) { database in
@@ -227,32 +152,10 @@ public actor LibraryReader {
         }
     }
 
-    /// The episodes of `ids` that lists show (not staged hidden, of a feed lists show), in the order given.
-    public func listEpisodes(ids: [Int64], token: Token? = nil) throws -> [LibraryEpisode] {
-        let found: [Int64: LibraryEpisode] = try read(token: token) { database in
-            var found: [Int64: LibraryEpisode] = [:]
-            for chunk in Self.chunks(ids) {
-                for row in try database.rows(Self.listEpisodesStatement(), [.text(chunk)]) {
-                    let episode: LibraryEpisode = try decode(row[0])
-                    found[episode.id] = episode
-                }
-            }
-            return found
-        }
-        return ids.compactMap { found[$0] }
-    }
-
     /// The player's podcast, also while it is a pinned removal or hidden (`FeedLibraryStore.playbackFeed`): never for lists.
     public func playerFeedHeader(id: Int64, token: Token? = nil) throws -> LibraryFeed? {
         try read(token: token) { database in
             try database.rows("SELECT record FROM feeds WHERE id = ?", [.integer(id)]).first.map { try decodeHeader($0[0]) }
-        }
-    }
-
-    /// The player's episode, whatever its podcast's visibility (`FeedLibraryStore.episode(id:)`): never for lists.
-    public func playerEpisode(id: Int64, token: Token? = nil) throws -> LibraryEpisode? {
-        try read(token: token) { database in
-            try database.rows("SELECT record FROM episodes WHERE id = ?", [.integer(id)]).first.map { try decode($0[0]) }
         }
     }
 
@@ -276,21 +179,8 @@ public actor LibraryReader {
         return feed
     }
 
-    private static let keyList = LibrarySchema21.keyColumns.joined(separator: ", ")
-
-    /// A feed lists show: not a pinned removal, not hidden, not the server's pinned removal (`hiddenFeedsCondition`). Each
-    /// source is probed by the feed's own key, so a keyed read never scans the podcast mappings.
-    static func listedFeedCondition(_ column: String) -> String {
-        "NOT EXISTS (SELECT 1 FROM pinned_feed_removals WHERE feed_id = \(column))"
-            + " AND NOT EXISTS (SELECT 1 FROM ntp_hidden_feeds WHERE feed_id = \(column))"
-            + " AND NOT EXISTS (SELECT 1 FROM ntp_podcasts p WHERE p.feed_id = \(column) AND p.pinned_removal = 1)"
-    }
-
-    /// The list reads' statements, built from a feed visibility condition (production: `listedFeedCondition`).
-    static func listEpisodesStatement(_ shown: (String) -> String = listedFeedCondition) -> String {
-        "SELECT e.record FROM episodes e WHERE e.id IN (SELECT value FROM json_each(?)) AND NOT EXISTS (SELECT 1 FROM ntp_hidden_episodes h WHERE h.episode_id = e.id) AND \(shown("e.feed_id"))"
-    }
-    static func listFeedHeadersStatement(_ shown: (String) -> String = listedFeedCondition) -> String {
+    /// The list reads' statement, built from a feed visibility condition (production: `LibraryVisibility.feedShown`).
+    static func listFeedHeadersStatement(_ shown: (String) -> String = LibraryVisibility.feedShown) -> String {
         "SELECT f.record FROM feeds f WHERE \(shown("f.id")) ORDER BY f.title COLLATE NOCASE ASC, f.id"
     }
 

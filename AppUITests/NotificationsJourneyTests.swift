@@ -77,7 +77,7 @@ final class NotificationsJourneyTests: XCTestCase {
         app.launch()
     }
     @MainActor private func logTitles(_ app: XCUIApplication, expecting count: Int) -> [String] {
-        XCTAssertTrue(app.otherElements["downloadLogSheet"].waitForExistence(timeout: 15), "Download log open")
+        XCTAssertTrue(app.otherElements["downloadLogSheet"].waitUntilExists(timeout: 15), "Download log open")
         let rows = app.cells.matching(identifier: "downloadLogRow")
         _ = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == %d", count), object: rows)], timeout: 10)
         return app.staticTexts.matching(identifier: "downloadLogTitle").allElementsBoundByIndex.map(\.label)
@@ -114,12 +114,7 @@ final class NotificationsJourneyTests: XCTestCase {
         let app = XCUIApplication(), library = UUID().uuidString
         launch(app, library: library)
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:\(episodes.port)/feed.xml")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 10)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:\(episodes.port)/feed.xml")
 
         // 1. The download fails while the app is in the background: the notification is handed over.
         try await failInBackground(app, episodes, request: 1)

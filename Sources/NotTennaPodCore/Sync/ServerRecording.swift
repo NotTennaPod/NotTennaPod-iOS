@@ -12,8 +12,13 @@ public enum ServerRecordingError: Error, Equatable, Sendable, CustomStringConver
     case alreadyAServerLibrary
     case unknownRegistration(String)
     case corruptState(String)
+    /// A fetch without its record-level parse (`FetchedFeed.catalog`) reached a server library's refresh or subscription:
+    /// every fetch for a server library makes one (the parity parse, PROTOCOL §9.4), so it is refused, nothing written.
+    case missingRecordLevelParse
+#if NTP_TEST_SEAMS
     /// Test failure injection (`FeedLibraryStore.recorderFailureInjection`).
     case injectedFailure
+#endif
     /// A fact larger than the server accepts (PROTOCOL §6.13 `max_framed_fact_bytes`): it is never numbered. A person's
     /// action that needs it changes nothing (a queue sort of a very long queue); playback keeps its listening here.
     case factTooLarge(type: String, bytes: Int)
@@ -31,7 +36,10 @@ public enum ServerRecordingError: Error, Equatable, Sendable, CustomStringConver
         case .alreadyAServerLibrary: "already a server library"
         case .unknownRegistration(let op): "unknown registration \(op)"
         case .corruptState(let detail): "corrupt server state: \(detail)"
+        case .missingRecordLevelParse: "a fetch without its record-level parse reached a server library"
+#if NTP_TEST_SEAMS
         case .injectedFailure: "injected recorder failure"
+#endif
         case .factTooLarge(let type, let bytes): "a \(type) fact of \(bytes) bytes is larger than the server accepts"
         case .cutBlockedByRefusedListening(let intent): "a \(intent) would cover listening the server refused"
         }
@@ -144,13 +152,6 @@ enum ServerIntent: Equatable, Sendable {
         default: true
         }
     }
-
-    /// The code that maps this intent's facts; nil when recording maps it completely.
-    var ownedBy: String? {
-        switch self {
-        default: nil
-        }
-    }
 }
 
 /// An account-level policy change (PROTOCOL §15.4 `.accountPolicy`).
@@ -181,6 +182,23 @@ struct ServerLibraryContext: Equatable, Sendable {
     let namespace: String
     let installID: String
     let mainAuthor: String
+
+    /// The row of a server library, nil for a library without one (standalone); a row missing a value is corrupt.
+    static func stored(_ database: LibrarySQLite) throws -> ServerLibraryContext? {
+        guard let row = try database.rows("SELECT library_id, account_id, namespace, install_id, main_author FROM ntp_library WHERE id = 1").first else {
+            return nil
+        }
+        let values = row.map { value -> String? in if case .text(let text) = value { text } else { nil } }
+        guard values.count == 5, let library = values[0], let account = values[1], let namespace = values[2],
+              let install = values[3], let author = values[4] else { throw ServerRecordingError.corruptState("ntp_library") }
+        return ServerLibraryContext(libraryID: library, accountID: account, namespace: namespace, installID: install, mainAuthor: author)
+    }
+
+    /// The row of a server library; a library without one is corrupt here (only server-library paths read it).
+    static func read(_ database: LibrarySQLite) throws -> ServerLibraryContext {
+        guard let context = try stored(database) else { throw ServerRecordingError.corruptState("ntp_library") }
+        return context
+    }
 }
 
 /// What first attachment writes into a new library's `ntp_library` (PROTOCOL §15.4).
@@ -222,6 +240,10 @@ final class ChangeCapture: @unchecked Sendable {
     var queueBefore: [Int64] = []
     /// The action's clock (`client_time`).
     var clientTime: Date
+    /// The server identity the write seam read at the start of this transaction, which the body's reads use: nothing a
+    /// recorded write runs changes it (a fork, a rotation and an installation transition each run in a transaction of
+    /// their own).
+    var context: ServerLibraryContext?
 
     // What the body tells the recorder about the operation (the intent's details).
     /// Each insertion an add or an Undo made, as it executed it: what its `place` is resolved from (PROTOCOL §7.6, §15.4

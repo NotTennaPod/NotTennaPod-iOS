@@ -396,9 +396,10 @@ extension FeedLibraryStore {
 
     /// How each local feed is known to the account now.
     func bindingsForTesting() throws -> [Int64: PodcastBinding] {
-        guard let context = serverContext else { return [:] }
+        guard isServerLibrary else { return [:] }
+        let context = try serverLibraryContext()
         let session = RecordingSession(intent: .local, capture: ChangeCapture(clientTime: Date()),
-                                       writer: ServerOutboxWriter(database: database, context: context, failAfter: nil), clientTime: 0, now: 0)
+                                       writer: ServerOutboxWriter(database: database, context: context), clientTime: 0, now: 0)
         var result: [Int64: PodcastBinding] = [:]
         for row in try database.rows("SELECT id FROM feeds") { if let id = row[0].integer { result[id] = try binding(id, session) } }
         return result
@@ -456,6 +457,7 @@ extension ServerRecordingCoverageTests {
         async throws -> (feed: LibraryFeed, registration: String, drafts: [String], small: [Int64], large: Int64) {
         var fetched = ServerLibraryFixture.fetched(source, count: 3)
         fetched.feed.episodes[2].title = ServerOwedReplayTests.largeTitle
+        fetched.recatalog()
         let feed = try await fixture.store.insert(fetched)
         let ids = feed.episodes.map(\.id).sorted()
         let large = try #require(feed.episodes.first { $0.details.identifier == "guid-3" }).id
@@ -482,11 +484,11 @@ extension ServerRecordingCoverageTests {
             try await store.resolveRegistration(opID: chain.registration, .init(podcastID: ids.podcast, generationID: ids.generation, mode: "created", decisionID: nil))
             let numbered = try fixture.newFacts(after: before)
             #expect(numbered.map(\.opID) == [chain.drafts[0]], "only the first is numbered")
-            #expect(try fixture.rows("SELECT op_id, state FROM ntp_drafts WHERE registration_op = '\(chain.registration)' ORDER BY author_seq")
-                    == [[chain.drafts[1], "refused_too_large"], [chain.drafts[2], "waiting"]])
+            #expect(try fixture.rows("SELECT d.op_id, CASE WHEN r.subject IS NULL THEN 'waiting' ELSE 'refused' END FROM ntp_drafts d LEFT JOIN ntp_refused r ON r.kind = 'draft' AND r.subject = d.op_id WHERE d.registration_op = '\(chain.registration)' ORDER BY d.author_seq")
+                    == [[chain.drafts[1], "refused"], [chain.drafts[2], "waiting"]])
             for draft in chain.drafts.dropFirst() { #expect(!(try fixture.overlays(opID: draft)).isEmpty, "\(draft) keeps its overlays") }
             #expect(try await store.episode(id: chain.large)?.userState.isFavorite == true, "the change stays shown")
-            #expect(try await store.serverAttentionItems().map(\.kind) == [.refusedTooLarge(podcastTitle: "Show")])
+            #expect(try await store.serverAttentionItems().map(\.kind) == [.refusedWork(.podcastChange, title: "Show")])
             #expect(try fixture.rows("SELECT state FROM ntp_registrations WHERE op_id = '\(chain.registration)'") == [["resolved"]])
             #expect(try await store.serverUnsentChanges() >= 2, "both are kept as unsent")
             // Another registration's chain is unaffected (the large episode's draft of it waits behind it the same way).

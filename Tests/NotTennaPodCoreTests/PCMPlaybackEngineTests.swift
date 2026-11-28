@@ -30,32 +30,37 @@ import Testing
         var configure: ((Transport) -> Void)?
         let ticker = Ticker()
     }
-    actor DurationGate {
-        private var pending: [CheckedContinuation<Int64, Never>?] = []
+    /// Holds each new output's first enqueue, so that preparation stays in flight (output made, not ready) until it is
+    /// released. Outputs are numbered in the order they are made: one per preparation (a load, a seek that rebuilds
+    /// before the first is ready). Once one is released, later outputs are not held.
+    @MainActor final class PreparationGate {
+        private var held: [Transport] = []
         private var closed = false
-        func duration() async -> Int64 {
-            if closed { return 600 }
-            return await withCheckedContinuation { pending.append($0) }
+        func attach(_ outputs: Outputs) {
+            outputs.configure = { [weak self] transport in
+                guard let self, !self.closed else { return }
+                transport.hold = true; self.held.append(transport)
+            }
         }
-        func requestCount() -> Int { pending.count }
-        func releaseAll() {
-            closed = true
-            for index in pending.indices { release(index) }
-        }
+        func requestCount() async -> Int { held.count }
         func waitForCount(_ count: Int) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while pending.count < count && ContinuousClock.now < deadline { await Task.yield() }
-            try #require(pending.count >= count)
+            while !(held.count >= count && held[count - 1].pending != nil) && ContinuousClock.now < deadline { await Task.yield() }
+            try #require(held.count >= count && held[count - 1].pending != nil)
         }
-        func release(_ index: Int) { let c = pending[index]; pending[index] = nil; c?.resume(returning: 600) }
+        func release(_ index: Int) async { closed = true; held[index].hold = false; held[index].release() }
+        func releaseAll() async {
+            closed = true
+            for transport in held { transport.hold = false; transport.release() }
+        }
     }
 
     func withPlayer(nativeOutput: Bool = false,
                             speed: Float = 1, skipSilence: Bool = false,
-                            maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
+                            maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4, decodingFrames: Int? = nil,
                             events: PCMPlaybackEngine.EventSourceFactory? = nil,
                             pauseOnDisconnect: Bool = true,
-                            duration: (@Sendable (URL) async throws -> Int64)? = nil,
+                            gate: PreparationGate? = nil,
                             minimumQueuedSeconds: Double = 0, fixtureFrames: Int = 28_800,
                             _ body: (FeedLibraryStore, PlaybackCoordinator, PCMPlaybackEngine, Outputs, Clock, Driver) async throws -> Void) async throws {
         let (url, _) = try PCMTestFixture.waveFixture(frames: fixtureFrames)
@@ -67,8 +72,9 @@ import Testing
             source: "https://example.test/feed", responseURL: URL(string: "https://example.test/feed")!,
             validator: nil, permanentRedirectURL: nil))
         let outputs = Outputs(); let clock = Clock(); let driver = Driver()
+        gate?.attach(outputs)
         let engine = PCMPlaybackEngine(driver: driver, makeFactory: { url in
-            var factory = try PCMRecoveryFactory(url: url, maximumOutputFrames: maximumOutputFrames,
+            var factory = try PCMRecoveryFactory(nativeSourceURL: url, decodingFrames: decodingFrames, maximumOutputFrames: maximumOutputFrames,
                                        maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: {
                 if nativeOutput {
                     let t = NativeSampleBufferTransport(muted: true)
@@ -79,7 +85,7 @@ import Testing
             })
             factory.minimumQueuedSeconds = minimumQueuedSeconds
             return factory
-        }, source: { _ in url }, duration: duration, events: events, pauseOnDisconnect: pauseOnDisconnect,
+        }, source: { _ in url }, events: events, pauseOnDisconnect: pauseOnDisconnect,
             positionTicker: nativeOutput ? PlaybackPositionTicker() : outputs.ticker, now: { clock.now })
         let player = PlaybackCoordinator(store: store, engine: engine, preferences: { _ in
             var preferences = PlaybackPreferences(); preferences.end.smartMarkAsPlayedSeconds = 0
@@ -117,21 +123,6 @@ import Testing
             #expect(try await store.queue().isEmpty)
             #expect(try await store.playbackSession() == nil)
         }
-    }
-
-    @Test(arguments: ["media", ""])
-    func opaqueMP3DurationRetainsOriginalMeasuredPadding(fileExtension: String) async throws {
-#if SWIFT_PACKAGE
-        let source = try #require(Bundle.module.url(forResource: "playback-30sec", withExtension: "mp3", subdirectory: "Fixtures"))
-#else
-        let source = try #require(Bundle(for: PCMEngineFixtures.self).url(forResource: "playback-30sec", withExtension: "mp3"))
-#endif
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent(fileExtension.isEmpty ? "download" : "download.\(fileExtension)")
-        try FileManager.default.copyItem(at: source, to: url)
-        #expect(abs(try await PCMPlaybackEngine.mediaDuration(url, contentType: "audio/mpeg") - 30040) <= 100)
     }
 
     @Test func completionAdvancesQueueAndOldOutputCannotAffectSuccessor() async throws {
@@ -199,8 +190,8 @@ import Testing
     }
 
     @Test func replacedPreparationCannotPublishOrDeactivateNewEpisode() async throws {
-        let gate = DurationGate()
-        try await withPlayer(duration: { _ in await gate.duration() }) { _, player, engine, outputs, _, driver in
+        let gate = PreparationGate()
+        try await withPlayer(gate: gate) { _, player, engine, outputs, _, driver in
             try await player.select(episodeID: 1)
             try await gate.waitForCount(1)
             try await wait { outputs.values.count == 1 }
@@ -221,8 +212,8 @@ import Testing
     }
 
     @Test func pauseAndSpeedDuringPreparationRemainPausedAndImmediateSeekReportsTarget() async throws {
-        let gate = DurationGate()
-        try await withPlayer(duration: { _ in await gate.duration() }) { _, player, engine, outputs, _, _ in
+        let gate = PreparationGate()
+        try await withPlayer(gate: gate) { _, player, engine, outputs, _, _ in
             try await player.select(episodeID: 1)
             try await gate.waitForCount(1)
             try await player.setSpeed(2)
@@ -292,8 +283,12 @@ import Testing
             #expect(engine.reading?.sample.positionMilliseconds == 0)
             if !playing { try await player.play(); try await wait { outputs.values[0].playing } }
             try await drain(outputs.values[0]) { player.phase == .idle }
-            var bytes = try expected(input[..<8192], speed: 1, skipSilence: initial)
-            bytes.append(try expected(input[8192...], speed: 2, skipSilence: !initial))
+            // What the renderer held keeps its old processing; everything after it is processed with the new choice.
+            // The fixture starts loud, so the queued output is the first input samples one to one.
+            let boundary = queued.count / MemoryLayout<Int16>.size
+            #expect(try expected(input[..<boundary], speed: 1, skipSilence: initial) == queued)
+            var bytes = try expected(input[..<boundary], speed: 1, skipSilence: initial)
+            bytes.append(try expected(input[boundary...], speed: 2, skipSilence: !initial))
             #expect(try payload(outputs.values[0]) == bytes)
             #expect(outputs.values.count == 1)
         }
@@ -301,10 +296,10 @@ import Testing
 
     @Test(arguments: [false, true])
     func silenceChangesDuringPreparationAndSeekKeepLatestChoiceAndPausedIntent(initial: Bool) async throws {
-        let gate = DurationGate()
+        let gate = PreparationGate()
         let (url, input) = try PCMTestFixture.waveFixture()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        try await withPlayer(skipSilence: initial, duration: { _ in await gate.duration() }) { _, player, engine, outputs, _, _ in
+        try await withPlayer(skipSilence: initial, gate: gate) { _, player, engine, outputs, _, _ in
             try await player.select(episodeID: 1)
             try await gate.waitForCount(1)
             try await player.setSkipSilence(!initial)
@@ -350,22 +345,6 @@ import Testing
         samples += try rate?.process(tail) ?? tail
         samples += rate?.finish() ?? []
         return samples.withUnsafeBytes { Data($0) }
-    }
-
-    @Test func missingDownloadedFileFailsPreparationInsteadOfHanging() async throws {
-        let missing = URL(fileURLWithPath: "/nonexistent/\(UUID()).media")
-        await #expect(throws: (any Error).self) {
-            try await PCMPlaybackEngine.mediaDuration(missing, contentType: "audio/mpeg")
-        }
-    }
-
-    @Test func corruptOpaqueFileFailsPreparationDespiteDeclaredAudioType() async throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).media")
-        try Data("This file is not audio".utf8).write(to: url)
-        defer { try? FileManager.default.removeItem(at: url) }
-        await #expect(throws: (any Error).self) {
-            try await PCMPlaybackEngine.mediaDuration(url, contentType: "audio/mpeg")
-        }
     }
 
     func drain(_ output: Transport, until condition: () -> Bool) async throws {

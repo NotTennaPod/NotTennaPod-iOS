@@ -29,7 +29,7 @@ import Testing
         // fixtures are checked for complete duration and audible content only.
         if name == "tone-vorbis.ogg" { return .init(samples: nil, frames: 384_000, channels: 2, sampleRate: 48_000) }
         if name.contains("opus") { return .init(samples: nil, frames: 384_648, channels: 1, sampleRate: 48_000) }
-        let decoder = try NativePCMDecoder(url: fixture(name))
+        let decoder = try PCMReferenceDecoder(url: fixture(name))
         var result: [Int16] = []
         while let packet = try await decoder.next() { result += packet.samples }
         await decoder.cancel()
@@ -68,8 +68,7 @@ import Testing
         let owner = PCMPlaybackFactory(cacheDirectory: root, makeTransport: {
             let output = SampleBufferPCMOutputTests.Transport(); outputs.append(output); return output
         })
-        let factory = try await owner.make(.remote(url, proxy: proxy, credentials: credentials))
-        #expect(factory.providesSourceDuration)
+        let factory = try await owner.selected(url, proxy: proxy, credentials: credentials)
         for processed in [false, true] {
             if processed { server.stop() }
             let parameters = PCMRecoverySession.Parameters(speed: processed ? speed : 1, skipSilence: processed)
@@ -104,8 +103,16 @@ import Testing
         #expect(server.requests.count == 1 && outputs.count == 2)
     }
 
-    // Configurations: direct/proxy crossed with declared/unknown length.
-    @Test(arguments: names, [0, 1, 2, 3])
+    /// Configurations: 0 direct and 1 proxy with the length declared, 2 direct and 3 proxy with it unknown. FULL crosses
+    /// every file with every configuration. Below FULL each file plays once, so every file still plays completely and
+    /// is saved as completed, and the configurations rotate so that every format family meets an unknown length
+    /// (MP3 30sec, Ogg Opus, Matroska, WAV, FLAC variable-table, ADTS, MP4 tone) and the proxy meets five
+    /// (MP3, FLAC, Ogg, Matroska, ADTS); every request carries the episode's login in every configuration.
+    nonisolated static let routes: [(String, Int)] = TestSeeds.pick(names.flatMap { name in (0..<4).map { (name, $0) } }, short: [
+        ("playback-30sec.mp3", 2), ("padded.mp3", 1), ("tone-vorbis.ogg", 0), ("tone-opus.ogg", 3), ("tone-opus.webm", 3),
+        ("tone.wav", 2), ("tone.flac", 1), ("tone.aac", 3), ("tone.m4a", 2), ("tone-tail.m4a", 0), ("variable.flac", 0),
+        ("variable-table.flac", 2)])
+    @Test(arguments: routes)
     func capturedConnectionPlaysCompleteAudioAndSavesCompletion(name: String, configuration: Int) async throws {
         let proxyEnabled = configuration & 1 != 0, unknownLength = configuration & 2 != 0
         let root = URL.temporaryDirectory.appendingPathComponent("remote-routing-\(UUID())")
@@ -141,7 +148,7 @@ import Testing
         })
         let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), resolveFactory: { _, selected in
             #expect(selected == url)
-            return try await owner.make(.remote(selected, proxy: proxy, credentials: credentials))
+            return try await owner.selected(selected, proxy: proxy, credentials: credentials)
         }, positionTicker: outputs.ticker)
         defer { engine.unload() }
         let player = PlaybackCoordinator(store: store, engine: engine, preferences: { _ in
@@ -158,7 +165,13 @@ import Testing
             try await wait { player.phase == .paused || player.phase == .failed }
             try #require(player.phase == .paused, "Source failure: \(failures)")
             if !unknownLength, outputs.values.count == 1 {
-                #expect(server.requests.count == 1)
+                // The captured connection serves the beginning. A Matroska or Ogg file is then read where Media3 seeks
+                // too (the Cues; the Ogg duration's last page), with range requests, never by asking for the whole
+                // file again; every other format plays from that one request.
+                let later = server.requests.dropFirst(), positional = name.hasSuffix(".ogg") || name.hasSuffix(".webm")
+                #expect(server.requests.first?.headers["range"] == nil)
+                #expect(positional ? later.allSatisfy { $0.headers["range"] != nil } : later.isEmpty,
+                    "\(server.requests.map { $0.headers["range"] ?? "whole" })")
                 for (index, position) in [Int64(4000), 0].enumerated() {
                     try await player.seek(to: position)
                     try await wait { (outputs.values.count == index + 2 && player.phase == .paused) || player.phase == .failed }
@@ -220,7 +233,7 @@ import Testing
         })
         for attempt in 0..<2 {
             if attempt == 1 { original.stop(); target.stop() }
-            let factory = try await owner.make(.remote(original.url, proxy: PodcastProxy(), credentials: credentials))
+            let factory = try await owner.selected(original.url, proxy: PodcastProxy(), credentials: credentials)
             let session = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
             defer { session.close() }
             let output = try #require(outputs.values.last)
@@ -251,8 +264,9 @@ import Testing
             let attempt = attempts.withLock { $0 += 1; return $0 }
             if attempt == 1 {
                 if !partialPrefix { return .init(status: 503, body: Data()) }
-                // Valid ID3 prefix, but the chunked transfer stalls before its tag
-                // or terminal chunk. The relay read deadline triggers retry.
+                // Valid ID3 prefix, but the chunked transfer stalls before its tag or terminal chunk. The relay read
+                // deadline (shortened to 1 s for this test; `MediaStreamingTimeoutTests` checks the real eight
+                // seconds) triggers retry.
                 let prefix = Data([0x49, 0x44, 0x33, 4, 0, 0, 0, 12, 0, 0]) + Data(repeating: 0, count: 2038)
                 let wire = Data("800\r\n".utf8) + prefix + Data("\r\n".utf8)
                 return .init(headers: ["Content-Type": "audio/mpeg", "Transfer-Encoding": "chunked"], body: wire, keepConnectionOpen: true)
@@ -264,7 +278,9 @@ import Testing
         let owner = PCMPlaybackFactory(cacheDirectory: root, makeTransport: {
             let output = SampleBufferPCMOutputTests.Transport(); outputs.values.append(output); return output
         })
-        let factory = try await owner.make(.remote(server.url, proxy: PodcastProxy(), credentials: credentials))
+        let factory = try await PlaybackTestWaits.with(idleSeconds: 1) {
+            try await owner.selected(server.url, proxy: PodcastProxy(), credentials: credentials)
+        }
         let initial = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
         try await initial.prepare(); initial.close()
         #expect(server.requests.count == 2)
@@ -298,7 +314,7 @@ import Testing
             Issue.record("Cancelled detection must not allocate an output")
             return SampleBufferPCMOutputTests.Transport()
         })
-        let task = Task { try await owner.make(.remote(server.url, proxy: PodcastProxy())) }
+        let task = Task { try await owner.selected(server.url, proxy: PodcastProxy()) }
         try await wait { server.sentResponseCount == 1 }
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
@@ -317,7 +333,7 @@ import Testing
             return SampleBufferPCMOutputTests.Transport()
         })
         await #expect(throws: (any Error).self) {
-            let factory = try await owner.make(.remote(server.url, proxy: PodcastProxy()))
+            let factory = try await owner.selected(server.url, proxy: PodcastProxy())
             _ = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
         }
         #expect(server.requests.count == 1)

@@ -40,7 +40,6 @@ extension FeedLibraryStore {
     /// defers for). Returns how many records are held.
     @discardableResult
     func holdServerRecords(_ records: [ServerHeldRecord]) throws -> Int {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         try ensureServerExchangeTables()
         for chunk in Self.chunks(records) {
             let list = ContractJSON.array(chunk.map { held in
@@ -58,7 +57,7 @@ extension FeedLibraryStore {
     /// projected from the base. Nil when none is left to end.
     func releaseServerHolds(stillWaiting waiting: Set<String>, history: ServerHistoryOracle?, now: Int64,
                             limit: Int = 10) throws -> ServerUnitResult? {
-        guard let context = serverContext else { return nil }
+        let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         var released: [ServerRecordKey] = [], queued: Set<String> = []
         let list = ContractJSON.array(waiting.sorted().map(ContractJSON.string)).canonicalText
@@ -126,7 +125,6 @@ extension FeedLibraryStore {
 
     /// How many records a recovery holds (the log, tests).
     func serverHeldRecordCount() throws -> Int {
-        guard serverContext != nil else { return 0 }
         try ensureServerExchangeTables()
         return Int(try database.scalar("SELECT count(*) FROM ntp_recovery_holds"))
     }

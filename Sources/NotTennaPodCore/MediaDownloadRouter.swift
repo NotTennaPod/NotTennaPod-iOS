@@ -7,6 +7,9 @@ import Synchronization
 /// must use it). Everything else runs on the verified foreground engine, which
 /// keeps running with granted background time and pauses cleanly when that time ends.
 public final class MediaDownloadRouter: MediaTransferring, Sendable {
+    /// Room for a download, the same on both engines: the space iOS gives important, user-requested content (what
+    /// Settings shows as available, purgeable space included, which the system frees for it), as
+    /// `volumeAvailableCapacityForImportantUsage`; the raw free space only where the volume cannot say.
     public static let availableCapacity: @Sendable (URL) throws -> Int64 = { destination in
         let values = try destination.deletingLastPathComponent()
             .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])

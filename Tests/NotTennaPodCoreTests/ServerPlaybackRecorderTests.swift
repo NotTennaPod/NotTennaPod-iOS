@@ -360,7 +360,7 @@ extension ServerPlaybackRecorderTests {
             #expect(try await store.episode(id: small[0])?.userState.lastPlayedHistoryMilliseconds == nil)
             // Keep only on this device: the listening stays here, and the cuts cover it.
             let item = try #require(try await store.serverAttentionItems().first)
-            try await store.keepRefusedListeningOnThisDevice(item)
+            try await store.keepRefusedWork(item)
             #expect(try await store.serverAttentionItems().isEmpty)
             #expect(try await Self.image(fixture, large).prefix(4) == refusedImage.prefix(4), "kept as it was")
             #expect(try await store.pendingListeningForTesting(large).history != nil, "its listening is still this device's history")
@@ -396,7 +396,7 @@ extension ServerPlaybackRecorderTests {
             let player = StorePlayer(store)
             try await player.load(large); try await player.play(); try await player.listen(30); try await player.pause()
             let history = try #require(try await store.episode(id: large)?.userState.lastPlayedHistoryMilliseconds)
-            try await store.keepRefusedListeningOnThisDevice(try #require(try await store.serverAttentionItems().first))
+            try await store.keepRefusedWork(try #require(try await store.serverAttentionItems().first))
             // Kept for good: even once the episode's facts fit again (here, its history removal), its session never exports.
             await store.setServerFactBoundForTesting(nil)
             let receipt = try #require(try await store.removeFromPlaybackHistoryWithUndo(large))
@@ -427,7 +427,7 @@ extension ServerPlaybackRecorderTests {
             await store.setServerFactBoundForTesting(ServerOwedReplayTests.smallBound)
             let before = try fixture.outboxCount()
             #expect(try await Self.refusal { _ = try await store.clearPlaybackHistory() } == .cutBlockedByRefusedListening(intent: "historyClear"))
-            #expect(try await store.serverAttentionItems().map(\.kind) == [.refusedListening(episodeTitle: ServerOwedReplayTests.largeTitle)])
+            #expect(try await store.serverAttentionItems().map(\.kind) == [.refusedWork(.listening, title: ServerOwedReplayTests.largeTitle)])
             #expect(try fixture.outboxCount() == before)
             #expect(try await store.episode(id: large)?.userState.lastPlayedHistoryMilliseconds != nil, "the history is not cleared")
             await fixture.close()
@@ -450,8 +450,9 @@ extension ServerPlaybackRecorderTests {
             let before = try fixture.outboxCount()
             try await player.load(small[0])
             let due = try await store.transitionStateForTesting().due
-            #expect(due.map(\.refused) == [.tooLarge] && due.first?.transition.kind == .leave && due.first?.transition.episodeID == large)
-            #expect(try await store.serverAttentionItems().map(\.kind) == [.refusedListening(episodeTitle: ServerOwedReplayTests.largeTitle)])
+            #expect(due.count == 1 && due.first?.transition.kind == .leave && due.first?.transition.episodeID == large)
+            #expect(try await store.refusedDispositionForTesting(due.first?.op ?? "") == "refused")
+            #expect(try await store.serverAttentionItems().map(\.kind) == [.refusedWork(.listening, title: ServerOwedReplayTests.largeTitle)])
             #expect(try fixture.newFacts(after: before).filter { $0.type == "episode.leave" }.isEmpty)
             let history = try #require(try await store.episode(id: large)?.userState.lastPlayedHistoryMilliseconds)
             #expect(try await store.pendingListeningForTesting(large).history == history, "projections keep its history")
@@ -459,7 +460,7 @@ extension ServerPlaybackRecorderTests {
             #expect(differences.isEmpty, "\(differences.prefix(3))")
             #expect(try await Self.refusal { _ = try await store.clearPlaybackHistory() } == .cutBlockedByRefusedListening(intent: "historyClear"))
             await store.setServerFactBoundForTesting(nil)
-            #expect(try await store.retryRefusedListening())
+            #expect(try await store.retryRefusedWork())
             let leaves = try fixture.newFacts(after: before).filter { $0.type == "episode.leave" }
             let wire = try #require(try fixture.wireID(large))
             #expect(leaves.count == 1 && leaves.first?.episodeIDs == [wire])
@@ -485,22 +486,25 @@ extension ServerPlaybackRecorderTests {
             let before = try fixture.outboxCount()
             try await player.end(.switched)
             let due = try await store.transitionStateForTesting().due
-            #expect(due.map(\.refused) == [.tooLarge] && due.first?.transition.kind == .finalize, "\(due)")
+            #expect(due.count == 1 && due.first?.transition.kind == .finalize, "\(due)")
+            #expect(try await store.refusedDispositionForTesting(due.first?.op ?? "") == "refused", "the finalization's own refusal")
             let item = try #require(try await store.serverAttentionItems().first)
             let title = await ServerOwedReplayTests.largeTitle
-            #expect(item.kind == .refusedListening(episodeTitle: title))
+            #expect(item.kind == .refusedWork(.listening, title: title))
             let history = try #require(try await store.episode(id: large)?.userState.lastPlayedHistoryMilliseconds)
             #expect(try await store.pendingListeningForTesting(large).history == history, "projections keep its history")
             await store.setServerFactBoundForTesting(nil)
             if keep {
-                try await store.keepRefusedListeningOnThisDevice(item)
-                #expect(try await store.transitionStateForTesting().due.map(\.refused) == [.keptLocal])
-                #expect(!(try await store.retryRefusedListening()), "nothing to try: it is this device's")
+                try await store.keepRefusedWork(item)
+                let kept = try await store.transitionStateForTesting().due
+                #expect(kept.count == 1)
+                #expect(try await store.refusalStateForTesting(of: try #require(kept.first)) == .kept)
+                #expect(!(try await store.retryRefusedWork()), "nothing to try: it is this device's")
                 #expect(try fixture.newFacts(after: before).filter { $0.type == "session.finalize" }.isEmpty)
                 _ = try await store.clearPlaybackHistory()
                 #expect(try await store.pendingListeningForTesting(large).history == nil, "a later clear covers it")
             } else {
-                #expect(try await store.retryRefusedListening())
+                #expect(try await store.retryRefusedWork())
                 #expect(try fixture.newFacts(after: before).map(\.type) == ["session.finalize"])
                 #expect(try await store.transitionStateForTesting().due.isEmpty)
             }
@@ -514,7 +518,6 @@ extension ServerPlaybackRecorderTests {
 extension FeedLibraryStore {
     /// This device's unexported listening of an episode as every projection reads it (`ServerProjector.pendingListening`).
     func pendingListeningForTesting(_ localID: Int64) throws -> (lastPlayed: Int64?, history: Int64?) {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
-        return try unitProjector(context: context, now: 0).pendingListening(localID)
+        return try unitProjector(context: serverLibraryContext(), now: 0).pendingListening(localID)
     }
 }

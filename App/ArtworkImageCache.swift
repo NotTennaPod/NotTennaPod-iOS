@@ -69,10 +69,12 @@ enum ArtworkImageCache {
     /// What a relaunch forgets (tests): every picture kept in memory.
     static func removeAllFromMemory() { cache.removeAllObjects(); tracker.costs.withLock { $0 = [:] }; memorySources.removeAllObjects() }
 
-    /// The app's picture network rules (`MobileImageAccess`) for embedded chapter pictures read from a stream: the byte
-    /// limit now, nil when none may be fetched ("Cover images" off on a restricted network); and a wait for an
-    /// unrestricted network, after which deferred pictures are asked for again.
-    static var fetchAllowance: (@MainActor () async throws -> (bytes: Int, restricted: Bool)?)?
+    /// The app's picture network rules (`MobileImageAccess.admitted`) for embedded chapter pictures read from a stream: runs
+    /// the read with its network's allowance (its byte limit, and a request constrained to an unrestricted network it
+    /// was admitted on), or returns nil when none may be fetched ("Cover images" off on a restricted network); and a wait
+    /// for an unrestricted network, after which deferred pictures are asked for again.
+    static var admittedFetch: (@MainActor (_ fetch: @escaping @Sendable (AuxiliaryNetworkAdmission.Allowance) async throws -> Data?)
+        async throws -> Data?)?
     static var unrestrictedNetwork: (@MainActor () async throws -> Void)?
 
     /// One copy of each picture kept on disk (the Caches folder, which iOS may clear), like Glide's disk cache of

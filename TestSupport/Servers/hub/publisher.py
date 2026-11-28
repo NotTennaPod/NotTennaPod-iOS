@@ -31,6 +31,8 @@ from xml.sax.saxutils import escape, quoteattr
 
 from .httpserver import OwnedHTTPServer
 
+from fixture_range import byte_span, range_spec
+
 ROOT = Path(__file__).resolve().parents[3]
 CATALOGUE = Path(__file__).with_name("publisher.json")
 STATES = {"pass", "refuse", "silent"}
@@ -539,17 +541,11 @@ def _handler(publisher: Publisher):
 
         @staticmethod
         def span(header: str, size: int) -> tuple[int, int] | None:
-            if not header.startswith("bytes=") or "," in header:
+            # The publisher trims the range and reads a number without a hyphen as an open range (`bytes=0`).
+            spec = range_spec(header)
+            if spec is None:
                 return None
-            first, _, last = header[6:].strip().partition("-")
-            try:
-                if first == "":
-                    count = int(last)
-                    return (max(0, size - count), size - 1) if count > 0 else None
-                start = int(first)
-                end = min(int(last), size - 1) if last else size - 1
-            except ValueError:
-                return None
-            return (start, end) if start <= end and start < size else None
+            first, _, last = spec.strip().partition("-")
+            return byte_span(first, last, size)
 
     return Handler

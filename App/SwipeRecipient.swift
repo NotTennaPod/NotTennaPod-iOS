@@ -1,7 +1,7 @@
 import UIKit
 import NotTennaPodCore
 
-/// Adapts the configured list routes (Inbox, Episodes, Favorites and a podcast's list, plus Queue and History) to
+/// Adapts the configured list routes (Inbox, Episodes, Favorites, a podcast's list, Queue, History and Downloads) to
 /// existing recipients. App integration supplies normal download/list/notice handlers and captured guarded targets.
 @MainActor final class SwipeRecipient {
     private let preferences: SwipePreferenceStore
@@ -20,7 +20,7 @@ import NotTennaPodCore
         switch preferences.gesture(on: screen, direction: direction) {
         case .disabled: nil
         case .configure: .init(action: nil, removes: false)
-        case .action(let action): .init(inboxAction: action, removes: action.removesRow(item: item, filter: filter))
+        case .action(let action): .init(action: action, removes: action.removesRow(item: item, filter: filter))
         }
     }
     func perform(direction: EpisodeSwipeDirection, model: EpisodeActionModel,

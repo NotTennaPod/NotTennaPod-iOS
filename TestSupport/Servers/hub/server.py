@@ -3,7 +3,7 @@
 event in the log, the clock offset included (the run's artifacts).
 
   start [clock_offset]                     start the pinned candidate on the same data directory
-  stop                                      SIGTERM, then the exit is awaited (a clean stop: an update, `service stop`)
+  stop                                      SIGTERM, then the exit is awaited (a clean stop: `docker stop`, an update)
   crash [restart]                           SIGKILL, the exit confirmed; restarted on the same data unless told not to
   hang / resume                             SIGSTOP / SIGCONT, requests and the event stream staying open
   backup <name> / restore <name>            the administrator's online backup, kept under a name; a restore stops the
@@ -120,7 +120,7 @@ class ServerLifecycle:
             fresh = not self.data.exists() or not any(self.data.iterdir())
             log = open(self.log_path, "a")
             os.chmod(self.log_path, 0o600)
-            log.write(f"\n--- start {time.strftime('%Y-%m-%dT%H:%M:%S')} {' '.join(arguments[1:])}\n")
+            log.write(f"\n--- start {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {' '.join(arguments[1:])}\n")
             log.flush()
             try:
                 with self.process_lock:

@@ -30,7 +30,7 @@ struct SynchronizationSettingsViewTests {
         let store = try FeedLibraryStore(url: folder.appendingPathComponent("library.sqlite"))
         let vault = SettingsAuthenticationCredentials()
         let accounts = SynchronizationAccounts(store: store, credentials: vault, makeTransport: { transport })
-        let flow = GpodderAuthenticationFlow(accounts: accounts, deviceModel: "Fixture phone")
+        let flow = GpodderAuthenticationFlow(accounts: accounts, deviceModel: "Fixture phone", text: .app)
         do {
             try await body(store, vault, accounts, flow)
             flow.cancel(); await transport.resume()

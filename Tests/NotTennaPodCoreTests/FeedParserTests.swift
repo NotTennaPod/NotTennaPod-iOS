@@ -2,6 +2,10 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
+/// Android's feed handlers (FeedHandler.parseFeed, as its `RssParserTest` and `AtomParserTest` run it) as the feed parse
+/// reads them, under a standalone library's limits: the upstream fixtures' expectations and source-derived scenarios.
+/// What FeedParserTask adds (the title checks, the generated cover) and the fetch around it are `FeedParserParityTests`'
+/// (the scenarios are in the shared corpus as `ios-*`, with the device's verdicts).
 struct FeedParserTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let namespaces = """
@@ -14,8 +18,12 @@ struct FeedParserTests {
     xmlns:dc="http://purl.org/dc/elements/1.1/"
     """
 
-    private func parse(_ xml: String) throws -> ParsedFeed {
-        try FeedParser().parse(Data(xml.utf8), now: now)
+    private func parse(_ xml: String) throws -> ParsedFeed { try Self.handlers(Data(xml.utf8), now: now) }
+
+    /// FeedHandler.parseFeed of a document, in the rows' model.
+    static func handlers(_ data: Data, now: Date = Date()) throws -> ParsedFeed {
+        ParsedFeed(parity: try ParityFeedParser.feedHandler(Array(data), now: Int64((now.timeIntervalSince1970 * 1_000).rounded(.down)),
+                                                           limits: .device, cancellation: ParityCancellation { false }))
     }
 
     private func rss(_ channel: String) throws -> ParsedFeed {
@@ -24,7 +32,7 @@ struct FeedParserTests {
 
     private func fixture(_ name: String) throws -> ParsedFeed {
         let url = try #require(Bundle.module.url(forResource: name, withExtension: "xml", subdirectory: "Fixtures/Feeds"))
-        return try FeedParser().parse(Data(contentsOf: url), now: now)
+        return try Self.handlers(Data(contentsOf: url), now: now)
     }
 
     @Test(arguments: ["feed-rss-testRss2Basic", "feed-atom-testAtomBasic"])
@@ -248,10 +256,12 @@ struct FeedParserTests {
     }
 
     @Test func rejectsWrongRootsVersionsAndMalformedXML() throws {
-        #expect(throws: FeedParsingError.unsupportedRoot("html")) { try parse("<html/>") }
-        #expect(throws: FeedParsingError.unsupportedRSSVersion("3.0")) { try parse("<rss version=\"3.0\"/>") }
-        for source in ["", "not xml", "<rss><channel><item></channel></rss>", "<rss><channel>&missing;</channel></rss>"] {
-            #expect(throws: FeedParsingError.self) { try parse(source) }
+        #expect(throws: ParityParseError(label: "unsupported_type_html", detail: "Server returned html")) { try parse("<html/>") }
+        #expect(throws: ParityParseError(label: "unsupported_type", detail: "Unsupported rss version")) { try parse("<rss version=\"3.0\"/>") }
+        #expect(throws: ParityParseError(label: "unsupported_type", detail: "Unknown problem when trying to determine feed type")) { try parse("") }
+        #expect(throws: ParityParseError(label: "unsupported_type_html", detail: "Server returned html")) { try parse("not xml") }
+        for source in ["<rss><channel><item></channel></rss>", "<rss><channel>&missing;</channel></rss>"] {
+            #expect(throws: ParityParseError.parserException) { try parse(source) }
         }
         for version in ["2.0", "0.91", "0.92"] {
             #expect(try parse("<rss version=\"\(version)\"><channel/></rss>").format == .rss)
@@ -261,7 +271,7 @@ struct FeedParserTests {
     @Test func decodesDeclaredEncodingAndSplitCDATA() throws {
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><rss><channel><title>Café<![CDATA[ &amp; ]]>茶</title></channel></rss>"
         let data = try #require(xml.data(using: .utf16))
-        #expect(try FeedParser().parse(data, now: now).title == "Café & 茶")
+        #expect(try Self.handlers(data, now: now).title == "Café & 茶")
     }
 
     @Test func literalNestedMarkupFollowsTheReleaseSAXBufferRules() throws {
@@ -274,12 +284,11 @@ struct FeedParserTests {
     }
 
     @Test func independentParsesDoNotShareFeedState() async throws {
-        let parser = FeedParser()
         try await withThrowingTaskGroup(of: Void.self) { group in
             for index in 0..<32 {
                 group.addTask {
                     let xml = "<rss><channel><title>feed-\(index)</title><item><guid>item-\(index)</guid></item></channel></rss>"
-                    let feed = try parser.parse(Data(xml.utf8))
+                    let feed = try Self.handlers(Data(xml.utf8))
                     #expect(feed.title == "feed-\(index)")
                     #expect(feed.episodes.map(\.identifier) == ["item-\(index)"])
                 }
@@ -307,7 +316,16 @@ struct FeedParserTests {
         do {
             let feed = try parse(xml)
             #expect(feed.title?.contains("external-entity-sentinel") != true)
-        } catch is FeedParsingError {
+        } catch is ParityParseError {
         }
+    }
+}
+
+extension ParsedFeed {
+    /// A document as a standalone library's fetch reads it (the feed parse under the device's limits, its title checks
+    /// and generated cover, `ParsedFeed(parity:)`): for tests that need a parsed feed as input.
+    static func parsed(_ data: Data, source: String = "https://example.test/feed", now: Date = Date()) throws -> ParsedFeed {
+        ParsedFeed(parity: try ParityFeedParser.parse(data, source: source, now: Int64((now.timeIntervalSince1970 * 1_000).rounded(.down)),
+                                                      limits: .device))
     }
 }

@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
@@ -623,6 +624,9 @@ extension AVPlayerPlaybackEngineTests {
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
     }
 
+    /// An HLS playlist, also behind an `.mp3` address, is found by identification's content check and played by AVPlayer
+    /// on its own address (the app's routing): ready at the saved position at the chosen speed, with the latest intent,
+    /// and no progressive source is ever made for it.
     @Test(arguments: [false, true], ["index.m3u8", "opaque.mp3"])
     func nativePlaylistRoutingPreservesPositionRateAndLatestIntent(paused: Bool, name: String) async throws {
         let index = try #require(Bundle.module.url(forResource: "index", withExtension: "m3u8", subdirectory: "Fixtures/StreamingHLS"))
@@ -640,30 +644,28 @@ extension AVPlayerPlaybackEngineTests {
         }
         defer { server.stop() }
         let url = server.url.deletingLastPathComponent().appendingPathComponent(name)
-        try await withEngine { engine, events in
-            let captured = captureSources(engine)
-            var remote = episode(); remote.userState.isDownloaded = false
-            remote.details.media?.url = url.absoluteString
-            let command = UUID()
-            engine.load(episode: remote, generation: UUID(), positionMilliseconds: 3883)
-            try engine.setSpeed(1.5, commandID: command)
-            engine.play(commandID: command)
-            if paused { engine.pause(commandID: command) }
-            try await wait { !events.ready.isEmpty || !events.failures.isEmpty }
-            #expect(events.failures.isEmpty && events.ready.count == 1)
-            let ready = try #require(events.ready.first)
-            // An HLS playlist (even behind an .mp3 URL) plays from the saved
-            // position at the chosen speed, honouring the latest play/pause.
-            #expect(abs(ready.sample.positionMilliseconds - 3883) <= 250 && ready.speed == 1.5)
-            #expect(ready.sample.status == (paused ? .paused : .playing))
-            let source = try #require(captured.sources.first)
-            #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
-            captured.callbacks[0](URLError(.badServerResponse))
-            try await Task.sleep(for: .milliseconds(100))
-            #expect(events.failures.isEmpty)
-            if paused { #expect(engine.nativePlayer?.rate == 0) }
-            else { try await wait { (engine.reading?.sample.positionMilliseconds ?? 0) >= 4500 } }
-        }
+        let root = URL.temporaryDirectory.appendingPathComponent("native-playlist-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = HLSRouteTests.appEngine(root: root)
+        let events = Events()
+        engine.onEvent = { events.values.append($0) }
+        defer { engine.unload() }
+        let progressiveSources = ProgressiveHTTPMediaSource.createdForTesting.load(ordering: .relaxed)
+        var remote = episode(); remote.userState.isDownloaded = false
+        remote.details.media?.url = url.absoluteString
+        let command = UUID()
+        engine.load(episode: remote, generation: UUID(), positionMilliseconds: 3883)
+        try engine.setSpeed(1.5, commandID: command)
+        engine.play(commandID: command)
+        if paused { engine.pause(commandID: command) }
+        try await wait { !events.ready.isEmpty || !events.failures.isEmpty }
+        #expect(events.failures.isEmpty && events.ready.count == 1)
+        let ready = try #require(events.ready.first)
+        #expect(abs(ready.sample.positionMilliseconds - 3883) <= 250 && ready.speed == 1.5)
+        #expect(ready.sample.status == (paused ? .paused : .playing))
+        #expect(ProgressiveHTTPMediaSource.createdForTesting.load(ordering: .relaxed) == progressiveSources)
+        if paused { #expect(engine.avPlayer?.nativePlayer?.rate == 0) }
+        else { try await wait { (engine.reading?.sample.positionMilliseconds ?? 0) >= 4500 } }
     }
 }
 

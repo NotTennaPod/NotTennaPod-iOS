@@ -132,9 +132,9 @@ import Testing
         let reader = RemoteChapterMediaReader(proxy: Self.proxy(server, login: false))
         let reference = EmbeddedChapterImage(offset: 1000, length: picture.count)
         await #expect(throws: FeedBodyLimitExceeded.self) {
-            _ = try await reader.artwork(reference, url: URL(string: "http://chapter-media.invalid/first.mp3")!, budget: 5 * Self.mib)
+            _ = try await reader.artwork(reference, url: URL(string: "http://chapter-media.invalid/first.mp3")!, allowance: .init(bytes: 5 * Self.mib, restricted: false, pathLocked: false))
         }
-        #expect(try await reader.artwork(reference, url: URL(string: "http://chapter-media.invalid/final.mp3")!, budget: 5 * Self.mib) == picture)
+        #expect(try await reader.artwork(reference, url: URL(string: "http://chapter-media.invalid/final.mp3")!, allowance: .init(bytes: 5 * Self.mib, restricted: false, pathLocked: false)) == picture)
     }
 
     /// `completeAfter` still ends a Range-ignored response at the picture after a redirect; every delivered chunk is

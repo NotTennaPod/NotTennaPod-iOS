@@ -17,10 +17,10 @@ struct SceneRestorationViewTests {
         let directory: URL, file: URL
         let podcast: LibraryFeed, other: LibraryFeed
         let navigation: NavigationPreferenceStore, time: TimeDisplayPreferenceStore
-        /// The scene's owners the restored screens read (`SceneDelegate.prepare`).
+        /// The owners the restored screens read, which the scene builds the main screen with (`LibraryScreenOwners`).
         let discovery: DiscoveryPreferenceStore, history: SettingsSearchHistoryStore
         var identity: String
-        var owners: SceneScreenOwners { SceneScreenOwners(discoveryPreferences: discovery, settingsSearchHistory: history) }
+        var owners: ScreenOwners { ScreenOwners(discoveryPreferences: discovery, settingsSearchHistory: history) }
     }
 
     /// Requests the screens make to podcast directories (none leave the test); the top list holds `topList`'s titles.
@@ -160,14 +160,26 @@ struct SceneRestorationViewTests {
         return copy
     }
 
-    /// What `SceneDelegate.installRoot` does with a connection's saved place and a new main screen of a started library:
-    /// the scene's owners, then the place (`SceneDelegate.prepare`).
+    /// The owners of the restored screens these tests give (the scene's main screen is built with every owner).
+    struct ScreenOwners {
+        var discoveryPreferences: DiscoveryPreferenceStore?
+        var settingsSearchHistory: SettingsSearchHistoryStore?
+    }
+    /// The screen given `owners`, as the scene builds it with them, before the place arrives.
+    private func give(_ owners: ScreenOwners, to controller: LibraryViewController) {
+        controller.discoveryPreferences = owners.discoveryPreferences
+        controller.settingsSearchHistory = owners.settingsSearchHistory
+    }
+
+    /// What `SceneDelegate.installRoot` does with a connection's saved place and a new main screen of a started library,
+    /// built with its owners: the place (`SceneDelegate.restore`).
     @discardableResult
     private func restore(_ activity: NSUserActivity?, on controller: LibraryViewController,
-                         owners: SceneScreenOwners = SceneScreenOwners()) -> Bool {
+                         owners: ScreenOwners = ScreenOwners()) -> Bool {
+        give(owners, to: controller)
         var handoff = SceneRestorationHandoff()
         handoff.receive(activity)
-        return SceneDelegate.prepare(controller, owners: owners, restoration: &handoff)
+        return SceneDelegate.restore(controller, restoration: &handoff)
     }
 
     private func names(_ controller: LibraryViewController) -> [String] {
@@ -599,7 +611,8 @@ struct SceneRestorationViewTests {
             #expect(delegate.restoration.pending == place)
             // The library starts: the scene's new main screen takes the place (SceneDelegate.installRoot).
             let started = screen(library, store: store)
-            let restored = SceneDelegate.prepare(started, owners: library.owners, restoration: &delegate.restoration)
+            give(library.owners, to: started)
+            let restored = SceneDelegate.restore(started, restoration: &delegate.restoration)
             #expect(restored)
             let again = delegate.restoration.take()
             #expect(again == nil, "taken once")
@@ -676,7 +689,7 @@ struct SceneRestorationViewTests {
 
     // MARK: Restored screens and their owners
 
-    /// Discover restored through the scene's own order (owners, then the place): its country and Hide setting are the
+    /// Discover restored with the owners the scene builds it with, then the place: its country and Hide setting are the
     /// saved ones, and its list is asked for only once the library has been read, so a podcast the library has is left
     /// out even when that read is slow. Hidden: nothing is asked.
     @Test(arguments: [false, true])

@@ -7,11 +7,7 @@ final class ShownotesLinkActionsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18765/shownotes-actions.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/shownotes-actions.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         let notes = app.webViews["episodeShownotes"]
         XCTAssertTrue(notes.links["Website action"].waitForExistence(timeout: 10))

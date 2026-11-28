@@ -16,8 +16,8 @@ public struct FeedTags: Equatable, Sendable {
     public init(tags: [String]) {
         self.init(preferences: FeedTagOrder.preferences(tags))
     }
-    private init(preferences: FeedTagOrder.Builder) {
-        let common = FeedTagOrder.Builder(collection: preferences.values).values
+    private init(preferences: JavaHashOrder) {
+        let common = JavaHashOrder(collection: preferences.values).values
         displayed = common.filter { !Self.equal($0, Self.root) }
         includeRoot = common.contains { Self.equal($0, Self.root) }
         preferencesCapacity = preferences.capacity
@@ -27,7 +27,7 @@ public struct FeedTags: Equatable, Sendable {
     /// only tags every other feed has. There is no partial marker; the chips follow the first feed's order.
     public init(selection: [[String]]) {
         let first = FeedTagOrder.preferences(selection.first ?? [])
-        var common = FeedTagOrder.Builder(collection: first.values).values
+        var common = JavaHashOrder(collection: first.values).values
         for tags in selection.dropFirst() {
             let other = Set(FeedTagOrder.preferences(tags).values.map { Array($0.utf16) })
             common.removeAll { !other.contains(Array($0.utf16)) }
@@ -56,10 +56,10 @@ public struct FeedTags: Equatable, Sendable {
         guard displayed.indices.contains(index) else { return }
         displayed.remove(at: index)
     }
-    private var savedPreferences: FeedTagOrder.Builder {
+    private var savedPreferences: JavaHashOrder {
         // A single-feed edit removes every old common tag before adding the
         // draft. The source preference set retains its allocated capacity.
-        var result = FeedTagOrder.Builder(capacity: preferencesCapacity)
+        var result = JavaHashOrder(capacity: preferencesCapacity)
         for name in displayed + (includeRoot ? [Self.root] : []) { result.insert(name) }
         return result
     }

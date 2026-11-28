@@ -121,6 +121,9 @@ public enum LibraryGraphStart {
             switch result {
             case .finished, .cleanupPending: location = LibraryLocation(root: current.root, reference: .standalone)
             case .notPublished(let failure), .notCommitted(let failure): throw LibraryImportBlocked(keep: failure)
+#if NTP_TEST_SEAMS
+            case .interrupted: throw LibraryImportBlocked(keep: .other)
+#endif
             }
         }
         guard !LibraryLocation.isAbsent(location.database),

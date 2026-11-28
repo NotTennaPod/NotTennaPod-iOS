@@ -12,7 +12,6 @@ import AVFoundation
     var failure: (any Error)? { output.failure }
     var writtenFrames: Int64 { output.writtenFrames }
     var presentedFrames: Int64 { output.presentedFrames }
-    var pendingCheckpointCount: Int { clock?.pendingCheckpointCount ?? 0 }
     var onChange: (@MainActor () -> Void)?
     var sourceDurationMilliseconds: Int64? { stream?.sourceDurationMilliseconds ?? videoDurationMilliseconds }
     var sourceSeekable: Bool? { stream?.sourceSeekable ?? videoSeekable }
@@ -105,6 +104,7 @@ import AVFoundation
                     if self.handleDrainedSource() { return }
                     do { try self.output.refreshReadiness() }
                     catch { self.output.abort(error); return }
+                    if self.reportErrorWhileRebuffering() { return }
                     let duration = bufferState.snapshot.durationMicroseconds
                     let seekable = bufferState.snapshot.sourceSeekable
                     if self.observedSourceDuration != duration || self.observedSourceSeekable != seekable {
@@ -523,9 +523,27 @@ import AVFoundation
             try schedulePlaybackUpdate()
         } catch { output.abort(error); return }
         if handleDrainedSource() { return }
+        if reportErrorWhileRebuffering() { return }
         lastState = state
         onChange?()
         if needsRefill && refillTask == nil { _ = startRefill() }
+    }
+
+    /// Media3 throws a reportable load error while the player buffers (`ExoPlayerImplInternal.doSomeWork` calls
+    /// `maybeThrowStreamError` in `STATE_BUFFERING`). Once the error is reportable, `canStartPlayback` lets a renderer
+    /// that holds enough audio restart and drain; a piece below the rebuffer threshold cannot restart, and with the
+    /// reader waiting for the failing source nothing more arrives, so the error is reported now instead of buffering
+    /// for ever. The rebuffer threshold itself stays Media3's.
+    private func reportErrorWhileRebuffering() -> Bool {
+        guard !closed, failure == nil, output.state == .buffering, presentedFrames < writtenFrames,
+              let buffer = stream?.bufferState, let retry = buffer.sourceRetry,
+              !retry.requiresDeferredRestart, retry.committedError == nil, retry.currentError != nil else { return false }
+        let snapshot = buffer.snapshot
+        guard snapshot.isWaitingForSamples && snapshot.isWaitingForSource else { return false }
+        retry.commitErrorForDrain()
+        guard let error = retry.committedError else { return false }
+        output.abort(error)
+        return true
     }
 
     private func handleDrainedSource() -> Bool {

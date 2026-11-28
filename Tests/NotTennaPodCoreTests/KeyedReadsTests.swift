@@ -3,7 +3,8 @@ import Testing
 @testable import NotTennaPodCore
 
 /// Routine non-screen readers read keys: Remove all from Inbox, Clear history, file owners and the release
-/// ledger touch only the rows they act on, and each equals the canonical path it replaces, byte for byte.
+/// ledger touch only the rows they act on, and each does exactly what its canonical meaning gives, byte for byte, on a
+/// complete library and on one whose background fill has not finished.
 @Suite(.serialized)
 struct KeyedReadsTests {
     typealias Preservation = CanonicalPreservationTests
@@ -25,13 +26,20 @@ struct KeyedReadsTests {
     }
 
     /// Remove all from Inbox and Clear history change exactly what they intend (each edited record from its pre-action
-    /// bytes), on the keyed path and on the canonical one, with the same result in the same order, and the keyed path
-    /// decodes only the episodes it changes.
-    @Test(arguments: [true, false])
-    func bulkClearsChangeOnlyWhatTheyIntend(keyed: Bool) async throws {
-        let (url, store, ids) = try await Self.library()
+    /// bytes), in a feed-by-feed read's order, and decode only the episodes they change: on a complete library and on one
+    /// upgraded from schema 20 whose fill has keyed only some episodes.
+    @Test(arguments: [false, true])
+    func bulkClearsChangeOnlyWhatTheyIntend(partial: Bool) async throws {
+        let (url, opened, ids) = try await Self.library()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        await store.setKeyedReadsForTesting(keyed)
+        var store = opened
+        if partial {
+            try await store.close()
+            try DerivedDataOracle.downgradeTo20(url)
+            store = try FeedLibraryStore(url: url)
+            #expect(try await store.fillDerivedBatch(5) == false)
+            #expect(!store.derivedReady)
+        }
         let before = try await store.snapshot()
         let episodes = before.feeds.flatMap(\.episodes)
         let new = episodes.filter { $0.userState.playState == .new }.map(\.id)
@@ -62,12 +70,8 @@ struct KeyedReadsTests {
         let clearDecoded = await store.episodeRecordsDecoded - decoded
         #expect(try Preservation.check(snapshot, clear, Preservation.Snapshot.take(url)).found == [])
         #expect(cleared == order.filter(history.contains))
-        if keyed {
-            // Each changed episode is read once (and once more by its own write's capture, when it has one).
-            #expect(inboxDecoded <= 2 * new.count && clearDecoded <= 2 * history.count, "\(inboxDecoded), \(clearDecoded)")
-        } else {
-            #expect(inboxDecoded >= episodes.count && clearDecoded >= episodes.count)
-        }
+        // Each changed episode is read once (and once more by its own write's capture, when it has one).
+        #expect(inboxDecoded <= 2 * new.count && clearDecoded <= 2 * history.count, "\(inboxDecoded), \(clearDecoded)")
         #expect(try DerivedDataOracle.mismatches(url) == [])
         try await store.close()
     }
@@ -81,7 +85,7 @@ struct KeyedReadsTests {
             // Exactly five NEW episodes, whatever the size (a raw edit: the library's own triggers keep the derived keys).
             try RawLibrary.execute(url, "UPDATE episodes SET record = CAST(json_set(CAST(record AS TEXT), '$.userState.playState', 0) AS BLOB) WHERE json_extract(CAST(record AS TEXT), '$.userState.playState') = -1")
             let reopened = try FeedLibraryStore(url: url)
-            try await reopened.waitForDerivedData()
+            #expect(reopened.derivedReady, "a restored library is complete")
             let ids = try RawLibrary.rows(url, "SELECT id FROM episodes ORDER BY id LIMIT 5").compactMap { $0[0].flatMap { Int64($0) } }
             for id in ids { try await reopened.updateEpisode(id: id) { $0.userState.playState = .new } }
             let before = await reopened.work
@@ -98,10 +102,12 @@ struct KeyedReadsTests {
     }
 
     /// A file's owners are found by name and compared exactly: other spellings of its path and its transcript own it; an
-    /// excluded or staged owner does not. Equal to the canonical scan in every case.
-    @Test func fileOwnersByNameEqualTheCanonicalScan() async throws {
+    /// excluded or staged owner does not. The same on a complete library and on one whose fill has keyed only some of
+    /// the owners.
+    @Test func fileOwnersByNameAreExactWhateverTheFillHasReached() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
+        let url = directory.appendingPathComponent("library.sqlite")
+        var store = try FeedLibraryStore(url: url)
         let feed = try await store.insert(EpisodeListKeysTests.fetched("https://example.test/files.xml", title: "Files", count: 9),
                                           options: .init(now: EpisodeListKeysTests.now))
         let ids = feed.episodes.map(\.id).sorted()
@@ -111,21 +117,30 @@ struct KeyedReadsTests {
             try await store.updateEpisode(id: id) { $0.userState.isDownloaded = true; $0.userState.localFileURL = path }
         }
         let files = ["/media/show/a.mp3", "/media/show/b.mp3", "/media/show/c.mp3", "/media/show/../show/a.mp3", "/elsewhere/a.mp3"].map(URL.init(fileURLWithPath:))
-        for file in files {
-            await store.setKeyedReadsForTesting(true)
-            let keyed = try await store.fileReferencedForTesting(file)
-            let owners = try await store.fileOwnersForTesting(file)
-            await store.setKeyedReadsForTesting(false)
-            let canonical = try await store.fileReferencedForTesting(file)
-            #expect(keyed == canonical, "\(file.path)")
-            // Every spelling that standardizes to the file (or its transcript) owns it.
-            let expected = zip(ids, spellings).filter { _, path in
-                let standard = URL(fileURLWithPath: path).standardizedFileURL.path, target = file.standardizedFileURL.path
-                return standard == target || standard == target + ".transcript"
-            }.map(\.0)
-            #expect(owners == expected, "\(file.path): \(owners) vs \(expected)")
+        func check(_ label: String) async throws -> [Bool] {
+            var referenced: [Bool] = []
+            for file in files {
+                referenced.append(try await store.fileReferencedForTesting(file))
+                let owners = try await store.fileOwnersForTesting(file)
+                // Every spelling that standardizes to the file (or its transcript) owns it.
+                let expected = zip(ids, spellings).filter { _, path in
+                    let standard = URL(fileURLWithPath: path).standardizedFileURL.path, target = file.standardizedFileURL.path
+                    return standard == target || standard == target + ".transcript"
+                }.map(\.0)
+                #expect(owners == expected, "\(label) \(file.path): \(owners) vs \(expected)")
+            }
+            #expect(try await store.fileOwnersForTesting(URL(fileURLWithPath: "/media/show/a.mp3")).count == 6, "\(label)")
+            return referenced
         }
-        #expect(try await store.fileOwnersForTesting(URL(fileURLWithPath: "/media/show/a.mp3")).count == 6)
+        let complete = try await check("complete")
+        #expect(complete == [true, true, false, true, true])
+        // Upgraded from schema 20, the fill past the first four episodes only.
+        try await store.close()
+        try DerivedDataOracle.downgradeTo20(url)
+        store = try FeedLibraryStore(url: url)
+        #expect(try await store.fillDerivedBatch(4) == false)
+        #expect(!store.derivedReady)
+        #expect(try await check("partial") == complete)
         try await store.close()
     }
 
@@ -138,7 +153,7 @@ struct KeyedReadsTests {
             // A raw edit: the library's own triggers keep the derived keys.
             try RawLibrary.execute(url, "UPDATE episodes SET record = CAST(json_set(CAST(record AS TEXT), '$.userState.isDownloaded', json('true'), '$.userState.localFileURL', '/media/f/' || id || '.mp3') AS BLOB) WHERE id IN (SELECT id FROM episodes ORDER BY id LIMIT \(owners))")
             let reopened = try FeedLibraryStore(url: url)
-            try await reopened.waitForDerivedData()
+            #expect(reopened.derivedReady, "a restored library is complete")
             let before = await reopened.work
             let first = try #require(try RawLibrary.rows(url, "SELECT min(id) FROM episodes").first?.first ?? nil)
             #expect(try await reopened.fileReferencedForTesting(URL(fileURLWithPath: "/media/f/\(first).mp3")))
@@ -178,7 +193,6 @@ struct KeyedReadsTests {
 }
 
 extension FeedLibraryStore {
-    func setKeyedReadsForTesting(_ on: Bool) { keyedReadsEnabled = on }
     func fileReferencedForTesting(_ file: URL) throws -> Bool { try database.transaction(write: false) { try serverFileReferences(file) } }
     func fileOwnersForTesting(_ file: URL) throws -> [Int64] { try database.transaction(write: false) { try fileOwners(of: [file]).map(\.id) } }
     func queryPlansForTesting(_ statements: [String]) throws -> [String] {

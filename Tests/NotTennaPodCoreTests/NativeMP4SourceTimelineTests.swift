@@ -14,11 +14,19 @@ import Testing
         }
         struct Map: Decodable { let durationUs: Int64; let seekable: Bool }
     }
+    /// `timeline-original.m4a`, the file the variants were made from, is the streaming tone
+    /// `StreamingFormats/tone-tail.m4a` (the same bytes), kept once.
     private func fixture(_ name: String) throws -> URL {
 #if SWIFT_PACKAGE
-        try #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures/NativeMP4Timeline"))
+        if name == "timeline-original.m4a" {
+            return try #require(Bundle.module.url(forResource: "tone-tail.m4a", withExtension: nil, subdirectory: "Fixtures/StreamingFormats"))
+        }
+        return try #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures/NativeMP4Timeline"))
 #else
-        try #require(Bundle(for: MP4TimelineFixtures.self).url(forResource: name, withExtension: nil, subdirectory: "NativeMP4Timeline"))
+        if name == "timeline-original.m4a" {
+            return try #require(Bundle(for: MP4TimelineFixtures.self).url(forResource: "tone-tail.m4a", withExtension: nil))
+        }
+        return try #require(Bundle(for: MP4TimelineFixtures.self).url(forResource: name, withExtension: nil, subdirectory: "NativeMP4Timeline"))
 #endif
     }
     private func report() throws -> Report {
@@ -139,6 +147,46 @@ import Testing
         await #expect(throws: CancellationError.self) { try await task.value }
         let failure = Bytes(Data(), known: false, error: URLError(.networkConnectionLost))
         await #expect(throws: URLError(.networkConnectionLost)) { try await NativeAudioSourceTimeline.read(input: failure, format: .mp4) }
+    }
+
+    /// Media3 times each sample by the media timescale, the native path by decoded frames. Of Android's variants, the
+    /// two whose `mdhd` timescale (24,000) is not their 48 kHz AAC's rate are timed in other ticks than they decode
+    /// to, which `PCMPlaybackFactory` plays through the source that keeps container time; the empty track has no
+    /// samples. Every other variant keeps the native path.
+    @Test func audioClockFindsTracksTimedInOtherTicksThanTheyDecodeTo() async throws {
+        let expected: [String: NativeMP4SourceTimeline.AudioClock] = ["timeline-track-priority.m4a": .container,
+            "timeline-media-timescale.m4a": .container, "timeline-empty-track.m4a": .empty]
+        for name in Set(try report().cases.map(\.name)) {
+            let timeline = try await NativeAudioSourceTimeline.read(input: Bytes(Data(contentsOf: fixture(name)), known: true), format: .mp4)
+            #expect(timeline.mp4AudioClock == expected[name] ?? .decoded, "\(name)")
+        }
+    }
+
+    /// One AAC packet's frames over its core rate, from the AudioSpecificConfig: SBR (HE-AAC, HE-AAC v2) doubles the
+    /// decoded rate and frames alike, so the core values judge the timing. Anything else is not judged.
+    @Test func aacPacketReadsTheAudioSpecificConfig() throws {
+        func esds(_ config: [UInt8], objectType: UInt8 = 0x40) -> Data {
+            Data([0, 0, 0, 0, 0x03, UInt8(3 + 15 + 2 + config.count), 0, 1, 0, 0x04, UInt8(13 + 2 + config.count), objectType, 0x15]
+                + [UInt8](repeating: 0, count: 11) + [0x05, UInt8(config.count)] + config)
+        }
+        let fixture = Data([0, 0, 0, 0, 0x03, 0x80, 0x80, 0x80, 0x25, 0, 1, 0, 0x04, 0x80, 0x80, 0x80, 0x17, 0x40, 0x15, 0, 0, 0,
+            0, 0, 0xfb, 0x23, 0, 0, 0xfb, 0x23, 0x05, 0x80, 0x80, 0x80, 0x05, 0x11, 0x88, 0x56, 0xe5, 0, 0x06, 0x80, 0x80, 0x80, 0x01, 0x02])
+        let cases: [(Data, Int64?, Int64?)] = [
+            (fixture, 1024, 48000), // The NativeMP4Timeline fixtures' AAC-LC, 48 kHz, with its SBR sync extension.
+            (esds([0x11, 0x88]), 1024, 48000), // AAC-LC.
+            (esds([0x2b, 0x11, 0x88, 0x00]), 1024, 24000), // HE-AAC, explicit: 24 kHz core, 48 kHz output.
+            (esds([0xeb, 0x09, 0x88, 0x00]), 1024, 24000), // HE-AAC v2, explicit.
+            (esds([0x17, 0x80, 0x56, 0x22, 0x14]), 960, 44100), // An explicit rate and 960-frame packets.
+            (esds([0x11, 0x88], objectType: 0x67), 1024, 48000), // MPEG-2 AAC LC.
+            (esds([0xf9, 0x46, 0x40]), nil, nil), // An escaped object type (USAC).
+            (esds([0x11, 0x88], objectType: 0x6b), nil, nil), // MPEG-1 audio.
+            (esds([0x11]), nil, nil), // Truncated.
+            (Data([0, 0, 0, 0, 0x04, 0x02, 0x40, 0x15]), nil, nil), // No ES descriptor.
+        ]
+        for (index, (data, frames, rate)) in cases.enumerated() {
+            let packet = NativeMP4SourceTimeline.aacPacket(esds: data)
+            #expect(packet?.frames == frames && packet?.rate == rate, "case \(index): \(String(describing: packet))")
+        }
     }
 
     private final class Bytes: MediaByteInput {

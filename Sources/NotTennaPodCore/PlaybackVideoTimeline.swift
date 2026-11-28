@@ -76,8 +76,6 @@ struct PCMVideoSpanComposer: Sendable {
             } else { pending.append(span) }
         }
     }
-    var pendingSpanCount: Int { pending.count }
-
     mutating func consumeSpeed(_ spans: [PCMProcessingSpan]) -> [PlaybackVideoTimeline.Span] {
         var result: [PlaybackVideoTimeline.Span] = []
         for speed in spans {

@@ -362,6 +362,42 @@ import Testing
         #expect(try Data(contentsOf: transfer.destination) == prefix)
     }
 
+    /// A continuation identified by a strong Last-Modified date appends only a 206 that names the same date.
+    @Test(arguments: [true, false])
+    func rangeContinuationByDateAppendsOnlyTheSameDate(same: Bool) async throws {
+        let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
+        let transfer = try Transfer(directory)
+        let full = Data((0..<10_000).map { UInt8($0 % 253) })
+        try full.prefix(4_000).write(to: transfer.destination)
+        let modified = "Fri, 11 Sep 2026 00:00:00 GMT"
+        let record = BackgroundMediaDownloads.TaskRecord(destination: transfer.files.key, base: 4_000,
+            resource: URL(string: "https://example.test/a.mp3"), entityTag: "", total: 10_000, lastModified: modified)
+        try transfer.finish(record: record, status: 206, headers: ["Content-Range": "bytes 4000-9999/10000",
+            "Last-Modified": same ? modified : "Sat, 12 Sep 2026 00:00:00 GMT"], body: full.suffix(6_000))
+        let assembly = try await assemble(transfer)
+        if same {
+            guard case .finished(let result) = assembly else { Issue.record("not finished"); return }
+            #expect(try Data(contentsOf: transfer.destination) == full)
+            #expect(result.representation == .init(resource: URL(string: "https://example.test/a.mp3")!, entityTag: "", total: 10_000,
+                                                   lastModified: modified))
+        } else {
+            guard case .restartFull = assembly else { Issue.record("a changed date was appended"); return }
+            #expect(try Data(contentsOf: transfer.destination) == full.prefix(4_000))
+        }
+    }
+
+    /// A full response gives its bytes a date identity only when the date is strong.
+    @Test(arguments: [("Sat, 12 Sep 2026 00:00:00 GMT", true), ("Fri, 11 Sep 2026 00:00:30 GMT", false)])
+    func fullResponseIdentifiedByAStrongDateOnly(date: String, strong: Bool) async throws {
+        let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
+        let transfer = try Transfer(directory)
+        try Data().write(to: transfer.destination)
+        try transfer.finish(record: transfer.record0, status: 200,
+            headers: ["Content-Length": "5000", "Last-Modified": "Fri, 11 Sep 2026 00:00:00 GMT", "Date": date], body: Data(count: 5_000))
+        guard case .finished(let result) = try await assemble(transfer) else { Issue.record("not finished"); return }
+        #expect((result.representation?.lastModified != nil) == strong)
+    }
+
     @Test func shortBodyFailsAndErrorStatusesAndSmallTextAreNotPublished() async throws {
         let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
         let transfer = try Transfer(directory)
@@ -462,7 +498,7 @@ import Testing
         let ending = ListedTask(8, destination: finished.destination, state: .canceling)
         let tasks = [kept, keptWaiting, ofFinished, otherLibrary, unreadable, undescribed, alreadyEnded, ending]
         let downloads = BackgroundMediaDownloads(identifier: "org.nottennapod.app.tests.\(UUID().uuidString)")
-        let cancelled = try await downloads.reconcile(tasks) { try await store.downloadJobs(activeOnly: true).map(\.destination) }
+        let cancelled = try await downloads.reconcile(listed: tasks) { .init(destinations: try await store.downloadJobs(activeOnly: true).map(\.destination)) }
         #expect(cancelled == 4)
         let cancelledIDs = tasks.filter { $0.cancelled }.map { $0.taskIdentifier }
         #expect(cancelledIDs == [3, 4, 5, 6])
@@ -489,14 +525,14 @@ import Testing
         try await before.close()
         let (restored, _) = try await library(directory.appendingPathComponent("restored", isDirectory: true), feeds: ["A", "B"])
         let downloads = BackgroundMediaDownloads(identifier: "org.nottennapod.app.tests.\(UUID().uuidString)")
-        let cancelled = try await downloads.reconcile(tasks) { try await restored.downloadJobs().map(\.destination) }
+        let cancelled = try await downloads.reconcile(listed: tasks) { .init(destinations: try await restored.downloadJobs().map(\.destination)) }
         #expect(cancelled == 2)
         let allCancelled = tasks.allSatisfy { $0.cancelled }
         #expect(allCancelled)
         // A new download in the restored library is kept by the next reconciliation.
         let fresh = try #require(try await restored.requestDownload(episodeID: 1, directory: media))
         let next = ListedTask(9, destination: fresh.destination)
-        let again = try await downloads.reconcile([next]) { try await restored.downloadJobs().map(\.destination) }
+        let again = try await downloads.reconcile(listed: [next]) { .init(destinations: try await restored.downloadJobs().map(\.destination)) }
         #expect(again == 0)
         #expect(!next.cancelled)
         try await restored.close()
@@ -507,7 +543,7 @@ import Testing
         let task = ListedTask(1, destination: URL(fileURLWithPath: "/tmp/media/episode-1-download-1.media"))
         let downloads = BackgroundMediaDownloads(identifier: "org.nottennapod.app.tests.\(UUID().uuidString)")
         await #expect(throws: FeedLibraryError.self) {
-            try await downloads.reconcile([task]) { throw FeedLibraryError.closed }
+            try await downloads.reconcile(listed: [task]) { throw FeedLibraryError.closed }
         }
         #expect(!task.cancelled)
     }

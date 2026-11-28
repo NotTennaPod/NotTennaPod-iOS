@@ -17,7 +17,6 @@ enum LibrarySQLValue: Sendable {
     case integer(Int64), real(Double), text(String), blob(Data), null
 
     var integer: Int64? { if case .integer(let value) = self { value } else { nil } }
-    var real: Double? { if case .real(let value) = self { value } else { nil } }
     var data: Data? { if case .blob(let value) = self { value } else { nil } }
     /// A record's bytes, stored (a BLOB) or produced by a JSON function (`json_remove` returns TEXT).
     var recordData: Data? {
@@ -56,13 +55,17 @@ final class LibrarySQLite {
     /// SQLite's virtual machine steps of every statement this connection ran: what statements cost, whatever the size
     /// of what they read (the bounds of a synchronization unit's statements are tested with it).
     private(set) var statementSteps: Int64 = 0
+#if NTP_TEST_SEAMS
     /// A read-only connection (`init(readingOnly:)`), for the work meter's labels.
     private(set) var readOnly = false
     /// This connection's number for the work meter (its plans' identity; files of one name on two connections stay apart).
     private let meterNumber = SQLWorkMeter.shared.connectionNumber()
-    /// Pages this connection read from its cache or the file (`SQLITE_DBSTATUS_CACHE_HIT` + `_MISS`).
-    var pagesTouched: Int64 {
-        guard let handle else { return 0 }
+#endif
+    /// Pages this connection's statements fetched since it opened (page-cache hits and misses,
+    /// `SQLITE_DBSTATUS_CACHE_HIT` + `_MISS`): the B-tree work a single VM step can hide (a whole-table count).
+    var pagesFetched: Int64 { handle.map(Self.pagesFetched) ?? 0 }
+    /// The pages fetched by the connection `handle` (any connection: the sync files' too).
+    static func pagesFetched(_ handle: OpaquePointer) -> Int64 {
         var hit: Int32 = 0, miss: Int32 = 0, highwater: Int32 = 0
         sqlite3_db_status(handle, SQLITE_DBSTATUS_CACHE_HIT, &hit, &highwater, 0)
         sqlite3_db_status(handle, SQLITE_DBSTATUS_CACHE_MISS, &miss, &highwater, 0)
@@ -116,15 +119,9 @@ final class LibrarySQLite {
     private var progressCheck: ProgressCheck?
     /// A rollback always runs, a cancelled request's included.
     private var rollingBack = false
-    /// Tests: every write transaction checks, before it commits, that the derived keys and counts equal what the records
-    /// give (`LibrarySchema21.discrepancies`), and fails otherwise. On by default in a debug build run with
-    /// `NTP_VERIFY_DERIVED=1`.
-    var verifiesDerivedData = LibrarySQLite.verifiesDerivedDataByDefault
-#if DEBUG
-    static let verifiesDerivedDataByDefault = ProcessInfo.processInfo.environment["NTP_VERIFY_DERIVED"] == "1"
-#else
-    static let verifiesDerivedDataByDefault = false
-#endif
+    /// Tests: every write transaction checks, before it commits, that the derived keys equal what the records give
+    /// (`LibrarySchema21.discrepancies`), and fails otherwise (`FeedLibraryStore.verifyDerivedDataOnCommit`).
+    var verifiesDerivedData = false
 
     static func milliseconds(_ duration: Duration) -> Double {
         Double(duration.components.seconds) * 1_000 + Double(duration.components.attoseconds) / 1e15
@@ -171,7 +168,7 @@ final class LibrarySQLite {
                     try execute("PRAGMA user_version = 1")
                 } else {
                     guard applicationID == 1_095_782_212 else { throw FeedLibraryError.foreignDatabase }
-                    guard (1...22).contains(version) else { throw FeedLibraryError.unsupportedSchema(version) }
+                    guard (1...24).contains(version) else { throw FeedLibraryError.unsupportedSchema(version) }
                 }
                 if try scalar("PRAGMA user_version") == 1 {
                     try execute("CREATE TABLE queue (position INTEGER PRIMARY KEY, episode_id INTEGER NOT NULL UNIQUE REFERENCES episodes(id) ON DELETE CASCADE)")
@@ -358,6 +355,19 @@ final class LibrarySQLite {
                     for statement in LibrarySchema21.schema22 { try execute(statement) }
                     try execute("PRAGMA user_version = 22")
                 }
+                if try scalar("PRAGMA user_version") == 22 {
+                    // Schema 23: the list screens read their own library, so what schema 21 kept for screens that read
+                    // SQLite goes (the counts, eligibility, their indexes), and the keys keep only the values the
+                    // routine readers read (`LibrarySchema21.schema23`). Objects only: no row work at open.
+                    for statement in LibrarySchema21.schema23 { try execute(statement) }
+                    try execute("PRAGMA user_version = 23")
+                }
+                if try scalar("PRAGMA user_version") == 23 {
+                    // Schema 24: the upgrade reconciliation's flags and encounter keys (`LibrarySchema24`), every
+                    // GUID-less episode of a standalone library's remote feed flagged once.
+                    try LibrarySchema24.migrate(self)
+                    try execute("PRAGMA user_version = 24")
+                }
             }
             try LibraryOwnedPaths.normalize(self, folder: ownedRoot ?? url.deletingLastPathComponent())
             try execute("PRAGMA journal_mode = WAL")
@@ -394,7 +404,9 @@ final class LibrarySQLite {
             throw FeedLibraryError.sqlite(code: status, message: message)
         }
         handle = connection
+#if NTP_TEST_SEAMS
         readOnly = true
+#endif
         do {
             sqlite3_extended_result_codes(connection, 1)
             sqlite3_busy_timeout(connection, 5_000)
@@ -413,9 +425,6 @@ final class LibrarySQLite {
 
     /// Runs `body` with bulk writes limited to `budget` bytes (`SQLiteWriteBudget`); nil: no limit.
     func withWriteBudget<T>(_ budget: Int64?, _ body: () throws -> T) throws -> T { try SQLiteWriteBudget.run(handle, budget: budget, body) }
-
-    /// The armed budget's state (tests).
-    var writeBudget: (charged: Int64, refused: Bool)? { SQLiteWriteBudget.state(handle).map { ($0.charged, $0.refused != 0) } }
 
     func close() throws {
         guard let handle else { return }
@@ -450,7 +459,9 @@ final class LibrarySQLite {
                 if !found.isEmpty { throw FeedLibraryError.sqlite(code: SQLITE_CORRUPT, message: "derived data: " + found.joined(separator: "; ")) }
             }
             let pending = write ? try capture?.drain(self, identity: changeIdentity, origin: LibraryChangeOrigin.current) : nil
+#if NTP_TEST_SEAMS
             SQLWorkMeter.shared.noteKeys(pending?.set?.keyCount ?? 0)
+#endif
             let committing = measured ? clock.now : nil
             try execute("COMMIT")
             if write { writeCommits += 1 }
@@ -477,10 +488,19 @@ final class LibrarySQLite {
         }
     }
 
+#if NTP_TEST_SEAMS
     /// Installs the change capture on this connection (`LibraryChangeCapture`); `faults` are test-only mutations.
     func enableChangeCapture(faults: Set<LibraryChangeCapture.Fault> = []) throws {
         let capture = LibraryChangeCapture()
         capture.faults = faults
+        try enableChangeCapture(capture)
+    }
+#else
+    /// Installs the change capture on this connection (`LibraryChangeCapture`).
+    func enableChangeCapture() throws { try enableChangeCapture(LibraryChangeCapture()) }
+#endif
+
+    private func enableChangeCapture(_ capture: LibraryChangeCapture) throws {
         if let previous = self.capture {
             capture.memorySequence = previous.memorySequence
             capture.changesWritten = previous.changesWritten
@@ -509,18 +529,6 @@ final class LibrarySQLite {
         return path.isEmpty ? nil : URL(fileURLWithPath: path)
     }
 
-    /// Pages this connection's statements fetched (page-cache hits and misses since it opened): the B-tree work a single
-    /// VM step can hide (a whole-table count), for the routine-work budgets.
-    var pagesFetched: Int64 {
-        guard let handle else { return 0 }
-        var current: Int32 = 0, highest: Int32 = 0, total: Int64 = 0
-        for status in [SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS] {
-            sqlite3_db_status(handle, status, &current, &highest, 0)
-            total += Int64(current)
-        }
-        return total
-    }
-
     func withHandle(_ body: (OpaquePointer) -> Int32) throws {
         guard let handle else { throw FeedLibraryError.closed }
         let status = body(handle)
@@ -536,6 +544,9 @@ final class LibrarySQLite {
         guard head.hasPrefix("INSERT") || head.hasPrefix("UPDATE") || head.hasPrefix("DELETE") || head.hasPrefix("REPLACE") else { return false }
         return !head.contains("TEMP.")
     }
+
+    /// Whether a transaction is open on this connection.
+    var isInTransaction: Bool { handle.map { sqlite3_get_autocommit($0) == 0 } ?? false }
 
     /// Runs `operation` inside the current transaction as one savepoint: on any error everything it wrote is
     /// rolled back (`ROLLBACK TO` plus `RELEASE`) and the error is rethrown, leaving the enclosing transaction's
@@ -592,15 +603,6 @@ final class LibrarySQLite {
     /// the connection is open.
     func interrupt() { if let handle { sqlite3_interrupt(handle) } }
 
-    /// Pages this connection looked up in its page cache (hits and misses) since it opened.
-    var pageLookups: Int64 {
-        guard let handle else { return 0 }
-        var hit: Int32 = 0, miss: Int32 = 0, high: Int32 = 0
-        sqlite3_db_status(handle, SQLITE_DBSTATUS_CACHE_HIT, &hit, &high, 0)
-        sqlite3_db_status(handle, SQLITE_DBSTATUS_CACHE_MISS, &miss, &high, 0)
-        return Int64(hit) + Int64(miss)
-    }
-
     func rows(_ sql: String, _ values: [LibrarySQLValue] = []) throws -> [[LibrarySQLValue]] {
         if needsBoundary(sql) { return try transaction { try rows(sql, values) } }
         guard let handle else { throw FeedLibraryError.closed }
@@ -614,6 +616,7 @@ final class LibrarySQLite {
             statementsPrepared += 1
         }
         guard let statement else { throw FeedLibraryError.closed }
+#if NTP_TEST_SEAMS
         let metering = SQLWorkMeter.shared.enabled
         // Explained before it is measured: the explanation's own reads are not the statement's.
         if metering, SQLWorkMeter.shared.recording {
@@ -622,16 +625,19 @@ final class LibrarySQLite {
         }
         let pagesBefore = metering ? pagesFetched : 0
         let changesBefore = metering ? sqlite3_total_changes64(handle) : 0
-        var results: [[LibrarySQLValue]] = []
         var bytesRead: Int64 = 0
+#endif
+        var results: [[LibrarySQLValue]] = []
         defer {
             statementsRun += 1
             let stepsRun = Int64(sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_VM_STEP, 1))
             statementSteps += stepsRun
+#if NTP_TEST_SEAMS
             if metering {
                 SQLWorkMeter.shared.add(sql: sql, steps: stepsRun, pages: pagesFetched - pagesBefore, rows: Int64(results.count), bytes: bytesRead,
                                         written: sqlite3_total_changes64(handle) - changesBefore)
             }
+#endif
             if statementCache != nil, statementCache?[sql] == nil {
                 sqlite3_reset(statement)
                 sqlite3_clear_bindings(statement)
@@ -673,14 +679,18 @@ final class LibrarySQLite {
                 case SQLITE_FLOAT: row.append(.real(sqlite3_column_double(statement, index)))
                 case SQLITE_BLOB:
                     let count = Int(sqlite3_column_bytes(statement, index))
+#if NTP_TEST_SEAMS
                     bytesRead += Int64(count)
+#endif
                     if count == 0 { row.append(.blob(Data())) }
                     else if let bytes = sqlite3_column_blob(statement, index) { row.append(.blob(Data(bytes: bytes, count: count))) }
                     else { throw FeedLibraryError.corruptRecord }
                 case SQLITE_TEXT:
                     guard let bytes = sqlite3_column_text(statement, index) else { throw FeedLibraryError.corruptRecord }
                     let count = Int(sqlite3_column_bytes(statement, index))
+#if NTP_TEST_SEAMS
                     bytesRead += Int64(count)
+#endif
                     row.append(.text(String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)))
                 case SQLITE_NULL: row.append(.null)
                 default: throw FeedLibraryError.corruptRecord

@@ -161,8 +161,8 @@ import Testing
         let owner = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: {
             let output = SampleBufferPCMOutputTests.Transport(); outputs.append(output); return output
         })
-        let factory = try await owner.make(.local(url))
-        #expect(factory.providesSourceDuration && outputs.isEmpty)
+        let factory = try await owner.selected(url)
+        #expect(outputs.isEmpty)
         try FileManager.default.removeItem(at: url)
         let session = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
         defer { session.close() }
@@ -189,7 +189,7 @@ import Testing
         let cache = URL.temporaryDirectory.appendingPathComponent("local-mp3-native-unused-\(UUID())")
         defer { try? FileManager.default.removeItem(at: cache) }
         let owner = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: { NativeSampleBufferTransport(muted: true) })
-        let factory = try await owner.make(.local(fixture(name)))
+        let factory = try await owner.selected(fixture(name))
         for start: Int64 in [29000, 29500] {
             let session = try await factory.make(positionMilliseconds: start, parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))
             defer { session.close() }

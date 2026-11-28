@@ -42,7 +42,7 @@ import XCTest
     }
     private func snackbar(_ text: String) {
         let bar = app.otherElements["subscriptionsUpdatedSnackbar"]
-        XCTAssertTrue(bar.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(bar.waitUntilExists(timeout: 5), app.debugDescription)
         XCTAssertEqual(bar.label, text)
         // It covers the bottom of the list for 2.75 s, as on Android; wait before the next action.
         XCTAssertTrue(bar.waitForNonExistence(timeout: 10))
@@ -190,7 +190,7 @@ import XCTest
 
         // Restore bottom navigation.
         toggleBottomNavigation(fromDrawer: true)
-        XCTAssertTrue(app.navigation("Subscriptions").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigation("Subscriptions").waitUntilExists(timeout: 10))
         app.terminate()
     }
 }

@@ -772,9 +772,9 @@ extension ServerRecoveryRegressionTests {
     }
 }
 
-/// The frontier through parking, joining and release, on the library's own data: a cut
-/// depends on the frontier, so whatever was known stays covered by it, and nothing that may be missing on the server
-/// is in it.
+/// The frontier through parking, joining and release, on the library's own data, by the steps the engine runs
+/// (`ServerBlockingSteps`): a cut depends on the frontier, so whatever was known stays covered by it, and nothing that may
+/// be missing on the server is in it.
 @Suite(.serialized) struct ServerFrontierRepairTests {
     @Test func parkingJoiningAndReleaseKeepEveryKnownNodeCovered() async throws {
         let fixture = try await ServerLibraryFixture()
@@ -791,13 +791,14 @@ extension ServerRecoveryRegressionTests {
         }
         #expect(try frontier() == [f3])
         // X waits for another device: f2 and f3 are parked; f1, which only f2 covered, is in the frontier again.
-        #expect(Set(try await store.parkWaitingFacts(behind: [x])) == [f2, f3])
+        #expect(Set(try await ServerBlockingSteps.park(store, database: fixture.url, behind: [x], archived: [:], now: Date())) == [f2, f3])
         #expect(try frontier() == [f1], "the known past stays covered, nothing blocked is named")
-        // X joins: it is in the frontier again, so a cut observes it.
-        #expect(try await store.rejoinServerFrontier(try await store.blockedOutServerNodes(), stillWaiting: [], archived: [:]) == 1)
+        // X joins: it is in the frontier again, so a cut observes it (what the engine brings back after a catch-up).
+        let out = Set(try ServerBlockingSteps.read(fixture.url) { try FeedLibraryStore.blockedOutNodes($0) })
+        #expect(try await ServerBlockingSteps.rejoin(store, database: fixture.url, out, stillWaiting: [], archived: [:]) == 1)
         #expect(try frontier() == [f1, x])
         // The parked facts go back to the outbox and cover what they name again.
-        #expect(try await store.unparkFacts(stillWaiting: []) == [f2, f3])
+        #expect(try await ServerBlockingSteps.unpark(store, database: fixture.url, stillWaiting: []) == [f2, f3])
         #expect(try frontier() == [f3])
     }
 }

@@ -6,8 +6,9 @@ import Testing
 /// inside its write transaction, for feeds of 1,300 and 4,234 items, in a server and a standalone library, refreshed
 /// for the first time after the subscription (its first observation), unchanged, and with one new item. The counters are
 /// the gates. Two times are printed as samples, never as bounds (a Debug build on a shared Mac): how long the awaited
-/// `applyRefresh` call took (the actor hop and queueing included, not the write lock's hold alone), and the longest
-/// playback save among those whose own call overlapped the refresh call on a copy of the library.
+/// `applyRefresh` call took (the actor hop and queueing included, not the write lock's hold alone), and, with
+/// `NTP_REFRESH_HOLD_TIMES=1`, the longest playback save among those whose own call overlapped the refresh call on a
+/// copy of the library (that copy is refreshed again only for the sample).
 @Suite(.serialized)
 struct RefreshHoldBudgetTests {
     struct Measured: CustomStringConvertible {
@@ -19,7 +20,7 @@ struct RefreshHoldBudgetTests {
         var description: String {
             "\(label): \(work), \(episodes) episodes decoded; refresh call awaited \(RefreshHoldBudgetTests.ms(awaited)); "
                 + (longestOverlapping.map { "\(overlapping) playback saves overlapped it, the longest \(RefreshHoldBudgetTests.ms($0))" }
-                   ?? "no playback save overlapped it")
+                   ?? "no overlapping playback save sampled")
         }
     }
 
@@ -60,11 +61,14 @@ struct RefreshHoldBudgetTests {
     static func refresh(_ fixture: ServerLibraryFixture, _ fetched: FetchedFeed, feedID: Int64, day: Double, label: String,
                         playing: Int64, cold: Bool = false) async throws -> Measured {
         var source = fetched
-        if await fixture.store.serverContext != nil { source.catalog = ServerCatalogRecords.interim(source.feed) }
+        // A server library's fetch carries its record-level parse; a standalone library's has none (as `FeedFetcher` makes them).
+        source.catalog = fixture.store.isServerLibrary ? HandBuiltFetch.catalog(for: source.feed) : nil
         let options = FeedRefreshOptions(now: ServerLibraryFixture.now.addingTimeInterval(day * 86_400))
-        // A copy of the library as it is now, refreshed again below with playback saves alongside, for the times.
-        let copy = try await fixture.copy()
-        defer { Task { await copy.close() } }
+        // With `NTP_REFRESH_HOLD_TIMES=1`: a copy of the library as it is now, refreshed again below with playback saves
+        // alongside, for the sampled times.
+        let sampled = ProcessInfo.processInfo.environment["NTP_REFRESH_HOLD_TIMES"] == "1"
+        let copy = sampled ? try await fixture.copy() : nil
+        defer { if let copy { Task { await copy.close() } } }
         let counted = cold ? try await fixture.copy() : fixture
         defer { if cold { Task { await counted.close() } } }
         let before = await counted.store.work, episodes = await counted.store.episodeRecordsDecoded
@@ -77,8 +81,11 @@ struct RefreshHoldBudgetTests {
         if let catalog = source.catalog {
             try await FeedLibraryStore.drainObservations(counted.store, feedID: feedID, catalog: catalog, items: result.serverItems)
         }
-        let saves = try await Self.savesAround(copy.store, episode: playing) {
-            _ = try await copy.store.applyRefresh(source, feedID: feedID, options: options)
+        var saves: (overlapping: Int, longest: Duration?) = (0, nil)
+        if let copy {
+            saves = try await Self.savesAround(copy.store, episode: playing) {
+                _ = try await copy.store.applyRefresh(source, feedID: feedID, options: options)
+            }
         }
         let measured = Measured(label: label, work: work, awaited: awaited, episodes: decoded, overlapping: saves.overlapping,
                                 longestOverlapping: saves.longest)
@@ -136,9 +143,9 @@ struct RefreshHoldBudgetTests {
             // reads the feed's stored episodes (nothing decoded is kept between refreshes; a changed refresh of a feed
             // is proportional to that feed). The memo applied decodes none.
             #expect([first, unchanged, oneNew].allSatisfy { $0.recordsDecoded <= count + 3 } && reopened.recordsDecoded <= 2, "\(measured)")
-            // The refresh's own 39, capture 14, binding check 1, memo 15, the fact-size bound read 1; an observation
-            // list statement per 70 items.
-            #expect(first.statements <= 70 + (count + 69) / 70, "\(measured[0])")
+            // The refresh's own 39, capture 14, binding check 1, memo 15, the fact-size bound read 1, the server identity
+            // read once by the write seam 1; an observation list statement per 70 items.
+            #expect(first.statements <= 71 + (count + 69) / 70, "\(measured[0])")
             // The refresh's own 137 a item, memo triggers on each noted observation (21), the identities read (10) and
             // the feed's episodes read (about 9); constants: capture, derived keys, memo.
             #expect(first.steps <= 180 * Int64(count) + 5_000, "\(measured[0])")
@@ -147,9 +154,10 @@ struct RefreshHoldBudgetTests {
             // The refresh's own 38 a item, the memo proof's identities read (10) and the feed's episodes read (about
             // 9); constants: capture, derived keys, binding check, memo.
             #expect(unchanged.steps <= 58 * Int64(count) + 4_400, "\(measured[1])")
-            // The memo applied on a library opened afresh: keyed reads, the header write and the capture, and as the opening's
-            // first write the memo's trigger check and the playback restart export; flat in the feed's size.
-            #expect(reopened.statements <= 40 && reopened.steps <= 2_800, "\(measured[2])")
+            // The memo applied on a library opened afresh: keyed reads, the header write and the capture with the server
+            // identity's read, and as the opening's first write the memo's trigger check and the playback restart export;
+            // flat in the feed's size.
+            #expect(reopened.statements <= 41 && reopened.steps <= 2_800, "\(measured[2])")
             // The refresh's own 69, capture with its queue and release statements 16, binding check twice 2, memo 13,
             // the fact-size bound read 1.
             #expect(oneNew.statements <= 101, "\(measured[3])")
@@ -157,8 +165,9 @@ struct RefreshHoldBudgetTests {
             // counts rows, binding checks, memo.
             #expect(oneNew.steps <= 48 * Int64(count) + 5_800, "\(measured[3])")
         } else {
-            // The refresh's own 5, 6 and 11, capture 14 each, memo (its proof 7, applied 1, a merge 7): flat.
-            #expect(first.statements <= 26 && unchanged.statements <= 21 && reopened.statements <= 21 && oneNew.statements <= 32, "\(measured)")
+            // The refresh's own 5, 6 and 11, capture 14 each, memo (its proof 7, applied 1, a merge 7), the upgrade
+            // reconciliation's state (one keyed read in the memo's inputs, one in a merge): flat.
+            #expect(first.statements <= 28 && unchanged.statements <= 22 && reopened.statements <= 22 && oneNew.statements <= 34, "\(measured)")
             // Flat: the refresh's own work, the capture's statements and triggers, the derived eligibility check (and a
             // new episode's key and counts rows), the memo's reads. A merge (the first refresh, one new) reads the
             // feed's stored episodes: about 7 steps each.

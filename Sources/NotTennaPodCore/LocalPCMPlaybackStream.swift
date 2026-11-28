@@ -37,7 +37,7 @@ public actor LocalPCMPlaybackStream {
         /// Skip-silence removals heard within this packet's output, in output order.
         public let heardSkips: [PCMHeardSkip]
     }
-    public enum Failure: Error, Equatable { case invalidCapacity, invalidInput, cancelled, concurrentRead }
+    public enum Failure: Error, Equatable { case invalidCapacity, invalidInput, cancelled }
     public nonisolated let sampleRate: Int
     public nonisolated let channels: Int
     public nonisolated let maximumOutputFrames: Int
@@ -94,13 +94,6 @@ public actor LocalPCMPlaybackStream {
         return pendingHeardSkips
     }
 
-    public init(url: URL, start: CMTime = .zero, skipSilence: Bool, speed: Float = 1,
-                maximumOutputFrames: Int = 4096) throws {
-        guard (1...65_536).contains(maximumOutputFrames) else { throw Failure.invalidCapacity }
-        try self.init(decoder: NativePCMDecoder(url: url, start: start), skipSilence: skipSilence,
-                      speed: speed, maximumOutputFrames: maximumOutputFrames)
-    }
-
     init(decoder: any PCMDecoding, skipSilence: Bool, speed: Float = 1,
          maximumOutputFrames: Int = 4096) throws {
         guard (1...65_536).contains(maximumOutputFrames) else { throw Failure.invalidCapacity }
@@ -155,7 +148,7 @@ public actor LocalPCMPlaybackStream {
     /// At EOF use `progress` to include any final skipped-only input.
     public func nextPacket() async throws -> Packet? {
         guard !cancelled else { throw Failure.cancelled }
-        guard !reading else { throw Failure.concurrentRead }
+        guard !reading else { throw NativePCMDecoder.Failure.concurrentRead }
         reading = true
         defer { reading = false }
         do {

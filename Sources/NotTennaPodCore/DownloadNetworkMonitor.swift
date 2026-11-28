@@ -20,7 +20,7 @@ public final class DownloadNetworkMonitor: @unchecked Sendable {
         var listeners: [UUID: AsyncStream<DownloadNetworkState>.Continuation] = [:]
         var revision: UInt64 = 0
         var disconnectedRevision: UInt64 = 0
-        /// The last update an UNMETERED job may not continue across: a metered or a Low Data network.
+        /// The last update an UNMETERED job may not continue across: a restricted network (`DownloadNetworkState.restricted`).
         var meteredRevision: UInt64 = 0
     }
     private enum OperationResult<Value: Sendable>: Sendable { case completed(Value), networkLost }
@@ -52,8 +52,11 @@ public final class DownloadNetworkMonitor: @unchecked Sendable {
     }
 
     public var current: DownloadNetworkState? { state.withLock { $0.network } }
+#if DEBUG || NTP_TEST_SEAMS
+    /// Tests: the waits and first observations not yet answered.
     var pendingWaitCount: Int { state.withLock { $0.waiters.count } }
     var pendingObservationCount: Int { state.withLock { $0.observers.count } }
+#endif
 
     public func observedState() async throws -> DownloadNetworkState {
         let id = UUID()
@@ -151,7 +154,7 @@ public final class DownloadNetworkMonitor: @unchecked Sendable {
             state.network = network
             state.revision += 1
             if !network.connected { state.disconnectedRevision = state.revision }
-            if network.metered || network.constrained { state.meteredRevision = state.revision }
+            if network.restricted { state.meteredRevision = state.revision }
             let ready = state.waiters.filter { _, waiter in
                 if let revision = waiter.invalidatedAfter { return Self.lossRevision(waiter.constraint, state) > revision }
                 return waiter.constraint.permits(network)

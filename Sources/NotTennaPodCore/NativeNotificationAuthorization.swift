@@ -1,15 +1,9 @@
 import UserNotifications
 
-@MainActor
-public protocol EpisodeNotificationAuthorization: Sendable {
-    func isAuthorized() async -> Bool
-    func request() async throws -> Bool
-}
-
 /// Uses the public OS authorization API only on an explicit settings action.
 /// Provisional permission may deliver quietly; requesting never opts into it.
 @MainActor
-public final class NativeNotificationAuthorization: EpisodeNotificationAuthorization {
+public final class NativeNotificationAuthorization: Sendable {
     private let center: UNUserNotificationCenter
 
     public init(center: UNUserNotificationCenter = .current()) { self.center = center }

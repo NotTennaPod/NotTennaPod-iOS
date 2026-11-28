@@ -3,9 +3,9 @@ import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
-/// Schema 21's derived list keys and counts: the migration creates them empty with no row work, the background fill
-/// makes them exact and resumes where it stopped, every writer keeps them exact (a whole-table decoded oracle after each
-/// step), a malformed record never blocks a write, and canonical data is byte-for-byte preserved.
+/// The derived list keys (schema 21, as schema 23 keeps them): the migration creates them empty with no row work, the
+/// background fill makes them exact and resumes where it stopped, every writer keeps them exact (a whole-table decoded
+/// oracle after each step), a malformed record never blocks a write, and canonical data is byte-for-byte preserved.
 @Suite(.serialized) struct EpisodeListKeysTests {
     static let now = Date(timeIntervalSince1970: 1_760_000_000)
 
@@ -61,28 +61,25 @@ import Testing
         let url = directory.appendingPathComponent("library.sqlite")
         let store = try FeedLibraryStore(url: url)
         #expect(store.derivedReady)
-        try await store.waitForDerivedData()
-        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["22"]])
+        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
         #expect(try RawLibrary.rows(url, "SELECT id, seq FROM library_change_sequence") == [["1", "0"]])
         #expect(try RawLibrary.rows(url, "SELECT count(*) FROM derived_fill") == [["0"]])
-        #expect(try RawLibrary.rows(url, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'derived_counts_%'") == [["3"]])
+        #expect(try RawLibrary.rows(url, "SELECT count(*) FROM sqlite_master WHERE name = 'feed_list_counts' OR name LIKE 'derived_counts_%' OR name LIKE 'derived_eligible_%'") == [["0"]])
         #expect(try RawLibrary.rows(url, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'ntp_ledger_%'") == [["3"]])
         // Every library has the hidden-row tables the derived triggers read, empty in a standalone library.
         #expect(try RawLibrary.rows(url, "SELECT count(*) FROM ntp_hidden_feeds") == [["0"]])
         #expect(try RawLibrary.rows(url, "SELECT count(*) FROM ntp_hidden_episodes") == [["0"]])
         let feed = try await store.insert(Self.fetched("https://example.test/a.xml", count: 30), options: .init(now: Self.now))
         try Self.expectExact(url, "subscribe")
-        #expect(try DerivedDataOracle.storedKeys(url).count == 30)
-        #expect(try DerivedDataOracle.storedCounts(url)[feed.id]?.total == 30)
+        #expect(try DerivedDataOracle.storedKeys(url).values.count { $0.feedID == feed.id } == 30)
         try await store.close()
     }
 
     // MARK: - Migration and fill
 
     /// A schema-20 library (restored from Android, 2,000 episodes) opened by this build: the migration creates the
-    /// tables empty (no row work at open), lists of derived data are not ready, the background fill makes the keys and
-    /// counts exactly the reference, and every canonical table keeps its bytes across the migration, the fill and the
-    /// read-only paths.
+    /// tables empty (no row work at open), the background fill makes the keys exactly the reference, and every canonical
+    /// table keeps its bytes across the migration, the fill and the read-only paths.
     @Test func aSchema20LibraryMigratesEmptyAndTheFillMakesItExactWithEveryCanonicalByteKept() async throws {
         let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = try await Self.restoredLibrary(in: directory)
@@ -90,37 +87,24 @@ import Testing
         let before = try DerivedDataOracle.canonicalHashes(url)
         let store = try FeedLibraryStore(url: url)
         #expect(!store.derivedReady)
-        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["22"]])
+        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
         #expect(try RawLibrary.rows(url, "SELECT count(*) FROM episode_list_keys") == [["0"]], "no fill work at open")
-        #expect(try RawLibrary.rows(url, "SELECT count(*) FROM feed_list_counts") == [["0"]])
+        #expect(try RawLibrary.rows(url, "SELECT count(*) FROM sqlite_master WHERE name = 'feed_list_counts'") == [["0"]], "schema 21's counts gone at 23")
         #expect(try RawLibrary.rows(url, "SELECT next_id, end_id FROM derived_fill") == [["\(Int64.min)", "2000"]], "from the start to the last episode now")
         #expect(DerivedDataOracle.byteChanges(before: before, after: try DerivedDataOracle.canonicalHashes(url)) == [], "the migration")
-        let readers = try await store.readers()
-        await #expect(throws: LibraryReader.Failure.derivedDataNotReady) { try await readers.quick.counts() }
         try await store.fillDerivedData(batch: 300)
         #expect(store.derivedReady)
-        try await store.waitForDerivedData()
         try Self.expectExact(url, "after the fill")
         #expect(try DerivedDataOracle.storedKeys(url).count == 2_000)
         #expect(DerivedDataOracle.byteChanges(before: before, after: try DerivedDataOracle.canonicalHashes(url)) == [], "the fill")
         // Read-only paths read; nothing canonical changes.
-        let counts = try await readers.quick.counts()
+        let readers = try await store.readers()
         let headers = try await readers.bulk.listFeedHeaders()
-        _ = try await readers.quick.keys(ids: Array(1...200))
-        _ = try await readers.bulk.listEpisodes(ids: Array(1...200))
         _ = try await store.snapshot()
         _ = try await store.search(query: "history")
         _ = try await store.statistics()
-        #expect(headers.count == 40 && counts.count == 40)
+        #expect(headers.count == 40)
         #expect(DerivedDataOracle.byteChanges(before: before, after: try DerivedDataOracle.canonicalHashes(url)) == [], "read-only paths")
-        // The visible counts are the drawer's counters.
-        let snapshot = try await store.snapshot()
-        for counter in FeedCounter.allCases where counter != .showNone {
-            let reference = SubscriptionListQueries.counters(snapshot.feeds, counter)
-            for feed in snapshot.feeds where feed.subscriptionState == .subscribed {
-                #expect(Int64(reference[feed.id] ?? 0) == counts[feed.id]?.count(for: counter), "\(counter) of feed \(feed.id)")
-            }
-        }
         await store.closeReaders()
         try await store.close()
     }
@@ -138,8 +122,8 @@ import Testing
         // Writes before and beyond the cursor: their own rows are made or kept by the triggers.
         try await store.setFavorite(episodeID: 10, favorite: true)
         try await store.markEpisodePlayed(episodeID: 1_900, played: true)
-        try await store.updateEpisode(id: 1_950) { $0.userState.positionMilliseconds = 4_321 }
-        #expect(try DerivedDataOracle.storedKeys(url)[1_950]?.positionMilliseconds == 4_321, "a write beyond the cursor keys its row")
+        try await store.updateEpisode(id: 1_950) { $0.details.title = "Beyond the cursor" }
+        #expect(try DerivedDataOracle.storedKeys(url)[1_950]?.title == "Beyond the cursor", "a write beyond the cursor keys its row")
         try Self.expectExact(url, "writes during the fill")
         // A relaunch: the fill resumes from its cursor.
         try await store.close()
@@ -154,33 +138,11 @@ import Testing
         try await store.close()
     }
 
-    /// Readiness is awaitable by any consumer: a waiter resumes when the fill completes, and a waiter on a library that
-    /// closes first is told so (it never reads partial derived data).
-    @Test func derivedReadinessIsAwaitable() async throws {
-        let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let url = try await Self.restoredLibrary(in: directory)
-        try DerivedDataOracle.downgradeTo20(url)
-        var store = try FeedLibraryStore(url: url)
-        let waiting = Task { [store] in try await store.waitForDerivedData(); return store.derivedReady }
-        #expect(try await store.fillDerivedBatch(500) == false)
-        try await store.fillDerivedData()
-        #expect(try await waiting.value, "resumed once complete")
-        try await store.close()
-        try DerivedDataOracle.downgradeTo20(url)
-        store = try FeedLibraryStore(url: url)
-        let closing = Task { [store] in try await store.waitForDerivedData() }
-        try await store.close()
-        await #expect(throws: FeedLibraryError.closed) { try await closing.value }
-        let cancelled = Task { [store] in try await store.waitForDerivedData() }
-        cancelled.cancel()
-        await #expect(throws: (any Error).self) { try await cancelled.value }
-    }
-
-    /// The counts are maintained from the migration on: at every fill step they equal the key rows that exist (each
-    /// counted once, when it is made, by the fill or by a write), through writes between steps: a feed and episodes born
-    /// with IDs behind the fill's cursor, moves, a deletion and reinsertion, a rolled-back insert. The ledger indexes are
-    /// built one per step; the marker goes last. Exact again after a relaunch.
-    @Test func theCountsEqualTheKeyRowsAtEveryStepWhateverIsWrittenBehindTheCursor() async throws {
+    /// The keys are exact from the migration on: at every fill step the key rows that exist equal the reference, through
+    /// writes between steps: a feed and episodes born with IDs behind the fill's cursor, moves, a deletion and
+    /// reinsertion, a rolled-back insert. The ledger indexes are built one per step; the marker goes last. Exact again
+    /// after a relaunch.
+    @Test func theKeysAreExactAtEveryStepWhateverIsWrittenBehindTheCursor() async throws {
         let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = try await Self.restoredLibrary(in: directory)
         // Two IDs reserved before the update (a server shadow's), used only once the fill has passed them.
@@ -199,7 +161,6 @@ import Testing
             let indexesBefore = try ledgerIndexes()
             let complete = try await store.fillDerivedBatch(400)
             step += 1
-            #expect(try RawLibrary.rows(url, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'derived_counts_%'") == [["3"]])
             try Self.expectExact(url, "step \(step)")
             if complete { break }
             if try ledgerIndexes() != indexesBefore { ledgerSteps += 1 } else { keySteps += 1 }
@@ -230,9 +191,7 @@ import Testing
             }
         }
         #expect(keySteps >= 4 && ledgerSteps == 3, "key steps \(keySteps), one step per ledger index (\(ledgerSteps))")
-        let readers = try await store.readers()
-        #expect(try await readers.quick.counts(feeds: [reservedFeed])[reservedFeed]?.total == 2, "the reserved feed's episode and the moved one")
-        await store.closeReaders()
+        #expect(try DerivedDataOracle.storedKeys(url).values.count { $0.feedID == reservedFeed } == 2, "the reserved feed's episode and the moved one")
         try await store.close()
         store = try FeedLibraryStore(url: url)
         #expect(store.derivedReady)
@@ -260,7 +219,7 @@ import Testing
         try await store.close()
     }
 
-    /// A failed fill step is reported and retried; readiness and its waiters wait for the retry that succeeds.
+    /// A failed fill step is reported and retried; the library is ready only once a retry succeeds.
     @Test func aFailedFillStepIsReportedAndRetried() async throws {
         let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = try await Self.restoredLibrary(in: directory)
@@ -271,16 +230,14 @@ import Testing
             try database.execute("INSERT INTO temp.fail_fill VALUES (1)")
             try database.execute("CREATE TEMP TRIGGER fail_key BEFORE INSERT ON main.episode_list_keys WHEN EXISTS (SELECT 1 FROM temp.fail_fill) BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
         }
-        final class Failures: @unchecked Sendable { let count = Mutex(0) }
+        final class Failures: @unchecked Sendable { let reports = Mutex<[String]>([]) }
         let failures = Failures()
-        let fill = Task { try await store.fillDerivedData(batch: 300, retryDelay: .milliseconds(5), onFailure: { _ in failures.count.withLock { $0 += 1 } }) }
-        let waiter = Task { try await store.waitForDerivedData(); return store.derivedReady }
-        while failures.count.withLock({ $0 }) < 2 { await Task.yield() }
-        #expect(!store.derivedReady && store.derived.failure?.contains("injected failure") == true, "reported, not ready")
+        let fill = Task { try await store.fillDerivedData(batch: 300, retryDelay: .milliseconds(5), onFailure: { error in failures.reports.withLock { $0.append(String(describing: error)) } }) }
+        while failures.reports.withLock({ $0.count }) < 2 { await Task.yield() }
+        #expect(!store.derivedReady && failures.reports.withLock({ $0 }).allSatisfy { $0.contains("injected failure") }, "reported, not ready")
         try await store.withDatabaseForTesting { try $0.execute("DELETE FROM temp.fail_fill") }
         try await fill.value
-        #expect(try await waiter.value, "the waiter resumes once a retry succeeds")
-        #expect(store.derived.failure == nil)
+        #expect(store.derivedReady, "ready once a retry succeeds")
         try Self.expectExact(url, "after the retry")
         try await store.close()
     }
@@ -325,9 +282,9 @@ import Testing
         try Self.expectExact(url, "long text")
     }
 
-    /// A restart during the fill, with a pending cleanup whose surviving owner lies beyond the fill cursor. Until
-    /// the fill completes no reader serves the partial keys, the existing (canonical) cleanup keeps the shared file, and
-    /// the pending work and requests stay as they were; the completed keys then name the owner's file.
+    /// A restart during the fill, with a pending cleanup whose surviving owner lies beyond the fill cursor: the cleanup
+    /// derives the owner's keys from its record and keeps the shared file, and the pending work and requests stay as they
+    /// were; the completed keys then name the owner's file.
     @Test func aRestartDuringTheFillKeepsAFileAnEpisodeBeyondTheCursorOwns() async throws {
         let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("library.sqlite")
@@ -363,10 +320,7 @@ import Testing
         store = try FeedLibraryStore(url: url)
         #expect(!store.derivedReady)
         #expect(try DerivedDataOracle.storedKeys(url)[owner] == nil, "the owner lies beyond the fill cursor")
-        let readers = try await store.readers()
-        await #expect(throws: LibraryReader.Failure.derivedDataNotReady) { try await readers.quick.keys(ids: [owner]) }
-        await #expect(throws: LibraryReader.Failure.derivedDataNotReady) { try await readers.bulk.counts(feeds: [feed.id]) }
-        // The cleanup runs on the canonical tables: the surviving owner keeps the file.
+        // The cleanup reads the unfilled owner's keys from its record: the surviving owner keeps the file.
         try await store.removeFilesForRemovedEpisodes(effectID: effect.id) { try FileManager.default.removeItem(at: $0) }
         #expect(FileManager.default.fileExists(atPath: file.path), "the file the owner still names survives")
         #expect(try RawLibrary.rows(url, "SELECT id, kind, hex(record) FROM pending_effects ORDER BY id") == pending)
@@ -374,17 +328,16 @@ import Testing
         // Once complete, the keys name the owner's file.
         try await store.fillDerivedData()
         try Self.expectExact(url, "complete")
-        let keys = try await readers.quick.keys(ids: [owner])
-        #expect(keys.first?.localFileName == "shared.mp3" && keys.first?.isDownloaded == true)
-        await store.closeReaders()
+        let keys = try DerivedDataOracle.storedKeys(url)[owner]
+        #expect(keys?.localFileName == "shared.mp3" && keys?.isDownloaded == true)
         try await store.close()
     }
 
     // MARK: - Writers
 
-    /// Every standalone writer path keeps the keys and counts exact (whole-table oracle after each step), with the
+    /// Every standalone writer path keeps the keys exact (whole-table oracle after each step), with the
     /// store's own invariant check on every commit.
-    @Test func everyStandaloneWriterKeepsTheKeysAndCountsExact() async throws {
+    @Test func everyStandaloneWriterKeepsTheKeysExact() async throws {
         let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("library.sqlite")
         let store = try FeedLibraryStore(url: url)
@@ -394,7 +347,6 @@ import Testing
         try Self.expectExact(url, "subscribe")
         let preview = try await store.preparePreview(Self.fetched("https://example.test/p.xml", title: "P", count: 5), now: Self.now)
         try Self.expectExact(url, "preview")
-        #expect(try DerivedDataOracle.storedKeys(url).values.filter { $0.feedID == preview.id }.allSatisfy { !$0.feedEligible })
         try await store.subscribePreview(feedID: preview.id, now: Self.now)
         try Self.expectExact(url, "subscribe a preview")
         // Refreshes: one new episode, changed metadata, then removal of unlisted episodes.
@@ -462,11 +414,11 @@ import Testing
         try Self.expectExact(url, "episode delete")
         try await store.requestFeedDeletion(feedID: b.id)
         try Self.expectExact(url, "feed delete")
-        #expect(try RawLibrary.rows(url, "SELECT count(*) FROM feed_list_counts WHERE feed_id = \(b.id)") == [["0"]])
+        #expect(try DerivedDataOracle.storedKeys(url).values.allSatisfy { $0.feedID != b.id })
         try await store.close()
     }
 
-    static let derivedTriggerCount = LibrarySchema21.keyTriggers.count + LibrarySchema21.visibilityTriggers.count + LibrarySchema21.countTriggers.count
+    static let derivedTriggerCount = LibrarySchema21.keyTriggers.count + LibrarySchema21.visibilityTriggers.count
 
     /// A database import (`installRestoredLibrary`) keys every row it writes in its own transaction (one rebuild at its
     /// end, with every trigger back); a failed import rolls the whole of it back, its triggers included.
@@ -484,7 +436,7 @@ import Testing
         let second = LibraryFeed(id: 2, source: "https://example.test/two.xml", metadata: ParsedFeed(format: .rss, title: "Two"),
                                  episodes: [LibraryEpisode(id: 2, details: ParsedEpisode(identifier: "b"))])
         let library = AndroidDatabaseRestore.Library(feeds: [first, second], queue: [], credentials: [:], feedSpeeds: [:], feedSilence: [:],
-                                                     downloadLog: [], skipped: [:], sourceVersion: 3_110_000)
+                                                     downloadLog: [], sourceVersion: 3_110_000)
         await #expect(throws: FeedLibraryError.invalidMutation) { try await store.installRestoredLibrary(library, carrying: try await store.restoreCarryOver()) }
         #expect(try RawLibrary.rows(failing, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'derived_%'") == [["\(Self.derivedTriggerCount)"]])
         #expect(try RawLibrary.rows(failing, "SELECT count(*) FROM derived_fill") == [["0"]] && store.derivedReady)
@@ -513,7 +465,7 @@ import Testing
     // MARK: - Malformed records
 
     /// A record that is not valid JSON commits (its keys defaulted), and decoding it fails as before; a malformed feed
-    /// header makes its episodes ineligible without blocking the write.
+    /// header does not block the write either.
     @Test func aMalformedRecordNeverBlocksAWrite() async throws {
         let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("library.sqlite")
@@ -523,24 +475,23 @@ import Testing
         try await store.setFavorite(episodeID: id, favorite: true)
         try DerivedDataOracle.write(url, "UPDATE episodes SET record = CAST('{not json' AS BLOB) WHERE id = ?", [.integer(id)])
         let keys = try #require(try DerivedDataOracle.storedKeys(url)[id])
-        #expect(keys == EpisodeListKeys.malformed(id: id, feedID: feed.id, hidden: false, feedEligible: true))
+        #expect(keys == EpisodeListKeys.malformed(id: id, feedID: feed.id, hidden: false))
         try Self.expectExact(url, "malformed episode")
         await #expect(throws: (any Error).self) { try await store.episode(id: id) }
         try DerivedDataOracle.write(url, "INSERT INTO episodes(id, feed_id, pubdate, record) VALUES (900001, ?, 0, X'00FF')", [.integer(feed.id)])
         try DerivedDataOracle.write(url, "UPDATE feeds SET record = CAST('[' AS BLOB) WHERE id = ?", [.integer(feed.id)])
-        #expect(try DerivedDataOracle.storedKeys(url).values.filter { $0.feedID == feed.id }.allSatisfy { !$0.feedEligible })
         try DerivedDataOracle.write(url, "UPDATE episodes SET record = ? WHERE id = ?", [.blob(try DerivedDataOracle.record(feed.episodes[0])), .integer(id)])
         let restored = try #require(try DerivedDataOracle.storedKeys(url)[id])
-        #expect(!restored.isFavorite && restored.title == feed.episodes[0].details.title && !restored.feedEligible)
+        #expect(!restored.isFavorite && restored.title == feed.episodes[0].details.title)
         try Self.expectExact(url, "valid again")
         try await store.close()
     }
 
-    // MARK: - Hidden rows and eligibility
+    // MARK: - Hidden rows
 
     /// The transactional hidden flag: a marker before its row, after it, a reveal, a hidden row's update, move and
-    /// deletion, rollbacks, and a staging's take-out, with counts that never include a hidden row.
-    @Test func hiddenRowsFollowTheirMarkersAndNeverCount() async throws {
+    /// deletion, rollbacks, and a staging's take-out.
+    @Test func hiddenRowsFollowTheirMarkers() async throws {
         let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("library.sqlite")
         let store = try FeedLibraryStore(url: url)
@@ -555,7 +506,6 @@ import Testing
                                           ("COMMIT", [])])
         try Self.expectExact(url, "marker before row")
         #expect(try DerivedDataOracle.storedKeys(url)[800_001]?.hidden == true)
-        #expect(try DerivedDataOracle.storedCounts(url)[a.id]?.total == 6, "the hidden row does not count")
         // A marker after its row, the hidden row updated and moved, then rolled-back reveals.
         try DerivedDataOracle.write(url, "INSERT INTO ntp_hidden_episodes(episode_id, feed_id, seq) VALUES (?, ?, 2)", [.integer(a.episodes[1].id), .integer(a.id)])
         try Self.expectExact(url, "marker after row")
@@ -575,55 +525,6 @@ import Testing
                                           ("DELETE FROM ntp_hidden_episodes", []), ("COMMIT", [])])
         try Self.expectExact(url, "take-out")
         #expect(try DerivedDataOracle.storedKeys(url)[800_001] == nil)
-    }
-
-    /// Eligibility follows subscription and every visibility source, including overlapping ones and the server's pinned
-    /// removal on its podcast row (inserted, updated, moved and deleted).
-    @Test func eligibilityFollowsSubscriptionAndEveryVisibilitySource() async throws {
-        let directory = try Self.directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("library.sqlite")
-        let store = try FeedLibraryStore(url: url)
-        let a = try await store.insert(Self.fetched("https://example.test/e.xml", title: "E", count: 8), options: .init(now: Self.now))
-        let b = try await store.insert(Self.fetched("https://example.test/f.xml", title: "F", count: 3), options: .init(now: Self.now))
-        func eligible() throws -> Set<Int64> {
-            Set(try DerivedDataOracle.storedKeys(url).values.filter(\.feedEligible).map(\.feedID))
-        }
-        #expect(try eligible() == [a.id, b.id])
-        try await store.updatePreferences(feedID: a.id) { $0.subscriptionState = .archived }
-        try Self.expectExact(url, "archived"); #expect(try eligible() == [b.id])
-        try await store.updatePreferences(feedID: a.id) { $0.subscriptionState = .subscribed }
-        try Self.expectExact(url, "subscribed again"); #expect(try eligible() == [a.id, b.id])
-        // Hidden while staged (left out when read, its rows untouched), overlapping with a pinned removal, each released.
-        let before = try DerivedDataOracle.storedKeys(url)
-        try DerivedDataOracle.write(url, "INSERT INTO ntp_hidden_feeds(feed_id, podcast_id, state, seq) VALUES (?, 'p', 'staging', 1)", [.integer(a.id)])
-        #expect(try DerivedDataOracle.storedKeys(url) == before, "hiding a podcast rewrites none of its rows")
-        let readers = try await store.readers()
-        let shownCounts = try await readers.quick.counts().keys.sorted(), shownHeaders = try await readers.bulk.listFeedHeaders().map(\.id)
-        #expect(shownCounts == [b.id] && shownHeaders == [b.id], "but no list shows it")
-        try DerivedDataOracle.write(url, "INSERT INTO pinned_feed_removals(feed_id) VALUES (?)", [.integer(a.id)])
-        try Self.expectExact(url, "hidden and pinned"); #expect(try eligible() == [b.id])
-        try DerivedDataOracle.write(url, "DELETE FROM ntp_hidden_feeds WHERE feed_id = ?", [.integer(a.id)])
-        try Self.expectExact(url, "still pinned"); #expect(try eligible() == [b.id])
-        try DerivedDataOracle.write(url, "DELETE FROM pinned_feed_removals WHERE feed_id = ?", [.integer(a.id)])
-        try Self.expectExact(url, "released"); #expect(try eligible() == [a.id, b.id])
-        #expect(try await readers.quick.counts().keys.sorted() == [a.id, b.id].sorted())
-        await store.closeReaders()
-        // The server's pinned removal on its podcast row: inserted, moved to another feed, cleared, deleted.
-        try DerivedDataOracle.write(url, "INSERT INTO ntp_podcasts(podcast_id, feed_id, pinned_removal) VALUES ('p1', ?, 1)", [.integer(a.id)])
-        try Self.expectExact(url, "podcast pinned"); #expect(try eligible() == [b.id])
-        try DerivedDataOracle.write(url, "UPDATE ntp_podcasts SET feed_id = ? WHERE podcast_id = 'p1'", [.integer(b.id)])
-        try Self.expectExact(url, "mapping moved"); #expect(try eligible() == [a.id])
-        try DerivedDataOracle.write(url, "UPDATE ntp_podcasts SET pinned_removal = 0 WHERE podcast_id = 'p1'")
-        try Self.expectExact(url, "cleared"); #expect(try eligible() == [a.id, b.id])
-        try DerivedDataOracle.write(url, "UPDATE ntp_podcasts SET pinned_removal = 1 WHERE podcast_id = 'p1'")
-        try DerivedDataOracle.write(url, "DELETE FROM ntp_podcasts WHERE podcast_id = 'p1'")
-        try Self.expectExact(url, "deleted"); #expect(try eligible() == [a.id, b.id])
-        // An episode moved to an archived parent.
-        try await store.updatePreferences(feedID: b.id) { $0.subscriptionState = .archived }
-        try DerivedDataOracle.write(url, "UPDATE episodes SET feed_id = ? WHERE id = ?", [.integer(b.id), .integer(a.episodes[0].id)])
-        try Self.expectExact(url, "moved to an archived parent")
-        #expect(try DerivedDataOracle.storedKeys(url)[a.episodes[0].id]?.feedEligible == false)
-        try await store.close()
     }
 
     // MARK: - details_generation
@@ -691,13 +592,10 @@ import Testing
         let store = try FeedLibraryStore(url: url)
         await store.verifyDerivedDataOnCommit()
         let feed = try await store.insert(Self.fetched("https://example.test/v.xml", count: 3), options: .init(now: Self.now))
-        try DerivedDataOracle.write(url, "UPDATE feed_list_counts SET favorite = favorite + 1 WHERE feed_id = ?", [.integer(feed.id)])
+        try DerivedDataOracle.write(url, "UPDATE episode_list_keys SET favorite = 1 - favorite WHERE id = ?", [.integer(feed.episodes[1].id)])
         await #expect(throws: (any Error).self) { try await store.setFavorite(episodeID: feed.episodes[0].id, favorite: true) }
-        #expect(try await store.derivedDiscrepancies() == ["counts differ for feed \(feed.id)"])
-        try DerivedDataOracle.write(url, "UPDATE feed_list_counts SET favorite = favorite - 1 WHERE feed_id = ?", [.integer(feed.id)])
-        try DerivedDataOracle.write(url, "UPDATE episode_list_keys SET position = 99 WHERE id = ?", [.integer(feed.episodes[1].id)])
         #expect(try await store.derivedDiscrepancies() == ["keys differ for episode \(feed.episodes[1].id)"])
-        try DerivedDataOracle.write(url, "UPDATE episode_list_keys SET position = 0 WHERE id = ?", [.integer(feed.episodes[1].id)])
+        try DerivedDataOracle.write(url, "UPDATE episode_list_keys SET favorite = 1 - favorite WHERE id = ?", [.integer(feed.episodes[1].id)])
         try await store.setFavorite(episodeID: feed.episodes[0].id, favorite: true)
         #expect(try await store.derivedDiscrepancies() == [])
         try await store.close()

@@ -18,6 +18,7 @@ struct PlaybackIntervalViewTests {
         try #require(condition())
     }
     @Test func settingsRoutesCommitEachDirectionAndCancelPreservesSelection() async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("IntervalRoutes-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -55,6 +56,7 @@ struct PlaybackIntervalViewTests {
                     #expect(selectedLabels == [direction == .rewind ? "10 seconds" : "30 seconds"])
                     try tap(key + "Cancel", in: dialog.view)
                     try await wait { controller.presentedViewController == nil }
+                    pacing.firstRoundTripEnded()
                     #expect(prefs.value.seconds(for: direction) == (direction == .rewind ? 10 : 30))
                     try tap(key, in: controller.view)
                     try await wait { controller.presentedViewController?.isBeingPresented == false }
@@ -70,8 +72,8 @@ struct PlaybackIntervalViewTests {
                 }
                 #expect(try PlaybackIntervalPreferenceStore(file: directory.appendingPathComponent("intervals.json")).value == prefs.value)
             }
-            try await library.close()
-        } catch { try? await library.close(); throw error }
+            await ViewTestLibrary.close(library)
+        } catch { await ViewTestLibrary.close(library); throw error }
     }
 
     @Test func playerLabelsAndAccessibleEditingRemainCurrentAcrossDialogResize() async throws {
@@ -116,7 +118,7 @@ struct PlaybackIntervalViewTests {
                 let label: UILabel = try #require(find("playerForwardValue", in: player))
                 #expect(label.text == "20" && prefs.value.rewindSeconds == 10)
             }
-            try await library.close()
-        } catch { try? await library.close(); throw error }
+            await ViewTestLibrary.close(library)
+        } catch { await ViewTestLibrary.close(library); throw error }
     }
 }

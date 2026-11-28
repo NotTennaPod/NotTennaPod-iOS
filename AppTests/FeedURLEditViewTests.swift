@@ -148,6 +148,7 @@ struct FeedURLEditViewTests {
     }
 
     @Test func cancelAndEscapeNeverCommitAndStopCountdownWakeups() async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         for action in ["inputCancel", "warningCancel", "escape", "externalDismiss"] {
             let state = EditURLViewRecorder(), gate = EditURLViewSleepGate()
             let countdown = FeedURLConfirmationCountdown(now: { state.now }, sleep: { _ in await gate.sleep() })
@@ -169,6 +170,7 @@ struct FeedURLEditViewTests {
                     else { host.dismiss(animated: false) }
                 }
                 try await waitUntil { host.presentedViewController == nil }
+                pacing.firstRoundTripEnded()
                 #expect(countdown.state == .idle)
                 state.now = .seconds(100); await gate.resumeNext(); await Task.yield()
                 #expect(countdown.state == .idle && !flow.isSaving)

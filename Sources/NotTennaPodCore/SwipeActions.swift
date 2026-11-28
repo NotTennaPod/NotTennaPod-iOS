@@ -1,8 +1,8 @@
 import Foundation
 
-/// Every configurable list screen except Downloads (which keeps its own model), by source
-/// `SwipeActions` tag. The name dates from when only the four Remove-from-inbox routes existed;
-/// Queue and Playback history were added later. Directions are physical.
+/// Every configurable list screen, by source `SwipeActions` tag (Android's one `SwipeActions`, its dialog filtering one
+/// action list per tag). Downloads' configuration is kept in the download settings file (`DownloadPreferences.swipe`),
+/// the others' in the swipe settings file (`SwipePreferenceStore`). Directions are physical.
 public enum SwipeScreen: String, Codable, CaseIterable, Sendable {
     case queue = "QueueFragment"
     case inbox = "NewEpisodesFragment"
@@ -10,6 +10,8 @@ public enum SwipeScreen: String, Codable, CaseIterable, Sendable {
     case history = "PlaybackHistoryFragment"
     case favorites = "FavoritesFragment"
     case feed = "ItemlistFragment"
+    /// `CompletedDownloadsFragment` (and Home's Downloads section, `DownloadsSection`).
+    case downloads = "DownloadsFragment"
 
     /// The four original screens; they offer Remove from inbox.
     public static let inboxRoutes: [SwipeScreen] = [.inbox, .episodes, .favorites, .feed]
@@ -22,6 +24,7 @@ public enum SwipeScreen: String, Codable, CaseIterable, Sendable {
         case .history: "playback_history_label"
         case .favorites: "favorite_episodes_label"
         case .feed: "individual_subscription"
+        case .downloads: "downloads_label"
         }
     }
     /// `SwipeActionsDialog.setupSwipeDirectionView` picker order (row by row in a two-column grid).
@@ -32,6 +35,7 @@ public enum SwipeScreen: String, Codable, CaseIterable, Sendable {
         case .episodes, .feed: [.queue, .download, .removeInbox, .delete, .favorite, .played]
         case .history: [.queue, .download, .delete, .favorite, .removeHistory, .played]
         case .favorites: [.queue, .download, .removeInbox, .delete, .removeFavorite, .played]
+        case .downloads: [.queue, .delete, .favorite, .played]
         }
     }
     /// Proposed dialog values (`SwipeActions.getPrefsWithDefaults`), not an implicit saved configuration.
@@ -42,15 +46,17 @@ public enum SwipeScreen: String, Codable, CaseIterable, Sendable {
         case .episodes, .feed: .init(left: .download, right: .favorite)
         case .history: .init(left: .removeHistory, right: .removeHistory)
         case .favorites: .init(left: .removeFavorite, right: .removeFavorite)
+        case .downloads: .init(left: .delete, right: .delete)
         }
     }
     /// The fixed `FeedItemFilter` a screen passes to its swipe actions: Queue `queued` (`QueueFragment`),
-    /// Inbox `new`, History unfiltered (`PlaybackHistoryFragment`). Nil: the screen's own list filter
-    /// (Episodes, Favorites, a podcast).
+    /// Inbox `new`, Downloads `downloaded` (`CompletedDownloadsFragment`, `DownloadsSection`), History unfiltered
+    /// (`PlaybackHistoryFragment`). Nil: the screen's own list filter (Episodes, Favorites, a podcast).
     public var fixedSwipeFilter: FeedEpisodeFilter? {
         switch self {
         case .queue: .init(values: ["queued"])
         case .inbox: .init(values: ["new"])
+        case .downloads: .init(values: ["downloaded"])
         case .history: .init()
         case .episodes, .favorites, .feed: nil
         }
@@ -221,5 +227,33 @@ public struct SwipeDraft: Equatable, Sendable {
     public var configuration: SwipeConfiguration
     public init(screen: SwipeScreen, configuration: SwipeConfiguration) {
         self.screen = screen; self.configuration = configuration
+    }
+}
+
+public enum EpisodeSwipeDirection: String, Sendable { case left, right }
+
+/// SwipeActions.onChildDraw and ItemTouchHelper's distance/velocity release rules.
+public struct EpisodeSwipeMotion: Equatable, Sendable {
+    public let displacement: Double
+    public let reached: Bool
+    public let direction: EpisodeSwipeDirection
+    public init(translation: Double, width: Double, removes: Bool) {
+        direction = translation > 0 ? .right : .left
+        guard width > 0, width.isFinite, translation.isFinite else { displacement = 0; reached = false; return }
+        if removes { displacement = translation; reached = abs(translation) >= width * 0.5 }
+        else {
+            let limit = max(1, floor(width * 2 / 5))
+            let fraction = min(1, abs(translation) / limit)
+            displacement = (translation > 0 ? 1 : -1) * limit * 0.7 * sin(.pi / 2 * fraction)
+            reached = fraction >= 0.85
+        }
+    }
+    public func commits(velocityX: Double, velocityY: Double, removes: Bool, cancelled: Bool = false) -> Bool {
+        guard !cancelled else { return false }
+        if reached { return true }
+        guard removes, displacement != 0, velocityX.isFinite, velocityY.isFinite else { return false }
+        // RecyclerView 1.4.0's 120 dp/s escape velocity and 800 dp/s cap, multiplied by the source's 1.5 and 0.6.
+        let x = min(abs(velocityX), 480), y = min(abs(velocityY), 480)
+        return x >= 180 && x > y && (velocityX > 0) == (direction == .right)
     }
 }

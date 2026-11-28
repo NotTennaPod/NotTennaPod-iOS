@@ -23,18 +23,59 @@ extension XCUIElement {
     /// Taps once the element's frame has stopped moving. Measured on iOS 27.1: after
     /// `typeText` into a system alert's text field, the accessibility tree reports the alert at its
     /// keyboard-hidden position for about 0.9 s while it is drawn above the keyboard, so an immediate tap
-    /// lands on the dimmed backdrop and the alert action never runs.
-    func tapWhenSettled(timeout: TimeInterval = 5) {
-        // Require 1.2 s without change, longer than the observed 0.9 s stale window.
-        var previous = frame, stableSince = Date()
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.1)
-            let current = frame
-            if current != previous || current.isEmpty { previous = current; stableSince = Date() }
-            else if Date().timeIntervalSince(stableSince) >= 1.2 { break }
+    /// lands on the dimmed backdrop and the alert action never runs. An element that does not settle within
+    /// `timeout` fails the test with its frames instead of being tapped unsettled.
+    func tapWhenSettled(timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line) {
+        let outcome = Settling.wait(timeout: timeout) { self.exists ? self.frame : .zero }
+        guard outcome.settled else {
+            XCTFail("\(self) did not settle within \(timeout) s; it was not tapped. \(outcome.evidence)", file: file, line: line)
+            return
         }
         tap()
+    }
+
+    /// Checks at once, then every 0.1 s, until the element exists or `timeout` passes. XCTest's own
+    /// `waitForExistence` first looks after about a second; use this one only where no unsettled tap, typing,
+    /// press or drag follows before the next wait (a settled helper or another wait comes first).
+    func waitUntilExists(timeout: TimeInterval) -> Bool { Settling.poll(timeout: timeout) { self.exists } }
+
+    /// The same for the element's disappearance (`waitForNonExistence`).
+    func waitUntilGone(timeout: TimeInterval) -> Bool { Settling.poll(timeout: timeout) { !self.exists } }
+}
+
+/// The settle rule of the journeys (`AGENTS.md`): a frame that has not changed for 1.2 s (longer than the 0.9 s stale
+/// window measured on iOS 27.1), sampled every 0.1 s. Split from XCTest so its stable, delayed and never-stable
+/// outcomes can be checked with a fake sampler and clock (`SettlingTests`).
+enum Settling {
+    struct Outcome { var settled: Bool; var evidence: String }
+
+    static func wait(timeout: TimeInterval, stable: TimeInterval = 1.2, interval: TimeInterval = 0.1, allowEmpty: Bool = false,
+                     now: () -> Date = Date.init, pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                     sample: () -> CGRect) -> Outcome {
+        let deadline = now().addingTimeInterval(timeout)
+        var previous = sample(), stableSince = now(), seen = [previous]
+        while now() < deadline {
+            pause(interval)
+            let current = sample()
+            if current != previous || (current.isEmpty && !allowEmpty) {
+                if current != previous { seen.append(current) }
+                previous = current; stableSince = now()
+            } else if now().timeIntervalSince(stableSince) >= stable {
+                return Outcome(settled: true, evidence: "")
+            }
+        }
+        let frames = seen.suffix(6).map { NSCoder.string(for: $0) }.joined(separator: ", ")
+        return Outcome(settled: false, evidence: "Frames seen (last six): \(frames); last: \(NSCoder.string(for: previous)).")
+    }
+
+    static func poll(timeout: TimeInterval, interval: TimeInterval = 0.1, now: () -> Date = Date.init,
+                     pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }, condition: () -> Bool) -> Bool {
+        let deadline = now().addingTimeInterval(timeout)
+        while true {
+            if condition() { return true }
+            if now() >= deadline { return false }
+            pause(interval)
+        }
     }
 }
 
@@ -42,19 +83,60 @@ extension XCUIElement {
     /// Types, then waits until the keyboard's frame has been unchanged for 1.2 s. Measured on iOS 27.1:
     /// XCUITest's typing makes the software keyboard drop and return for about
     /// 0.9 s, so alerts and keyboard-avoiding dialogs move twice; a tap in that window uses a position
-    /// that is about to change and misses its target.
-    func typeTextSettled(_ text: String) {
+    /// that is about to change and misses its target. A keyboard that does not settle within 5 s fails the test
+    /// with its frames instead of letting the next step act on it.
+    func typeTextSettled(_ text: String, file: StaticString = #filePath, line: UInt = #line) {
         typeText(text)
         let keyboard = XCUIApplication().keyboards.firstMatch
-        func current() -> CGRect { keyboard.exists ? keyboard.frame : .zero }
-        var previous = current(), stableSince = Date()
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.1)
-            let frame = current()
-            if frame != previous { previous = frame; stableSince = Date() }
-            else if Date().timeIntervalSince(stableSince) >= 1.2 { break }
+        let outcome = Settling.wait(timeout: 5, allowEmpty: true) { keyboard.exists ? keyboard.frame : .zero }
+        if !outcome.settled {
+            XCTFail("The keyboard did not settle within 5 s after typing. \(outcome.evidence)", file: file, line: line)
         }
+    }
+}
+
+extension XCUIElement {
+    /// The middle one of this element's `type` descendants whose label starts with `prefix` and whose frame lies inside
+    /// `area`, found again live by its label and proven hittable (the nearest to the middle that is). The candidates
+    /// are read from one snapshot: asking each WebKit paragraph for its label, frame and hittability one query at a time
+    /// took about 25 s per read of show notes.
+    func middleVisible(_ type: XCUIElement.ElementType, prefix: String, inside area: CGRect,
+                       file: StaticString = #filePath, line: UInt = #line) -> XCUIElement? {
+        guard let snapshot = try? self.snapshot() else { XCTFail("no snapshot of \(self)", file: file, line: line); return nil }
+        var labels: [String] = []
+        func walk(_ node: XCUIElementSnapshot) {
+            if node.elementType == type, node.label.hasPrefix(prefix), area.contains(node.frame) { labels.append(node.label) }
+            node.children.forEach(walk)
+        }
+        walk(snapshot)
+        let middle = labels.count / 2
+        let order = labels.indices.sorted { abs($0 - middle) < abs($1 - middle) }
+        let query = type == .link ? links : staticTexts
+        for index in order {
+            let live = query[labels[index]]
+            if live.exists && live.isHittable && area.contains(live.frame) { return live }
+        }
+        XCTFail("no hittable \(prefix)… inside \(NSCoder.string(for: area)) among \(labels)", file: file, line: line)
+        return nil
+    }
+}
+
+extension XCUIApplication {
+    /// The ordinary subscription a person makes: More → Add podcast → "Add podcast by URL", the address typed and
+    /// confirmed, then Subscribe on the preview, every tap once its control has settled (`AGENTS.md`). For journeys whose obligations come after the subscription; the
+    /// journeys that check the add screen, authentication, cancellation, the preview or a failed fetch write their
+    /// steps out. The limits allow for a slow fixture fetch on a loaded Mac.
+    func subscribe(to address: String, file: StaticString = #filePath, line: UInt = #line) {
+        for control in [buttons["navigationMore"], buttons["Add podcast"], buttons["addRSS"]] {
+            control.tapWhenSettled(timeout: 10, file: file, line: line)
+        }
+        let field = textFields["rssAddress"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "the address field", file: file, line: line)
+        field.tapWhenSettled(file: file, line: line); field.typeTextSettled(address, file: file, line: line)
+        buttons["Confirm"].tapWhenSettled(file: file, line: line)
+        let subscribe = buttons["subscribeFeed"]
+        XCTAssertTrue(subscribe.waitForExistence(timeout: 35), "Subscribe on the preview of \(address)", file: file, line: line)
+        subscribe.tapWhenSettled(file: file, line: line)
     }
 }
 

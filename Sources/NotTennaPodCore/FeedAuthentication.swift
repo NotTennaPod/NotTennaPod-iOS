@@ -16,7 +16,7 @@ public actor FeedAuthentication {
     public nonisolated var credentialStore: any SynchronizationCredentialStore { vault }
 
     public init(store: FeedLibraryStore, vault: any SynchronizationCredentialStore =
-                KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds"), gate: LibraryGate? = nil,
+                KeychainSynchronizationCredentials.feeds, gate: LibraryGate? = nil,
                 created: (@Sendable (UUID) async throws -> Void)? = nil) {
         self.store = store; self.vault = vault; self.gate = gate; self.created = created
         store.adoptCredentialVault(vault)

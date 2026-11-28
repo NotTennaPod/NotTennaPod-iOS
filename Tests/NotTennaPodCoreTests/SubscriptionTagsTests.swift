@@ -77,12 +77,20 @@ import Testing
         preferences.feedCounter = prefs["prefDrawerFeedIndicator"] as! String
         preferences.subscriptionsFilter = filter
         try await withLibrary { store, _, _ in
-            let result = SubscriptionListQueries.load(try await store.snapshot().feeds, preferences: preferences, state: .subscribed,
-                                                      globalAutoDownload: prefs["prefEnableAutoDl"] as! Bool)
-            for (tag, outcome) in byChip {
-                let shown = SubscriptionTagChips.shown(selected: tag, in: result)
-                #expect(shown.tag == outcome["selected_chip_after_load"] as! String, "\(view) \(tag)")
-                #expect(shown.feeds.map(\.id) == ids(outcome["feed_ids"]), "\(view) \(tag)")
+            // Subscriptions as the app reads them (the screens' library, `LibraryViewController.subscriptionList`), and the
+            // frozen full read.
+            let mirror = LibraryScreenMirror(try await store.screenSnapshot())
+            let globalAutoDownload = prefs["prefEnableAutoDl"] as! Bool
+            let latest = preferences.order == .mostRecentEpisode ? FeedLatestDates(mirror) : FeedLatestDates()
+            let results = [("shipped", mirror.subscriptionList(preferences: preferences, state: .subscribed, globalAutoDownload: globalAutoDownload, latest: latest)),
+                           ("reference", ScreenReference.load(try await store.snapshot().feeds, preferences: preferences, state: .subscribed,
+                                                              globalAutoDownload: globalAutoDownload))]
+            for (label, result) in results {
+                for (tag, outcome) in byChip {
+                    let shown = SubscriptionTagChips.shown(selected: tag, in: result)
+                    #expect(shown.tag == outcome["selected_chip_after_load"] as! String, "\(label) \(view) \(tag)")
+                    #expect(shown.feeds.map(\.id) == ids(outcome["feed_ids"]), "\(label) \(view) \(tag)")
+                }
             }
         }
     }

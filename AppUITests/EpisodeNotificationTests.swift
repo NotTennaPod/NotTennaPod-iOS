@@ -16,7 +16,7 @@ final class EpisodeNotificationTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["publishFixtureNotifications"].waitForExistence(timeout: 10))
         app.buttons["publishFixtureNotifications"].tap()
-        XCTAssertTrue(app.buttons["SubscriptionFragment"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.buttons["SubscriptionFragment"].waitUntilExists(timeout: 15), app.debugDescription)
 
         // Grouping and content: three notifications in the one EPISODES group, with Android's wording.
         let group = app.descendants(matching: .any)["fixtureNotificationGroup.de.danoeh.antennapod.EPISODES"]
@@ -45,7 +45,7 @@ final class EpisodeNotificationTests: XCTestCase {
 
         // The summary opens the Inbox, replacing the podcast screen.
         summary.tap()
-        XCTAssertTrue(app.staticTexts["screenTitle"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["screenTitle"].waitUntilExists(timeout: 10))
         let inbox = NSPredicate(format: "label == 'Inbox'")
         expectation(for: inbox, evaluatedWith: app.staticTexts["screenTitle"])
         waitForExpectations(timeout: 10)

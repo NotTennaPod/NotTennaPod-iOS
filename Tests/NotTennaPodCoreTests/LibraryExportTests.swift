@@ -124,7 +124,7 @@ import Testing
         let library = try await library()
         defer { try? FileManager.default.removeItem(at: library.directory) }
         let file = library.directory.appendingPathComponent("export.db")
-        try await AndroidDatabaseBackup.data(library: library.store, speeds: .init(), credentials: { _ in nil }).write(to: file)
+        try await DatabaseExportPayload.data(library.store, root: library.directory).write(to: file)
         let rows = try #require(try android(file)["episodes"]?.arrayValue).filter { $0["guid"]?.stringValue == "guid-1" }
         let state = rows.max { left, right in
             let l = left["last_played"]?.integerValue ?? 0, r = right["last_played"]?.integerValue ?? 0

@@ -20,7 +20,7 @@ final class LocalEpisodeRowPlaybackTests: XCTestCase {
     @MainActor private func awaitAdvancingPlayback(_ app: XCUIApplication) {
         app.buttons["miniPlayerOpen"].tap()
         let position = app.staticTexts["playerPosition"]
-        XCTAssertTrue(position.waitForExistence(timeout: 5))
+        XCTAssertTrue(position.waitUntilExists(timeout: 5))
         let initial = position.label
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
             NSPredicate(format: "label != %@", initial), object: position)], timeout: 20), .completed)

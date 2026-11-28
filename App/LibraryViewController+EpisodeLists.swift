@@ -51,8 +51,9 @@ extension LibraryViewController {
     }
 
     /// `EmptyViewHandler`: a 32-point icon, the title (16) and message (14), and an optional outlined button 16 points
-    /// below (`empty_view_layout.xml`), centred with 40-point sides.
-    func listEmpty(icon name: String, title: String, message: String, identifier: String,
+    /// below (`empty_view_layout.xml`), centred with 40-point sides, never above `top` (below a screen's own header).
+    /// Every list's empty state: Inbox, Episodes, Favorites, History, Queue, Downloads and Subscriptions.
+    func listEmpty(icon name: String, title: String, message: String, identifier: String, top: CGFloat = 0,
                    button action: (title: String, perform: () -> Void)? = nil) {
         let icon = UIImageView(image: UIImage(named: name)); icon.tintColor = Appearance.foreground
         let heading = Appearance.label(Appearance.text(title), size: 16)
@@ -83,7 +84,7 @@ extension LibraryViewController {
             return CGSize(width: min(width, size.width), height: max(40, size.height))
         } ?? .zero
         let buttonSpace = button == nil ? 0 : 16 + buttonSize.height
-        let y = max(0, (content.bounds.height - 32 - headingHeight - detailHeight - buttonSpace) / 2)
+        let y = max(top, (content.bounds.height - 32 - headingHeight - detailHeight - buttonSpace) / 2)
         icon.frame = CGRect(x: (content.bounds.width - 32) / 2, y: y, width: 32, height: 32)
         heading.frame = CGRect(x: 40, y: icon.frame.maxY, width: width, height: headingHeight)
         detail.frame = CGRect(x: 40, y: heading.frame.maxY, width: width, height: detailHeight)
@@ -169,20 +170,9 @@ extension LibraryViewController {
         [search, filter, more].forEach(toolbar.addSubview)
     }
     private func allEpisodesEmpty() {
-        let icon = UIImageView(image: UIImage(named: "ic_feed")); icon.tintColor = Appearance.foreground
-        let title = Appearance.label(Appearance.text("no_all_episodes_head_label"), size: 16)
-        let message = Appearance.label(Appearance.text(allEpisodesFilter.effective.isActive ? "no_all_episodes_filtered_label" : "no_all_episodes_label"), size: 14)
-        title.accessibilityIdentifier = "allEpisodesEmptyTitle"; message.accessibilityIdentifier = "allEpisodesEmptyMessage"
-        message.textColor = Appearance.secondary
-        title.textAlignment = .center; message.textAlignment = .center
-        let width = max(0, content.bounds.width - 80)
-        let titleHeight = title.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height + 3
-        let messageHeight = message.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height + 3
-        let y = max(0, (content.bounds.height - 32 - titleHeight - messageHeight) / 2)
-        icon.frame = CGRect(x: (content.bounds.width - 32) / 2, y: y, width: 32, height: 32)
-        title.frame = CGRect(x: 40, y: icon.frame.maxY, width: width, height: titleHeight)
-        message.frame = CGRect(x: 40, y: title.frame.maxY, width: width, height: messageHeight)
-        [icon, title, message].forEach(content.addSubview)
+        listEmpty(icon: "ic_feed", title: "no_all_episodes_head_label",
+                  message: allEpisodesFilter.effective.isActive ? "no_all_episodes_filtered_label" : "no_all_episodes_label",
+                  identifier: "allEpisodes")
     }
     @objc func showAllEpisodesFilter() {
         guard allEpisodesVisible, let allEpisodesFilterPreferences, presentedViewController == nil else { return }

@@ -43,7 +43,7 @@ struct FeedRefreshServiceTests {
 
     private func seed(_ store: FeedLibraryStore, source: String = "https://example.test/feed",
                       metadata: ParsedFeed? = nil) async throws -> LibraryFeed {
-        let parsed = try metadata ?? FeedParser().parse(initialXML, now: now)
+        let parsed = try metadata ?? ParsedFeed.parsed(initialXML, now: now)
         return try await store.insert(FetchedFeed(feed: parsed, source: source, responseURL: URL(string: source)!,
                                                   validator: "\"v1\"", permanentRedirectURL: nil),
                                       options: FeedRefreshOptions(now: now, timeZone: .gmt))
@@ -212,7 +212,7 @@ struct FeedRefreshServiceTests {
 
     @Test func nextPageUsesPageURLAndRetainsFrontPageMetadataAndSource() async throws {
         try await withLibrary { store, _ in
-            var parsed = try FeedParser().parse(initialXML, now: now)
+            var parsed = try ParsedFeed.parsed(initialXML, now: now)
             parsed.isPaged = true
             parsed.nextPageURL = "https://example.test/page2"
             let feed = try await seed(store, metadata: parsed)
@@ -242,7 +242,7 @@ struct FeedRefreshServiceTests {
     @Test func stalePreviewPageRefreshSurvivesTheFollowingExpiryCleanup() async throws {
         try await withLibrary { store, file in
             let date = now, old = now.addingTimeInterval(-2 * 86_400)
-            var parsed = try FeedParser().parse(initialXML, now: old)
+            var parsed = try ParsedFeed.parsed(initialXML, now: old)
             parsed.isPaged = true; parsed.nextPageURL = "https://example.test/page2"
             let feed = try await store.preparePreview(.init(feed: parsed, source: "https://example.test/feed",
                 responseURL: URL(string: "https://example.test/feed")!, validator: "old", permanentRedirectURL: nil), now: old)
@@ -272,7 +272,7 @@ struct FeedRefreshServiceTests {
             let reopened = try FeedLibraryStore(url: file)
             // Persistence reads pubdate DESC/id; the merger inserts a newly
             // discovered older episode at its incoming index before storage.
-            var expected = result.feed; expected.episodes = result.feed.displayEpisodes
+            var expected = result.feed; expected.episodes = FullReloadReference.sortedEpisodes(result.feed)
             let persisted = try #require(try await reopened.feed(id: feed.id))
             #expect(persisted.episodes.map(\.details.identifier) == ["a", "older"])
             #expect(persisted == expected)

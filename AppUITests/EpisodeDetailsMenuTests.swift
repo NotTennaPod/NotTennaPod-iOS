@@ -5,11 +5,7 @@ import XCTest
 final class EpisodeDetailsMenuTests: XCTestCase {
     @MainActor private func subscribe(_ app: XCUIApplication, address: String) {
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let field = app.textFields["rssAddress"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5)); field.tap(); field.typeTextSettled(address)
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: address)
     }
     @MainActor private func menu(_ app: XCUIApplication, expecting id: String) {
         XCTAssertTrue(app.buttons["episodeMore"].waitForExistence(timeout: 5)); app.buttons["episodeMore"].tap()
@@ -94,7 +90,7 @@ final class EpisodeDetailsMenuTests: XCTestCase {
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); XCTAssertTrue(app.buttons["episode-2"].exists)
         XCTAssertLessThan(app.buttons["episode-1"].frame.minY, app.buttons["episode-2"].frame.minY)
         app.buttons["episode-1"].tap(); menu(app, expecting: "share"); app.buttons["share"].tap()
-        XCTAssertTrue(checkbox.waitForExistence(timeout: 5)); XCTAssertEqual(checkbox.value as? String, "Checked")
+        XCTAssertTrue(checkbox.waitUntilExists(timeout: 5)); XCTAssertEqual(checkbox.value as? String, "Checked")
         XCTAssertTrue((social.value as? String ?? "").contains("Starting from: \(position)"))
     }
 

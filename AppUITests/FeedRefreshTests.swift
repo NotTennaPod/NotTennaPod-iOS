@@ -7,12 +7,7 @@ final class FeedRefreshTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35))
-        app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         XCTAssertTrue(app.buttons["feedInformation"].waitForExistence(timeout: 10))
         app.buttons["feedListMore"].tap()
         XCTAssertTrue(app.buttons["refreshFeed"].waitForExistence(timeout: 3))
@@ -34,7 +29,7 @@ final class FeedRefreshTests: XCTestCase {
         input.typeTextSettled("http://127.0.0.1:18765/feed.xml?edited=1")
         app.buttons["editFeedURLNext"].tap()
         let confirm = app.buttons["editFeedURLConfirm"]
-        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        XCTAssertTrue(confirm.waitUntilExists(timeout: 5))
         XCTAssertFalse(confirm.isEnabled)
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: confirm)], timeout: 20), .completed)
         confirm.tap()

@@ -7,7 +7,9 @@ import NotTennaPodCore
 extension AppDelegate {
     /// The Keep engine for the device's libraries.
     func libraryKeep(root: URL) -> LibraryKeep {
-        LibraryKeep(.init(root: root, secrets: KeychainServerSecrets(markerAccount: Self.serverMarkerAccount(root))))
+        // A damaged settings file the Keep sets aside is recorded until a person has seen the notice.
+        LibraryKeep(.init(root: root, secrets: KeychainServerSecrets(markerAccount: Self.serverMarkerAccount(root)),
+                          notices: pendingNotices.flatMap { $0.file == PendingNotices(root: root).file ? $0 : nil } ?? PendingNotices(root: root)))
     }
 
     /// Whether a Keep waits: a library logged out with "Keep using this library", or a converted library whose Keep
@@ -71,7 +73,7 @@ extension AppDelegate {
     /// is no longer on its episode, at the graph start and after each change of the player's episode.
     func finishPinnedRemovals(store: FeedLibraryStore) {
         pinnedRemovalObservation?.cancel(); pinnedRemovalObservation = nil
-        guard let playback, !(libraryLocation?.reference.isServer ?? false) || libraryLocation?.converted != nil else { return }
+        guard let playback, !(libraryLocation?.syncsWithServer ?? false) else { return }
         let events = playback.events()
         pinnedRemovalObservation = Task { [weak self, weak playback] in
             guard (try? await store.hasPinnedFeedRemovals()) == true else { return }
@@ -98,8 +100,4 @@ extension AppDelegate {
             return false
         }
     }
-}
-
-extension LibraryReference {
-    var isServer: Bool { if case .server = self { true } else { false } }
 }

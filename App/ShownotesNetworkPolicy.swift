@@ -53,7 +53,7 @@ import NotTennaPodCore
 
     static func allowed(_ state: DownloadNetworkState?, preferences: MobileNetworkPreferenceStore) -> Classes {
         guard let state else { return [] }
-        let restricted = !state.connected || state.restricted
+        let restricted = state.restricted
         var allowed: Classes = []
         if !restricted || preferences.allows(.images) { allowed.insert(.small) }
         if !restricted || preferences.allows(.streaming) { allowed.insert(.heavy) }

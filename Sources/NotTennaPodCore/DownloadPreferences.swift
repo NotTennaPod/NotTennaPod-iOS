@@ -2,13 +2,16 @@ import Foundation
 import Synchronization
 
 public struct DownloadPreferences: Codable, Equatable, Sendable {
-    public var allowMobile = false
+    /// The file's `allowMobile` key, kept as it was read and written back (a settings key is never dropped). Nothing
+    /// reads it: "Episode download" on mobile updates is `MobileNetworkPreferenceStore`'s `episode_download`.
+    private var storedAllowMobile = false
     public var enqueue = true
     public var deleteRemovesFromQueue = false
     public var enqueueLocation: EnqueueLocation = .back
     public var listSortOrder: FeedEpisodeSortOrder?
     public var buttonActionPlay: Bool?
-    public var swipe: DownloadsSwipePreferences?
+    /// The Downloads screen's swipe actions (`SwipeScreen.downloads`), unconfigured until the dialog's first Confirm.
+    public var swipe: SwipeConfiguration?
     public var autoDelete: Bool?
     public var autoDeleteLocal: Bool?
     public var favoriteKeepsEpisode: Bool?
@@ -31,4 +34,10 @@ public struct DownloadPreferences: Codable, Equatable, Sendable {
     }
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case storedAllowMobile = "allowMobile"
+        case enqueue, deleteRemovesFromQueue, enqueueLocation, listSortOrder, buttonActionPlay, swipe, autoDelete, autoDeleteLocal
+        case favoriteKeepsEpisode, smartMarkAsPlayedSeconds, newEpisodesAction, refreshIntervalMinutes
+    }
 }

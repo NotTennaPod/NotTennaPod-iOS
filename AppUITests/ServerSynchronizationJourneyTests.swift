@@ -145,7 +145,7 @@ import XCTest
 
     private func fill(_ id: String, _ text: String, secure: Bool = false) {
         let field = secure ? app.secureTextFields[id] : app.textFields[id]
-        XCTAssertTrue(field.waitForExistence(timeout: 20), id)
+        XCTAssertTrue(field.waitUntilExists(timeout: 20), id)
         field.tapWhenSettled()
         if let current = field.value as? String, !current.isEmpty, current != field.placeholderValue, !secure {
             field.typeTextSettled(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
@@ -283,12 +283,12 @@ import XCTest
         logOut(.goBack)
         tap("ntp_server_libraries", timeout: 60)
         let remove = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "keptLibraryRemove-")).firstMatch
-        XCTAssertTrue(remove.waitForExistence(timeout: 10))
+        XCTAssertTrue(remove.waitUntilExists(timeout: 10))
         remove.tapWhenSettled()
         XCTAssertTrue(element("sourceMessage").label.hasPrefix("Remove this server library from this device? Its downloads are deleted."))
         screenshot("remove-confirmation")
         tap("keptLibraryRemoveConfirm")
-        XCTAssertTrue(app.buttons["ntp_server_libraries"].waitForNonExistence(timeout: 30))
+        XCTAssertTrue(app.buttons["ntp_server_libraries"].waitUntilGone(timeout: 30))
         XCTAssertEqual(app.buttons["preference_synchronization_description"].label, "Choose synchronization provider")
     }
 
@@ -312,7 +312,7 @@ import XCTest
         XCTAssertEqual(app.textFields["feedUsername"].value as? String, account.username)
         fill("feedPassword", "journey-password-2", secure: true)
         tap("serverPasswordConfirm")
-        XCTAssertTrue(app.buttons["ntp_server_status"].waitForNonExistence(timeout: 30))
+        XCTAssertTrue(app.buttons["ntp_server_status"].waitUntilGone(timeout: 30))
         waitStatus("Successful (")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username)")
     }
@@ -331,7 +331,7 @@ import XCTest
         screenshot("server-mode-with-library")
         app.buttons["toolbarBack"].tapWhenSettled(); app.buttons["toolbarBack"].tapWhenSettled()
         let subscriptions = app.navigation("Subscriptions")
-        if subscriptions.waitForExistence(timeout: 5) { subscriptions.tapWhenSettled() } else { tap("navigationMore"); tap("Subscriptions") }
+        if subscriptions.waitUntilExists(timeout: 5) { subscriptions.tapWhenSettled() } else { tap("navigationMore"); tap("Subscriptions") }
         let zebra = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Zebra")).firstMatch
         XCTAssertTrue(zebra.waitForExistence(timeout: 30), app.debugDescription)
         screenshot("server-library-subscriptions")
@@ -444,7 +444,7 @@ import XCTest
 
         // The same episode plays on: its position advances while the server library waits.
         tap("miniPlayerOpen")
-        XCTAssertTrue(app.staticTexts["download episode"].waitForExistence(timeout: 10), "the playing episode")
+        XCTAssertTrue(app.staticTexts["download episode"].waitUntilExists(timeout: 10), "the playing episode")
         let position = element("playerPosition")
         let first = position.label
         let advancing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", first), object: position)
@@ -551,7 +551,7 @@ import XCTest
             XCTAssertTrue(confirm.waitForExistence(timeout: 20), app.debugDescription)
             app.openLocalFilesRoot()
             confirm.tap()
-            XCTAssertTrue(app.buttons["opmlExportShare"].waitForExistence(timeout: 150), app.debugDescription)
+            XCTAssertTrue(app.buttons["opmlExportShare"].waitUntilExists(timeout: 150), app.debugDescription)
             XCTAssertTrue(app.staticTexts["Export successful"].exists)
             let saved = try XCTUnwrap(LocalFilesStorage.items(prefix: prefix, suffix: suffix).last)
             let done = app.buttons.matching(NSPredicate(format: "label IN %@", ["OK", "Close"])).firstMatch
@@ -595,7 +595,7 @@ import XCTest
 
         tap("serverSyncLogShare")
         let sheet = app.otherElements["ActivityListView"]
-        XCTAssertTrue(sheet.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(sheet.waitUntilExists(timeout: 20), app.debugDescription)
         XCTAssertTrue(sheet.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "nottennapod-sync-log-")).firstMatch
             .waitForExistence(timeout: 10), app.debugDescription)
         screenshot("sync-log-share")
@@ -614,11 +614,11 @@ import XCTest
         moreMenu("Settings").tapWhenSettled()
         tap("searchPreference")
         let field = app.textFields["settingsSearchField"]
-        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertTrue(field.waitUntilExists(timeout: 10))
         field.typeTextSettled("Synchronization log")
         let result = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "settingsSearchResult-",
                                                       "Synchronization log")).firstMatch
-        XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(result.waitUntilExists(timeout: 10), app.debugDescription)
         result.tapWhenSettled()
         waitTitle("Synchronization log")
         XCTAssertTrue(requested.waitForExistence(timeout: 30))
@@ -674,11 +674,11 @@ import XCTest
         leaveSettings()
     }
 
-    /// The server library's exchange runs from the app: a change made on this device reaches the server; a
-    /// change made by another installation arrives and shows, and its end shows too; while the server cannot be
-    /// reached the page says so with the change still to send, and "Synchronize now" sends it once it can; a server
-    /// restored from a backup asks to sign in again, then recovers (PROTOCOL §6.11): the changes the restored server lost
-    /// reach it again, and the library keeps everything.
+    /// The server library's exchange runs from the app: a change made on this device reaches the server; another
+    /// installation's listening to a queued episode arrives, its completion taking the episode out of the queue; while
+    /// the server cannot be reached the page says so with the change still to send, and "Synchronize now" sends it once
+    /// it can; a server restored from a backup asks to sign in again, then recovers (PROTOCOL §6.11): the changes the
+    /// restored server lost reach it again, and the library keeps everything.
     func test06TheExchangeRunsFromTheApp() async throws {
         let password = "journey-password-1"
         let account = try await account(password: password, library: "TestSupport/Data/subscriptions-screen/databases/mixed.db")
@@ -698,18 +698,22 @@ import XCTest
         let pushed = try await serverHas("Episode 12", queued: true)
         XCTAssertTrue(pushed, "the queue add reached the server")
 
-        // Another installation listens to an episode: it arrives queued here, and leaves the queue when that
-        // listening completes there.
+        // Another installation listens to an episode queued here: its start leaves the queue as it was (PROTOCOL §7.6,
+        // §16 row 25), and when that listening completes there, the episode leaves the queue here.
+        queueFromZebra("Episode 13")
+        let queued = try await serverHas("Episode 13", queued: true)
+        XCTAssertTrue(queued, "the second queue add reached the server")
         let listening = try await r("play", ["title": "Episode 13", "position_ms": 0])
         let session = try XCTUnwrap(listening["session"] as? String)
         destination("QueueFragment", title: "Queue")
         let thirteen = episodeRow("Episode 13")
-        XCTAssertTrue(thirteen.waitForExistence(timeout: 90), "another installation's listening arrives\n\(app.debugDescription)")
+        XCTAssertTrue(thirteen.waitForExistence(timeout: 90), "Episode 13 is queued here\n\(app.debugDescription)")
         XCTAssertTrue(episodeRow("Episode 12").exists, "this device's own change is kept")
-        screenshot("remote-change-shown")
         _ = try await r("end", ["session": session, "position_ms": 60_000, "completed": true])
-        XCTAssertTrue(thirteen.waitForNonExistence(timeout: 90), "completed there, it leaves the queue here")
+        XCTAssertTrue(thirteen.waitForNonExistence(timeout: 90),
+                      "another installation's listening arrives: completed there, it leaves the queue here")
         XCTAssertTrue(episodeRow("Episode 12").exists)
+        screenshot("remote-change-shown")
 
         // The server cannot be reached (no new connection, and the open one drops what the app sends): the change waits
         // and the page says so; Synchronize now sends it when it can. The hub is restored whatever happens.
@@ -752,7 +756,7 @@ import XCTest
         XCTAssertTrue(kept)
         leaveSettings()
         destination("QueueFragment", title: "Queue")
-        XCTAssertTrue(episodeRow("Episode 12").waitForExistence(timeout: 20), "the library is kept")
+        XCTAssertTrue(episodeRow("Episode 12").waitUntilExists(timeout: 20), "the library is kept")
         XCTAssertTrue(episodeRow("Episode 14").exists)
     }
 
@@ -827,7 +831,7 @@ import XCTest
         confirm.tapWhenSettled()
         tap("subscribeFeed")
         let action = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'episode-action-'")).firstMatch
-        XCTAssertTrue(action.waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(action.waitUntilExists(timeout: 30), app.debugDescription)
         XCTAssertEqual(action.label, "Download")
         action.tapWhenSettled()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Play"), object: action)],
@@ -895,7 +899,7 @@ import XCTest
         XCTAssertTrue(seek.waitForExistence(timeout: 10))
         seek.coordinate(withNormalizedOffset: CGVector(dx: 0.99, dy: 0.5)).tap()
         // The seek reaches the end of the media and ends the episode; if any of it is left, it plays to its end.
-        if !play.waitForNonExistence(timeout: 10), play.label == "Play" { play.tapWhenSettled() }
+        if !play.waitUntilGone(timeout: 10), play.label == "Play" { play.tapWhenSettled() }
         let completed = try await serverEpisode("download episode", timeout: 180) {
             $0["play_state"] as? String == "played" && ($0["position"] as? Int) == 0 && $0["in_queue"] as? Bool == false
         }

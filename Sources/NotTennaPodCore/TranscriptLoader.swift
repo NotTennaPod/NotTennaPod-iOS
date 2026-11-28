@@ -13,21 +13,15 @@ public struct TranscriptLoad: Equatable, Sendable {
 }
 
 /// TranscriptUtils' local sidecar / cached response / forced-network precedence.
-/// The shared transport retains configured proxy ownership and redirect behavior. A remote miss needs the admission
-/// for small metadata ("Cover images", or an unrestricted network) and is bounded by its byte budget.
+/// The shared transport retains configured proxy ownership and redirect behavior. A remote miss is fetched by the
+/// rule chapter lists share (`AuxiliaryMetadataFetch`: the admission for small metadata, its byte budget and the
+/// session's budget memory).
 public actor TranscriptLoader {
-    private let transport: RedirectingProxyTransport
-    private let cache: URLCache
-    private let userAgent: String
-    public nonisolated let admission: AuxiliaryNetworkAdmission
-    /// Over the restricted budget: these wait for an unrestricted network (no permission releases them).
-    private var awaitingUnrestricted: Set<String> = []
-    /// Over the unrestricted budget: not fetched again this session.
-    private var refused: Set<String> = []
+    private let fetch: AuxiliaryMetadataFetch
+    public nonisolated var admission: AuxiliaryNetworkAdmission { fetch.admission }
 
     public init(transport: any FeedHTTPTransport, cache: URLCache, userAgent: String, admission: AuxiliaryNetworkAdmission) {
-        self.transport = RedirectingProxyTransport(transport: transport); self.cache = cache; self.userAgent = userAgent
-        self.admission = admission
+        fetch = AuxiliaryMetadataFetch(transport: transport, cache: cache, userAgent: userAgent, admission: admission)
     }
 
     /// Tests: every fetch admitted, on the unrestricted budget.
@@ -55,26 +49,12 @@ public actor TranscriptLoader {
             .init(transcript: local.flatMap { try? TranscriptParser.parse($0, format: descriptor.format) },
                   refreshPending: forceRefresh, deferred: wake)
         }
-        let key = descriptor.url
-        if refused.contains(key) { throw FeedBodyLimitExceeded() }
-        if awaitingUnrestricted.contains(key) {
-            guard let state = try await admission.allowance(.smallMetadata), !state.restricted else { return try held(.unrestricted) }
-            awaitingUnrestricted.remove(key)
+        switch try await fetch.fetch(request, key: descriptor.url) {
+        case .fetched(let response):
+            return .init(transcript: try TranscriptParser.parse(try remoteText(response, for: request), format: descriptor.format))
+        case .deferred(let wake): return try held(wake)
+        case .refused: throw FeedBodyLimitExceeded()
         }
-        guard let allowance = try await admission.allowance(.smallMetadata) else { return try held(.permitted(.smallMetadata)) }
-        let text: String
-        do {
-            var constrained = request
-            allowance.constrain(&constrained)
-            text = try await admission.perform(allowance) { [constrained] in try await self.remoteText(constrained, bytes: allowance.bytes) }
-        }
-        catch is DownloadNetworkInterruption { return try held(.permitted(.smallMetadata)) }
-        catch is FeedBodyLimitExceeded {
-            overBudget(key, restricted: allowance.restricted)
-            if allowance.restricted { return try held(.unrestricted) }
-            throw FeedBodyLimitExceeded()
-        }
-        return .init(transcript: try TranscriptParser.parse(text, format: descriptor.format))
     }
 
     /// Download completion stores the original text even when its parser rejects it, under the download's own network
@@ -86,34 +66,16 @@ public actor TranscriptLoader {
                              network: DownloadNetworkMonitor) async throws {
         guard media.isFileURL else { throw FeedLibraryError.invalidLocation }
         let request = try request(descriptor)
-        let restricted = network.current.map { !$0.connected || $0.restricted } ?? true
-        let bytes = restricted ? AuxiliaryNetworkAdmission.restrictedByteLimit : AuxiliaryNetworkAdmission.smallMetadataByteLimit
-        let key = descriptor.url
-        if refused.contains(key) { throw FeedBodyLimitExceeded() }
-        if awaitingUnrestricted.contains(key) {
-            if restricted { throw FeedBodyLimitExceeded() }
-            awaitingUnrestricted.remove(key)
-        }
-        var constrained = request
-        AuxiliaryNetworkAdmission.Allowance(bytes: bytes, restricted: restricted, pathLocked: constraint == .unmetered).constrain(&constrained)
-        let text: String
-        do { text = try await network.perform(under: constraint) { [constrained] in try await self.remoteText(constrained, bytes: bytes) } }
-        catch is FeedBodyLimitExceeded { overBudget(key, restricted: restricted); throw FeedBodyLimitExceeded() }
+        guard case .fetched(let response) = try await fetch.fetch(request, key: descriptor.url, under: constraint, network: network)
+        else { throw FeedBodyLimitExceeded() }
+        let text = try remoteText(response, for: request)
         try Task.checkCancellation()
         guard FileManager.default.fileExists(atPath: media.path) else { throw CocoaError(.fileNoSuchFile) }
         try Data(text.utf8).write(to: URL(fileURLWithPath: media.path + ".transcript"), options: .atomic)
     }
 
-    /// Over the restricted budget: wait for an unrestricted network. Over the unrestricted one: refused this session.
-    private func overBudget(_ key: String, restricted: Bool) {
-        if restricted { awaitingUnrestricted.insert(key) } else { refused.insert(key) }
-    }
-
     private func request(_ descriptor: FeedTranscript) throws -> URLRequest {
-        guard let url = URL(string: descriptor.url), ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { throw URLError(.badURL) }
-        var request = URLRequest(url: url)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let request = fetch.request(descriptor.url) else { throw URLError(.badURL) }
         return request
     }
 
@@ -126,41 +88,21 @@ public actor TranscriptLoader {
                 return text
             }
         }
-        if let cached = cache.cachedResponse(for: request), let response = cached.response as? HTTPURLResponse,
-           (200..<300).contains(response.statusCode), let text = Self.text(cached.data, contentType: response.value(forHTTPHeaderField: "Content-Type")), text.utf16.count > 1 {
+        if let cached = fetch.cached(request), let text = AuxiliaryMetadataFetch.text(cached.body, contentType: cached.contentType),
+           text.utf16.count > 1 {
             return text
         }
         return nil
     }
 
-    /// One bounded network read (one `FeedTransferBudget` across redirects and proxy-login retries); nothing over
-    /// the budget is cached.
-    private func remoteText(_ base: URLRequest, bytes: Int) async throws -> String {
-        try Task.checkCancellation()
-        var request = base
-        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        let response = try await transport.send(request, bodyLimit: bytes)
-        try Task.checkCancellation()
+    /// A fetched transcript's text; a successful answer with text is cached. Nothing over the budget is cached.
+    private func remoteText(_ response: FeedHTTPResponse, for request: URLRequest) throws -> String {
         guard (200..<300).contains(response.status) else { throw URLError(.badServerResponse) }
-        guard let text = Self.text(response.body, contentType: response.header("Content-Type")), !text.isEmpty else { throw TranscriptParseError.invalidDocument }
-        // FORCE_CACHE may reuse a stale cacheable response. no-store remains binding.
-        if !(response.header("Cache-Control") ?? "").lowercased().contains("no-store"),
-           let http = HTTPURLResponse(url: response.url, statusCode: response.status, httpVersion: "HTTP/1.1", headerFields: response.headers) {
-            var key = base
-            key.setValue(nil, forHTTPHeaderField: "Cache-Control")
-            key.allowsExpensiveNetworkAccess = true; key.allowsConstrainedNetworkAccess = true
-            cache.storeCachedResponse(CachedURLResponse(response: http, data: response.body), for: key)
+        guard let text = AuxiliaryMetadataFetch.text(response.body, contentType: response.header("Content-Type")), !text.isEmpty else {
+            throw TranscriptParseError.invalidDocument
         }
-        return text
-    }
-
-    private static func text(_ data: Data, contentType: String?) -> String? {
-        if data.starts(with: [0xFF,0xFE]) { return String(data: data.dropFirst(2), encoding: .utf16LittleEndian) }
-        if data.starts(with: [0xFE,0xFF]) { return String(data: data.dropFirst(2), encoding: .utf16BigEndian) }
-        let charset = contentType?.split(separator: ";").dropFirst().map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.first { $0.hasPrefix("charset=") }?.dropFirst(8).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-        let encoding: String.Encoding = ["iso-8859-1", "latin1"].contains(charset ?? "") ? .isoLatin1 : .utf8
-        guard var text = String(data: data, encoding: encoding) else { return nil }
-        if text.first == "\u{FEFF}" { text.removeFirst() }
+        // FORCE_CACHE may reuse a stale cacheable response. no-store remains binding.
+        fetch.store(response, for: request)
         return text
     }
 }

@@ -134,7 +134,7 @@ struct ParityParseRegressionTests {
     @Test func websiteHeadsKeepNoLinks() throws {
         let page = "<html><head><title>x</title>" + String(repeating: "<link a>", count: (4 << 20) / 8) + "</head></html>"
         var result: Result<ParityFeed, any Error>?
-        let run = ParityParseMeasurementTests.measure {
+        let run = HeapMeasurement.measure {
             result = Result { try ParityFeedParserTests.parse(page) }
         }
         #expect(throws: ParityParseError(label: "unsupported_type_html", detail: "Website title: \"x\"")) { try result?.get() }
@@ -321,7 +321,7 @@ struct ParityParseRegressionTests {
                 + "</description><x" + attributes(5_000) + "/></channel></rss>")
         ] {
             var title: String?
-            let run = try ParityParseMeasurementTests.measure { title = try ParityFeedParserTests.parse(doc).title }
+            let run = try HeapMeasurement.measure { title = try ParityFeedParserTests.parse(doc).title }
             print("parity attribute buffer \(name): peak heap \(run.peakBytes) bytes for a \(doc.utf8.count)-byte feed")
             #expect(title == "t", "\(name)")
             #expect(run.peakBytes < 32 * doc.utf8.count, "\(name): peak heap \(run.peakBytes) bytes for a \(doc.utf8.count)-byte feed")

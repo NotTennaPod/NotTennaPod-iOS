@@ -121,8 +121,8 @@ extension FeedLibraryStore {
     /// repeated items, where the first per derived episode wins (the server's rule); nothing filed, nothing proposed.
     /// The episodes' identities are kept for later refreshes.
     /// Returns the kept items' identities, index for index (a reused GUID's later release its own).
-    func serverFirstPopulation(_ fetched: FetchedFeed) -> (FetchedFeed, [ServerEpisodeKey]) {
-        let catalog = fetched.catalog ?? ServerCatalogRecords.interim(fetched.feed)
+    func serverFirstPopulation(_ fetched: FetchedFeed) throws -> (FetchedFeed, [ServerEpisodeKey]) {
+        let catalog = try fetched.serverCatalog()
         let count = min(catalog.items.count, fetched.feed.episodes.count)
         let reused = ServerEpisodeIdentity.batchOccurrences(catalog.items.prefix(count).enumerated().map { ($0.offset, $0.element.evidence) },
                                                             locals: [], disputed: { _ in false })
@@ -167,7 +167,7 @@ extension FeedLibraryStore {
     /// Returns the merge and its episodes' identities, which the caller saves once the rows are.
     func serverMerge(_ incoming: ParsedFeed, catalog: ServerCatalogParse, into saved: LibraryFeed,
                      options: FeedRefreshOptions) throws -> (FeedRefreshResult, [ServerEpisodeIdentity.LocalItem]) {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+        let context = try serverLibraryContext()
         let registered = try serverPodcast(ofFeed: saved.id)
         var feed = try serverRefreshedHeader(incoming, catalog: catalog, saved: saved, registered: registered?.podcast, options: options)
         var observedHashes: [Int64: String] = [:], canonicalShown = Set<Int64>()
@@ -343,6 +343,8 @@ extension FeedLibraryStore {
                 locals[match] = .init(localID: match, key: locals[match]?.key ?? entry.key, guid: record.evidence.guid,
                                       enclosure: record.evidence.normalizedEnclosure, publicationTime: record.evidence.publicationTime)
             } else {
+                // Also an item whose episode a sync unit has staged (hidden, never in `saved`): the refresh shows its own row,
+                // and the unit it defers is published as a whole over it, its staging taken out (`ServerStaging`).
                 localID = try database.allocateID("episode")
                 var episode = LibraryEpisode(id: localID, details: item)
                 if subscribed, record.isPlayable, !changedGUID.contains(entry.index),
@@ -438,7 +440,7 @@ extension FeedLibraryStore {
     /// The policy write a discovery's action was read from (PROTOCOL §9.4 `policy_node`): this library's pending change of it,
     /// else the record's provenance; the account's when the podcast follows the global action. Nil when unknown.
     func discoveryPolicyNode(feed: LibraryFeed) throws -> String? {
-        guard let context = serverContext else { return nil }
+        let context = try serverLibraryContext()
         let (entity, id, property, group): (String, String, String, String)
         if feed.newEpisodesAction == .global {
             (entity, id, property, group) = ("account", context.accountID, "new_episodes_action", "discovery_policy")
@@ -469,7 +471,6 @@ extension FeedLibraryStore {
     /// The podcast a feed is registered as in a server library (nil for a local folder, a preview the account does
     /// not know, or a pending registration).
     func serverPodcastID(ofFeed feedID: Int64) throws -> String? {
-        guard serverContext != nil else { return nil }
         return try database.rows("SELECT podcast_id FROM ntp_podcasts WHERE feed_id = ? AND live_generation IS NOT NULL", [.integer(feedID)]).first?.first?.text
     }
 }

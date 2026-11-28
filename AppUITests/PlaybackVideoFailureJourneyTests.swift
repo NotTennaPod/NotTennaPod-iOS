@@ -9,11 +9,7 @@ final class PlaybackVideoFailureJourneyTests: XCTestCase {
         app.launchArguments = ["-test-library-id", identity, "-test-muted-playback"]
         app.launch(); defer { app.terminate() }
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled(base + "/feed.xml?run=" + identity + "&failure=1"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: base + "/feed.xml?run=" + identity + "&failure=1")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 10)); app.buttons["episode-1"].tap()
         let action = app.buttons["episodePrimaryAction"]
         XCTAssertTrue(action.waitForExistence(timeout: 5)); XCTAssertEqual(action.label, "Stream"); action.tap()

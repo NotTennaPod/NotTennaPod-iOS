@@ -12,7 +12,7 @@ import NotTennaPodCore
     init(sceneID: String, namespace: String,
          credentials: (any SynchronizationCredentialStore)? = nil) {
         self.credentials = credentials ?? KeychainSynchronizationCredentials(
-            service: "org.nottennapod.app.nextcloud.authorization." + namespace)
+            service: KeychainSynchronizationCredentials.nextcloudAuthorizationServicePrefix + namespace)
         let digest = Array(SHA256.hash(data: Data(sceneID.utf8)))
         id = digest.withUnsafeBufferPointer { NSUUID(uuidBytes: $0.baseAddress!) as UUID }
     }

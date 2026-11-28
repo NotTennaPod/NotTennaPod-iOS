@@ -51,10 +51,18 @@ final class FFmpegAVIOInput {
     let input: any MediaByteInput
     private(set) var context: UnsafeMutablePointer<AVIOContext>?
     private var cursor: Int64 = 0
+    /// Where the last read ended. A read elsewhere follows a seek the demuxer made (FFmpeg reads short forward skips
+    /// through itself); on a seekable input with a declared length (positions to request) it is an indexed seek, as
+    /// Media3's extractor seek is a new request.
+    private var readEnd: Int64 = 0
+    private let indexedSeeks: Bool
     private(set) var failure: (any Error)?
 
     init(input: any MediaByteInput) throws {
         self.input = input
+        // Initial sequential loading avoids end-of-file probing. A complete cache or
+        // explicitly enabled range source permits indexed seek/duration inspection.
+        indexedSeeks = input.supportsRandomAccess && input.initialDeclaredLength != nil
         guard let buffer = av_malloc(32_768)?.assumingMemoryBound(to: UInt8.self) else {
             throw FFmpegAudioReader.Failure.allocation
         }
@@ -69,8 +77,6 @@ final class FFmpegAVIOInput {
                     .seek(offset: offset, whence: whence)
             })
         guard let context else { av_free(buffer); throw FFmpegAudioReader.Failure.allocation }
-        // Initial sequential loading avoids end-of-file probing. A complete cache or
-        // explicitly enabled range source permits indexed seek/duration inspection.
         context.pointee.seekable = input.supportsRandomAccess ? AVIO_SEEKABLE_NORMAL : 0
     }
 
@@ -81,11 +87,13 @@ final class FFmpegAVIOInput {
 
     private func read(buffer: UnsafeMutablePointer<UInt8>, count: Int) -> Int32 {
         do {
+            if indexedSeeks, cursor != readEnd { input.prepareForIndexedSeek(to: cursor) }
             let data = try input.read(at: cursor, maximumCount: min(count, 65_536))
             guard !data.isEmpty else { return apCodecEOF() }
             guard data.count <= count, Int64(data.count) <= Int64.max - cursor else { return -Int32(EINVAL) }
             data.copyBytes(to: buffer, count: data.count)
             cursor += Int64(data.count)
+            readEnd = cursor
             return Int32(data.count)
         } catch { failure = error; return -Int32(EIO) }
     }

@@ -172,6 +172,26 @@ class ProcessFinalizationTests(unittest.TestCase):
                 finish_registered_groups(folder)
             kill.assert_not_called()
 
+    def test_a_stopped_owned_group_is_continued_then_ended_without_a_forced_kill(self):
+        """A group stopped by SIGSTOP (a debugger, a suspended terminal job) cannot act on SIGTERM until continued:
+        the finalizer sends SIGCONT first, so it ends gracefully instead of waiting out its budget."""
+        (ROOT / ".work").mkdir(exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix="owned-groups-", dir=ROOT / ".work"))
+        self.addCleanup(shutil.rmtree, folder)
+        with patch.dict(os.environ, NTP_FIXTURE_OWNERSHIP_DIR=str(folder)):
+            process = owned_popen([sys.executable, "-c", "import signal; print('ready',flush=True); signal.pause()"],
+                                  stdout=subprocess.PIPE)
+        self.addCleanup(finish_process, process, timeout=0)
+        with selectors.DefaultSelector() as ready:
+            ready.register(process.stdout, selectors.EVENT_READ)
+            self.assertTrue(ready.select(5))
+        self.assertEqual(process.stdout.readline(), b"ready\n")
+        os.killpg(process.pid, signal.SIGSTOP)
+        terminals = finish_registered_groups(folder, timeout=5)
+        self.assertEqual([(entry["exited"], entry["forced"]) for entry in terminals], [(True, False)])
+        self.assertEqual(group_members(process.pid), [])
+        process.stdout.close()
+
     def test_forced_actor_shutdown_reaps_parent_and_removes_descendants(self):
         script = ("import signal,subprocess,sys\n"
                   "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"

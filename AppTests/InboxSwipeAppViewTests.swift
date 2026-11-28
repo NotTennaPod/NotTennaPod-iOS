@@ -57,9 +57,10 @@ struct InboxSwipeAppViewTests {
             case .episodes: nav.defaultPage = NavigationDestination.episodes.rawValue
             case .favorites: nav.defaultPage = NavigationDestination.favorites.rawValue
             case .feed: nav.defaultPage = "remember"; nav.lastPage = "\(feed.id)"
-            // The Queue and History swipes have their own suite (SwipeSettingsViewTests).
+            // The Queue, History and Downloads swipes have their own suites (SwipeSettingsViewTests, DownloadsSwipeViewTests).
             case .queue: nav.defaultPage = NavigationDestination.queue.rawValue
             case .history: nav.defaultPage = NavigationDestination.history.rawValue
+            case .downloads: nav.defaultPage = NavigationDestination.downloads.rawValue
             }
             try navigation.update(nav)
             let preferences = try SwipePreferenceStore(file: root.appendingPathComponent("swipe.json"))
@@ -139,7 +140,7 @@ struct InboxSwipeAppViewTests {
             let id = feed.episodes[0].id, view = try row(id, in: controller), model = try #require(view.actionModel)
             let before = try #require(try await store.episode(id: id)), effects = try await store.pendingEffects()
             #expect(view.swipe != nil)
-            #expect(controller.inboxSwipeConfiguration(.left, episodeID: id)?.inboxAction == .removeInbox)
+            #expect(controller.inboxSwipeConfiguration(.left, episodeID: id)?.action == .removeInbox)
             controller.performInboxSwipe(.left, episodeID: id, expectedModel: model)
             await controller.lastInboxSwipe?.value
             #expect(try await store.episode(id: id)?.userState.playState == .unplayed)

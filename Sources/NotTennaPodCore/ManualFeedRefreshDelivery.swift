@@ -43,7 +43,7 @@ import Foundation
             try await consumeQueueEffects()
             try await notifications.refreshed(feed, requestID: request.id)
             // A server library's releases (PROTOCOL §9.9); nothing in a standalone library.
-            if await store.isServerLibrary { try await notifications.deliverServerReleases() }
+            if store.isServerLibrary { try await notifications.deliverServerReleases() }
             // `feedRefreshed` (when given) lets the lists catch up without holding the next podcast back,
             // like FeedUpdateWorker's update event; the final `libraryChanged` below is awaited.
             await feedRefreshed()

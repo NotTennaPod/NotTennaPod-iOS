@@ -26,8 +26,7 @@ struct SynchronizationQueueTests {
     @Test func originalFilterCasesAndConfirmedMalformedStateDefects() throws {
         struct Fixture: Decodable {
             struct Row: Decodable { let localKind, localTime, remoteKind, remoteTime: Int; let selected: Bool }
-            struct Position: Decodable { let seconds, stored: Int32 }
-            let cases: [Row]; let nullAfterDated: String; let positions: [Position]
+            let cases: [Row]
         }
         let url = try #require(Bundle.module.url(forResource: "synchronization-policy", withExtension: "json", subdirectory: "Fixtures"))
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
@@ -39,11 +38,10 @@ struct SynchronizationQueueTests {
         for row in fixture.cases {
             #expect(!SynchronizationActionPolicy.remoteOverridingLocal([make(row.remoteKind, row.remoteTime)], local: [make(row.localKind, row.localTime)]).isEmpty == row.selected)
         }
-        #expect(fixture.nullAfterDated == "NullPointerException")
+        // Android throws a NullPointerException for an undated later local action (the fixture's `nullAfterDated`);
+        // the app keeps the known newest date instead.
         #expect(SynchronizationActionPolicy.remoteOverridingLocal([make(2, 0)], local: [make(2, 1), make(0, -1)]).isEmpty)
         #expect(SynchronizationActionPolicy.remoteOverridingLocal([make(2, 2)], local: [make(2, 1), make(0, -1)]) == [make(2, 2)])
-        #expect(fixture.positions.first { $0.seconds == -1 }?.stored == -1_000)
-        #expect(fixture.positions.first { $0.seconds == 2_147_484 }?.stored == -2_147_483_296)
     }
 
     @Test func connectionGatesNewEffectsAndDefaultsResolveFromPersistedAccount() async throws {

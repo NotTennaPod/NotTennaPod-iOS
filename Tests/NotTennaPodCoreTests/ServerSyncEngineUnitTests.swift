@@ -458,3 +458,12 @@ extension ServerSyncEngineUnitTests {
         await fixture.close()
     }
 }
+
+extension FeedLibraryStore {
+    /// Tests: the advertised bounds (`GET /v1/info`) as the pusher reads them.
+    func setServerBounds(_ bounds: ContractJSON?) throws {
+        try database.transaction {
+            try database.execute("UPDATE ntp_library SET bounds = ? WHERE id = 1", [try bounds.map { .blob(try $0.canonicalData()) } ?? .null])
+        }
+    }
+}

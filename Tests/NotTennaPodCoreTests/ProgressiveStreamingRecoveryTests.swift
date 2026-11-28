@@ -13,23 +13,26 @@ struct ProgressiveStreamingRecoveryTests {
         Bundle(for: StreamingRecoveryFixtures.self).url(forResource: "playback-30sec", withExtension: "mp3")!
 #endif
     }
+    /// The first transfer stalls mid-body and times out (the idle limit shortened to 1 s for this test;
+    /// `MediaStreamingTimeoutTests` checks the real eight seconds); the source's retry resumes it from the first
+    /// missing byte and playback continues.
     @Test(arguments: [false, true]) func bufferedPlaybackRecoversAfterTimedOutTransfer(proxyConfigured: Bool) async throws {
         let audio = try Data(contentsOf: fixture)
         let prefix = audio.prefix(audio.count / 2)
-        let start = Mutex<ContinuousClock.Instant?>(nil)
+        let began = Mutex<ContinuousClock.Instant?>(nil), retries = Mutex<[Int64]>([])
         let resumed = Mutex<[Int]>([])
         let server = try await LoopbackHTTPServer.start { request in
-            let elapsed = start.withLock { value in
-                if value == nil { value = .now; return Duration.zero }
-                return value!.duration(to: .now)
-            }
-            if elapsed == .zero {
+            if began.withLock({ value in defer { value = value ?? .now }; return value == nil }) {
                 return .init(headers: ["Content-Type": "audio/mpeg", "Content-Length": "\(audio.count)", "ETag": "\"recovery\""],
                              body: prefix, keepConnectionOpen: true)
             }
-            // A decoder may probe another range before the initial request times out.
-            // Such a probe must not make this recovery test pass without the timeout.
-            guard elapsed >= .milliseconds(7500),
+            // A decoder may probe another range before the initial request times out. Such a probe must not make
+            // this recovery test pass without the timeout: the rest is served only once the source has retried a
+            // failed transfer, and the only failure this server causes is the stall. The app-hosted build cannot
+            // observe the retry and keeps the real eight seconds; there the rest is served from 7.5 s.
+            let timedOut = PlaybackTestWaits.injected ? !retries.withLock { $0.isEmpty }
+                : began.withLock { $0.map { $0.duration(to: .now) >= .milliseconds(7500) } ?? false }
+            guard timedOut,
                   let range = request.headers["range"], range.hasPrefix("bytes="),
                   let offset = Int(range.dropFirst(6).split(separator: "-")[0]),
                   offset >= prefix.count, offset < audio.count else { return nil }
@@ -47,8 +50,10 @@ struct ProgressiveStreamingRecoveryTests {
         var failures: [String] = []
         engine.onEvent = { if case .failed(_, let message) = $0 { failures.append(message) } }
         let url = proxyConfigured ? "http://recovery.invalid/media.mp3" : server.url.absoluteString
-        engine.load(episode: .init(id: 1, details: .init(identifier: "recovery", title: "Recovery", media: .init(url: url, size: Int64(audio.count)))),
-                    generation: UUID(), positionMilliseconds: 0)
+        PlaybackTestWaits.with(idleSeconds: 1, retryWait: { delay in retries.withLock { $0.append(delay) } }) {
+            engine.load(episode: .init(id: 1, details: .init(identifier: "recovery", title: "Recovery", media: .init(url: url, size: Int64(audio.count)))),
+                        generation: UUID(), positionMilliseconds: 0)
+        }
         engine.play(commandID: UUID())
         let deadline = ContinuousClock.now + .seconds(18)
         while (engine.reading?.sample.positionMilliseconds ?? 0) < 11000, failures.isEmpty, ContinuousClock.now < deadline {
@@ -57,6 +62,7 @@ struct ProgressiveStreamingRecoveryTests {
         #expect(failures.isEmpty, "\(failures)")
         #expect((engine.reading?.sample.positionMilliseconds ?? 0) >= 11000)
         #expect(resumed.withLock { !$0.isEmpty })
+        #expect(!PlaybackTestWaits.injected || retries.withLock { $0.first } == 0)
         let source = try #require(engine.httpSource)
         let state = await source.snapshot()
         #expect(state.completed && state.failure == nil && state.received == Int64(audio.count))
@@ -162,22 +168,32 @@ struct ProgressiveStreamingRecoveryTests {
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
     }
 
+    /// An unresponsive server ends in one visible error after bounded retries, not a hang. Each attempt times out on the
+    /// idle limit (shortened to 0.5 s for this test; `MediaStreamingTimeoutTests` checks the real eight seconds) and
+    /// the retries' delays are recorded instead of waited (`ProgressiveRetryRuleTests` checks the real wait), except
+    /// the one after the limit: the player reports the failure within its real 3 s, as without the shortening.
     @Test func repeatedHeaderTimeoutsEventuallyFailAndReleasePreparation() async throws {
         let server = try await LoopbackHTTPServer.start { _ in nil }
         defer { server.stop() }
         let engine = AVPlayerPlaybackEngine(muted: true)
         defer { engine.unload() }
-        var failures = 0
-        engine.onEvent = { if case .failed = $0 { failures += 1 } }
-        engine.load(episode: .init(id: 1, details: .init(identifier: "retry-exhaustion", title: "Unavailable",
-                    media: .init(url: server.url.absoluteString, size: 0))), generation: UUID(), positionMilliseconds: 0)
+        var failures: [String] = []
+        engine.onEvent = { if case .failed(_, let message) = $0 { failures.append(message) } }
+        let delays = Mutex<[Int64]>([])
+        try PlaybackTestWaits.with(idleSeconds: 0.5, retryWait: { delay in
+            delays.withLock { $0.append(delay) }
+            if delay >= 3000 { try await PlaybackHTTPWaits.defaultRetryWait(delay) }
+        }) {
+            engine.load(episode: .init(id: 1, details: .init(identifier: "retry-exhaustion", title: "Unavailable",
+                        media: .init(url: server.url.absoluteString, size: 0))), generation: UUID(), positionMilliseconds: 0)
+        }
         engine.play(commandID: UUID())
         let source = try #require(engine.httpSource)
-        let deadline = ContinuousClock.now + .seconds(42)
-        while failures == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        // An unresponsive server ends in one visible error after bounded retries, not a hang.
-        #expect(failures == 1 && engine.httpSource == nil)
+        let deadline = ContinuousClock.now + .seconds(PlaybackTestWaits.injected ? 15 : 42)
+        while failures.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(failures.count == 1 && engine.httpSource == nil)
         #expect(server.requests.count == 4)
+        #expect(!PlaybackTestWaits.injected || delays.withLock { Array($0.prefix(3)) } == [0, 1000, 2000])
         let state = await source.snapshot()
         #expect(state.activeTransfers == 0 && state.pendingRetries == 0 && state.pendingRequests == 0)
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
@@ -193,15 +209,19 @@ struct ProgressiveStreamingRecoveryTests {
         defer { server.stop() }
         // This case isolates the raw source's bounded retry contract. The selected
         // player intentionally defers an exhausted error while decoded audio remains.
-        let failures = Mutex(0)
-        let source = try ProgressiveHTTPMediaSource(url: server.url, onFailure: { _ in failures.withLock { $0 += 1 } })
+        // The retries' delays are recorded instead of waited (`ProgressiveRetryRuleTests` checks the real wait).
+        let failures = Mutex(0), delays = Mutex<[Int64]>([])
+        let source = try PlaybackTestWaits.with(retryWait: { delay in delays.withLock { $0.append(delay) } }) {
+            try ProgressiveHTTPMediaSource(url: server.url, onFailure: { _ in failures.withLock { $0 += 1 } })
+        }
         let player = AVPlayer(playerItem: AVPlayerItem(asset: source.asset))
         player.isMuted = true
         defer { player.replaceCurrentItem(with: nil); source.cancel() }
-        // The retries are spaced by wall-clock backoff; allow for a loaded machine.
-        let deadline = ContinuousClock.now + .seconds(30)
+        let deadline = ContinuousClock.now + .seconds(PlaybackTestWaits.injected ? 15 : 30)
         while failures.withLock({ $0 }) == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(failures.withLock { $0 } == 1 && server.requests.count == 4, "failures \(failures.withLock { $0 }), requests \(server.requests.count)")
+        // The same prefix again is no progress: the count runs on, so the delays grow.
+        #expect(!PlaybackTestWaits.injected || delays.withLock { $0 } == [0, 1000, 2000])
         let state = await source.snapshot()
         #expect(!state.completed && state.activeTransfers == 0 && state.pendingRetries == 0)
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))

@@ -101,7 +101,7 @@ import Testing
             let periodic = try #require(try await reopened.beginPeriodicRefresh(now: now))
             #expect(periodic.id != manual.id)
             let check = try LibrarySQLite(url: file)
-            #expect(try check.scalar("PRAGMA user_version") == 22)
+            #expect(try check.scalar("PRAGMA user_version") == 24)
             #expect(try check.rows("PRAGMA foreign_key_check").isEmpty)
             try check.close(); try await reopened.close()
         }
@@ -206,6 +206,9 @@ import Testing
             #expect(try await store.pendingEpisodeNotifications(requestID: periodic.id).isEmpty)
         }
     }
+    /// A cellular network that is not expensive (the case Android's worker refuses although WorkManager admitted it):
+    /// with refresh not allowed on mobile updates, no remote podcast is fetched and the request is kept; a refresh of
+    /// local folders alone still runs there.
     @Test func unmeteredCellularStillBlocksRemoteButNotLocalOnlyWorker() async throws {
         try await fixture { store, _ in
             var options = FeedRefreshOptions(); options.refreshAttempt = Date(timeIntervalSince1970: 0)
@@ -217,8 +220,14 @@ import Testing
             let worker = FeedRefreshWorker(store: store, network: network, effects: events) { feed, _ in
                 await events.seen(feed.id); return .unchanged
             }
-            await #expect(throws: PeriodicFeedRefreshNetworkBlocked.self) { try await worker.run(request) }
+            let blocked = Task { try await worker.run(request) }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while network.pendingWaitCount == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+            #expect(network.pendingWaitCount == 1, "the remote refresh waits for an unrestricted network")
+            blocked.cancel()
+            await #expect(throws: CancellationError.self) { try await blocked.value }
             #expect(await events.ids.isEmpty)
+            #expect(await events.values.isEmpty)
             #expect(try await store.refreshRequest(id: request.id) == request)
             try await store.updatePreferences(feedID: feed.id) { $0.keepUpdated = false }
             let local = try await store.registerLocalFolder(title: "Local", directoryIdentity: "fixture:periodic", bookmark: Data([1]))
@@ -226,6 +235,57 @@ import Testing
             #expect(await events.ids == [local.feed.id])
             #expect(try await store.refreshRequest(id: request.id) == nil)
         }
+    }
+    /// A scheduled refresh that found only local folders due runs at once, but it admits the set it actually refreshes:
+    /// a remote podcast that becomes due while notifications are prepared is not fetched on cellular or in Low Data
+    /// Mode (refresh not allowed on mobile updates) until the network is permitted. The feeds are then chosen again:
+    /// another podcast that became due during that wait is refreshed, and one whose Keep updated was turned off is not.
+    @Test(arguments: [DownloadNetworkState(connected: true, metered: true, cellular: true),
+                      DownloadNetworkState(connected: true, metered: false, cellular: false, transport: .wifi, constrained: true)])
+    func aRemotePodcastDueDuringPreparationWaitsForAPermittedNetwork(network state: DownloadNetworkState) async throws {
+        try await fixture { store, _ in
+            var options = FeedRefreshOptions(); options.refreshAttempt = now
+            let remote = try await store.insert(fetched(), options: options)
+            options.refreshAttempt = now.addingTimeInterval(300)
+            let later = try await store.insert(fetched(source: "https://example.com/later"), options: options)
+            let local = try await store.registerLocalFolder(title: "Local", directoryIdentity: "fixture:periodic", bookmark: Data([1]))
+            _ = try await store.configurePeriodicRefresh(intervalMinutes: 60, allowMobile: false, replace: false, now: now)
+            let request = try #require(try await store.beginPeriodicRefresh(now: now))
+            let clock = Mutex(now), network = DownloadNetworkMonitor(startMonitoring: false), events = HeldPreparation()
+            network.update(state)
+            let worker = FeedRefreshWorker(store: store, network: network, effects: events, clock: { clock.withLock { $0 } }) { feed, _ in
+                await events.seen(feed.id); return .unchanged
+            }
+            let task = Task { try await worker.run(request) }; defer { task.cancel() }
+            try await until { await events.holding }
+            #expect(network.pendingWaitCount == 0, "only a local folder was due: no wait for the network")
+            // The remote podcast's due boundary passes while notification preparation is held.
+            clock.withLock { $0 = now.addingTimeInterval(4500) }
+            await events.release()
+            try await until { network.pendingWaitCount > 0 }
+            #expect(await events.ids.isEmpty, "nothing is refreshed before the network is permitted")
+            #expect(try await store.refreshRequest(id: request.id) == request)
+            // During that wait the other podcast becomes due and the first one's Keep updated is turned off.
+            clock.withLock { $0 = now.addingTimeInterval(4800) }
+            try await store.updatePreferences(feedID: remote.id) { $0.keepUpdated = false }
+            #expect(await events.ids.isEmpty)
+            #expect(try await store.refreshRequest(id: request.id) == request, "pending until the network is permitted")
+            network.update(.init(connected: true, metered: false, cellular: false, transport: .wifi))
+            try await task.value
+            #expect(Set(await events.ids) == [later.id, local.feed.id], "only the feeds eligible once permitted")
+            #expect(try await store.refreshRequest(id: request.id) == nil)
+        }
+    }
+    private actor HeldPreparation: FeedRefreshEffects {
+        var ids: [Int64] = []
+        private(set) var holding = false
+        private var gate: CheckedContinuation<Void, Never>?
+        func seen(_ id: Int64) { ids.append(id) }
+        func handle(_ event: FeedRefreshWorker.Event, request: FeedRefreshRequest) async {
+            guard event == .prepareNotifications else { return }
+            await withCheckedContinuation { gate = $0; holding = true }
+        }
+        func release() { holding = false; gate?.resume(); gate = nil }
     }
     private actor Events: FeedRefreshEffects {
         var values: [FeedRefreshWorker.Event] = []

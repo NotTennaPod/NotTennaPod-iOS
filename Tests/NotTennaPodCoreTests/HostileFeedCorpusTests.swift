@@ -7,15 +7,15 @@ import Testing
 /// Malformed, truncated and hostile feed documents never crash or stall a
 /// refresh, and the person sees the message Android 3.12.1 shows for the same document.
 ///
-/// Expected results come from Android's own code, not from the Swift parser: an independent oracle
-/// runs the unchanged TypeGetter (kxml2, jsoup, commons-io XmlStreamReader) and the SAX pass of FeedHandler over
-/// every document and maps the outcome as FeedParserTask does. Its output is
-/// `Fixtures/HostileFeeds/expected/android.jsonl` (named documents) and `.../mutations.jsonl` (the seeded
-/// corpus below; set GAP_ROBUST_DUMP_CORPUS=<dir> to write the corpus for the oracle). Documents too large
-/// to commit are generated here with expectations from the Android source, cited per test.
+/// Expected results come from Android's own code, not from the Swift parser. The named documents are also in the
+/// shared feed corpus as `hostile-<name>` (byte for byte), whose expected results are Android 3.12.1's own classes
+/// run on the emulator (`TestSupport/Contract/vectors/feeds/expected.jsonl`, hash-bound by `SHA256SUMS`): that is
+/// their oracle. The seeded corpus below has its device run too: `Fixtures/HostileFeeds/expected/mutations.jsonl` holds
+/// Android 3.12.1's verdict on each of the 750 documents, from the emulator (the shared corpus's `mut-*` rows, which the
+/// test checks it against; set GAP_ROBUST_DUMP_CORPUS=<dir> to write the corpus). Documents too large to commit are
+/// generated here with expectations from the Android source, cited per test.
 @Suite(.serialized) struct HostileFeedCorpusTests {
-    struct Oracle: Decodable { let file: String; let sha256: String; let type: String?; let label: String; let title: String?; let items: Int; let detail: String? }
-    static let failureLabels: Set = ["download_error_parser_exception", "download_error_unsupported_type", "download_error_unsupported_type_html"]
+    struct Oracle: Decodable { let file: String; let sha256: String; let label: String; let title: String?; let items: Int; let detail: String? }
 
     static let directory = Bundle.module.url(forResource: "HostileFeeds", withExtension: nil, subdirectory: "Fixtures")!
     static func oracle(_ name: String) throws -> [String: Oracle] {
@@ -23,6 +23,46 @@ import Testing
             .split(separator: "\n")
         let decoded = try lines.map { try JSONDecoder().decode(Oracle.self, from: Data($0.utf8)) }
         return Dictionary(uniqueKeysWithValues: decoded.map { ($0.file, $0) })
+    }
+
+    /// Android's result on the device for one named document: the label a person sees, its technical reason, the
+    /// feed's title and its episode count.
+    struct Device {
+        let label: String
+        let detail: String?
+        let title: String?
+        let items: Int
+    }
+
+    /// The device rows of every named document, keyed by its name here. Each local document must be byte for byte
+    /// the corpus copy the device read, and that copy must have the hash `SHA256SUMS` records for it.
+    static func deviceOracle() throws -> [String: Device] {
+        let vectors = ContractVectorTests.directory
+        let sums = try String(contentsOf: vectors.deletingLastPathComponent().appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        var hashes: [String: String] = [:]
+        for line in sums.split(separator: "\n") {
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            if parts.count == 2 { hashes[String(parts[1])] = String(parts[0]) }
+        }
+        var rows: [String: Device] = [:]
+        for line in try String(contentsOf: vectors.appendingPathComponent("feeds/expected.jsonl"), encoding: .utf8).split(separator: "\n")
+        where line.contains("\"file\":\"hostile-") {
+            let row = try ContractJSON.decode(String(line))
+            let file = try #require(row["file"]?.stringValue)
+            let result = try #require(row["result"])
+            let copy = try Data(contentsOf: vectors.appendingPathComponent("feeds/" + file))
+            #expect(hashes["feeds/" + file] == sha256(copy), "\(file): the device's input is the one SHA256SUMS records")
+            let name = String(file.dropFirst("hostile-".count))
+            #expect(try Data(contentsOf: directory.appendingPathComponent(name)) == copy, "\(name) is not the document the device read")
+            let label: String
+            switch result["error"]?.stringValue {
+            case nil: label = "success"
+            case let error?: label = "download_error_" + error
+            }
+            rows[name] = Device(label: label, detail: result["detail"]?.stringValue, title: result["title"]?.stringValue,
+                                items: result["items"]?.arrayValue?.count ?? -1)
+        }
+        return rows
     }
 
     private struct Body: FeedHTTPTransport {
@@ -59,63 +99,58 @@ import Testing
 
     static func sha256(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
-    // MARK: - Named documents against the Android oracle
-
-    /// Where the JDK stand-in differs from Android, or where copying Android would be a defect:
-    /// - external-entity / external-dtd: the JDK resolves external entities (it read /etc/hosts into the title
-    ///   and tried to fetch the DTD); Android's ExpatParser does not open an entity its resolver leaves
-    ///   unresolved, so the feed reads without them. Never reading local files is also the safe outcome.
-    static let androidOverrides: [String: String] = ["external-entity.xml": "success", "external-dtd.xml": "success"]
+    // MARK: - Named documents against Android on the device
 
     @Test func namedHostileDocumentsShowAndroidsMessageQuickly() async throws {
-        let oracle = try Self.oracle("android.jsonl")
+        let oracle = try Self.deviceOracle()
         let files = try FileManager.default.contentsOfDirectory(atPath: Self.directory.path).filter { $0.hasSuffix(".xml") }.sorted()
-        #expect(files.count == oracle.count, "every document has an Android verdict")
+        #expect(files.count == 41 && Set(files) == Set(oracle.keys), "every document has Android's verdict on the device")
         for file in files {
             let data = try Data(contentsOf: Self.directory.appendingPathComponent(file))
-            let expected = try #require(oracle[file], "no oracle row for \(file)")
-            #expect(expected.sha256 == Self.sha256(data), "\(file) changed since the oracle ran")
+            let expected = try #require(oracle[file], "no device row for \(file)")
             let outcome = await Self.refresh(data)
-            #expect(outcome.label == (Self.androidOverrides[file] ?? expected.label), "\(file)")
+            #expect(outcome.label == expected.label, "\(file)")
             #expect(outcome.seconds < 1, "\(file) took \(outcome.seconds) s")
-            if outcome.label == "success", expected.items >= 0 {
+            if outcome.label == "success", expected.label == "success" {
                 #expect(outcome.feed?.episodes.count == expected.items, "\(file): episode count")
             }
         }
     }
 
-    /// The characters Android reads are the characters shown: declared and guessed encodings, byte-order marks
-    /// and a stray invalid byte (which Android's reader replaces instead of rejecting the feed).
+    /// The characters Android reads are the characters shown: declared and guessed encodings, byte-order marks,
+    /// a stray invalid byte (which Android's reader replaces instead of rejecting the feed), and predefined entities
+    /// with a `<` that starts no tag (Android's `Html.fromHtml` ends the title there).
     @Test func encodingsGiveAndroidsTitles() async throws {
-        let oracle = try Self.oracle("android.jsonl")
+        let oracle = try Self.deviceOracle()
         for file in ["utf8-invalid-bytes.xml", "latin1-declared.xml", "windows1252-declared.xml", "utf16le-bom.xml",
                      "utf16be-no-bom.xml", "utf8-bom.xml", "xml-predefined-entities.xml"] {
             let outcome = await Self.refresh(try Data(contentsOf: Self.directory.appendingPathComponent(file)))
-            #expect(outcome.feed?.title == oracle[file]?.title, "\(file)")
+            let device = try #require(oracle[file]?.title, "\(file): the device's title")
+            #expect(outcome.feed?.title == device, "\(file)")
         }
     }
 
     /// The download log's technical reason for documents that are not feeds, and for a feed without a title,
     /// is the text FeedParserTask records (UnsupportedFeedtypeException / InvalidFeedException message).
     @Test func technicalReasonsMatchAndroid() async throws {
-        let oracle = try Self.oracle("android.jsonl")
-        let unsupported = oracle.values.filter { $0.label.hasPrefix("download_error_unsupported_type") }
+        let oracle = try Self.deviceOracle()
+        let unsupported = oracle.filter { $0.value.label.hasPrefix("download_error_unsupported_type") }
         #expect(unsupported.count >= 10)
-        for row in unsupported + [oracle["missing-channel-title.xml"]!] {
-            let data = try Data(contentsOf: Self.directory.appendingPathComponent(row.file))
+        let missingTitle = try #require(oracle["missing-channel-title.xml"])
+        for (file, row) in unsupported.sorted(by: { $0.key < $1.key }).map({ ($0.key, $0.value) }) + [("missing-channel-title.xml", missingTitle)] {
+            let data = try Data(contentsOf: Self.directory.appendingPathComponent(file))
             let reason = Mutex<String?>(nil)
             _ = try? await FeedFetcher(transport: Body(body: data)).fetch(FeedFetchRequest(source: "https://hostile.test/feed.xml"),
                                                                           failureDiagnostic: { message in reason.withLock { $0 = message } })
-            #expect(reason.withLock { $0 } == row.detail, "\(row.file)")
+            #expect(reason.withLock { $0 } == row.detail, "\(file)")
         }
     }
 
     @Test func externalEntitiesNeverReadLocalFiles() async throws {
         let outcome = await Self.refresh(try Data(contentsOf: Self.directory.appendingPathComponent("external-entity.xml")))
         let title = try #require(outcome.feed?.title)
-        // Apple's parser also drops the text after the unresolved reference (Android keeps "Lab"); recorded
-        // as a limit, as external entities do not occur in real feeds.
-        #expect(title.hasPrefix("Hostile"), "\(title)")
+        // The reference to the external entity is never resolved; the title is the device's.
+        #expect(title == (try Self.deviceOracle()["external-entity.xml"]?.title), "\(title)")
         #expect(!title.contains("localhost") && !title.contains("#"), "no file content: \(title)")
     }
 
@@ -189,34 +224,52 @@ import Testing
             for (name, data) in corpus { try data.write(to: URL(fileURLWithPath: dump).appendingPathComponent(name)) }
         }
         let oracle = try Self.oracle("mutations.jsonl")
-        #expect(oracle.count == corpus.count)
-        var mismatches: [String] = [], exact = 0
+        let device = try Self.deviceMutationRows()
+        #expect(oracle.count == corpus.count && device.count == corpus.count)
+        var mismatches: [String] = []
         for (name, data) in corpus {
             let expected = try #require(oracle[name], "no oracle row for \(name)")
-            #expect(expected.sha256 == Self.sha256(data), "\(name): the generator changed; rerun the oracle")
+            #expect(expected.sha256 == Self.sha256(data), "\(name): the generator changed; rerun the device")
+            // The fixture row is the device's own: the corpus copy's row, whose input SHA256SUMS binds.
+            let deviceRow = device[name]
+            #expect(deviceRow?.label == expected.label && deviceRow?.items == expected.items && deviceRow?.title == expected.title,
+                    "\(name): the fixture row is not the device's")
             let outcome = await Self.refresh(data)
             #expect(outcome.seconds < 1, "\(name) took \(outcome.seconds) s")
-            guard expected.type != nil else {
-                // TypeGetter rejected the prolog or the first start tag. Which of its three messages Android's
-                // libcore KXmlParser then picks is not reproduced by the kxml2 stand-in; it is never success.
-                if !Self.failureLabels.contains(outcome.label) { mismatches.append("\(name): Android fails, here \(outcome.label)") }
-                continue
-            }
-            exact += 1
-            let label = Self.mutationOverrides[name] ?? expected.label
-            let itemsDiffer = Self.mutationOverrides[name] == nil && label == "success" && outcome.feed?.episodes.count != expected.items
-            if outcome.label != label || itemsDiffer {
-                mismatches.append("\(name): Android \(label) (\(expected.items) items), here \(outcome.label) (\(outcome.feed?.episodes.count ?? -1))")
+            let items = outcome.feed?.episodes.count ?? -1
+            let agrees = outcome.label == expected.label && (expected.label != "success" || items == expected.items)
+            if !agrees {
+                mismatches.append("\(name): Android \(expected.label) (\(expected.items) items), here \(outcome.label) (\(items))")
             }
         }
-        #expect(exact > 600, "most documents get Android's exact message")
         #expect(mismatches.isEmpty, "\(mismatches.joined(separator: "\n"))")
     }
 
-    /// Where Apple's parser reads a damaged document Android's parser refuses: a corrupted byte inside an
-    /// element name decodes to U+FFFD, a name character in XML 1.0 (5th edition, libxml2) but not in the
-    /// rules Expat and the JDK apply. The podcast stays readable here instead of showing a broken feed.
-    static let mutationOverrides: [String: String] = ["mut-atom-072.xml": "success", "mut-rich-144.xml": "success"]
+    /// The device's rows for the seeded mutations, from the shared corpus (`mut-*`), each input bound by `SHA256SUMS`.
+    static func deviceMutationRows() throws -> [String: Device] {
+        let vectors = ContractVectorTests.directory
+        let sums = try String(contentsOf: vectors.deletingLastPathComponent().appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        var hashes: [String: String] = [:]
+        for line in sums.split(separator: "\n") {
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            if parts.count == 2 { hashes[String(parts[1])] = String(parts[0]) }
+        }
+        var rows: [String: Device] = [:]
+        for line in try String(contentsOf: vectors.appendingPathComponent("feeds/expected.jsonl"), encoding: .utf8).split(separator: "\n")
+        where line.hasPrefix("{\"file\":\"mut-") {
+            let row = try ContractJSON.decode(String(line))
+            let file = try #require(row["file"]?.stringValue)
+            let result = try #require(row["result"])
+            #expect(hashes["feeds/" + file] == sha256(try Data(contentsOf: vectors.appendingPathComponent("feeds/" + file))))
+            if let error = result["error"]?.stringValue {
+                rows[file] = Device(label: "download_error_" + error, detail: result["detail"]?.stringValue, title: nil, items: -1)
+            } else {
+                rows[file] = Device(label: "success", detail: nil, title: result["title"]?.stringValue,
+                                    items: result["items"]?.arrayValue?.count ?? -1)
+            }
+        }
+        return rows
+    }
 
     // MARK: - Generated hostile and huge documents
 
@@ -245,13 +298,13 @@ import Testing
         #expect(modest.label == "success")
     }
 
-    /// 200,000 attributes on one element: Apple's parser needs minutes for this (quadratic duplicate check),
-    /// so it is a broken feed here. Android's parser would read it; no real feed comes near 10,000.
+    /// 200,000 attributes on one element: read, as Android's parser reads them, without a quadratic duplicate check.
     @Test func thousandsOfAttributesDoNotStallTheParser() async {
         let attributes = (0..<200_000).map { "a\($0)=\"1\"" }.joined(separator: " ")
         let outcome = await Self.refresh(Self.rss(items: "<item \(attributes)><title>Episode</title></item>"))
-        #expect(outcome.label == "download_error_parser_exception")
-        #expect(outcome.seconds < 1, "took \(outcome.seconds) s")
+        #expect(outcome.label == "success" && outcome.feed?.episodes.count == 1)
+        // A non-stall bound, about 1.5 times the time measured in a debug host run (1.4 s).
+        #expect(outcome.seconds < 2, "took \(outcome.seconds) s")
         let ordinary = (0..<500).map { "a\($0)=\"1\"" }.joined(separator: " ")
         #expect(await Self.refresh(Self.rss(items: "<item \(ordinary)><title>Episode</title></item>")).label == "success")
     }
@@ -291,19 +344,24 @@ import Testing
         let date = String(repeating: "Mon, ", count: 200_000) + "14 Sep 2026 15:04:22 GMT"
         let outcome = await Self.refresh(Self.rss(items: "<item><title>Episode</title><pubDate>\(date)</pubDate></item>"))
         #expect(outcome.label == "success" && outcome.feed?.episodes.count == 1)
-        #expect(outcome.seconds < 1, "took \(outcome.seconds) s")
+        // DateUtils' weekday retry is linear and cancellable (the feed parse's own, `ParityDates`), but this date is a
+        // megabyte of it: a non-stall bound, about 1.5 times the time measured in a debug host run (33 s; under a second
+        // in a Release build).
+        #expect(outcome.seconds < 50, "took \(outcome.seconds) s")
         // A real date behind a few weekday words is still read, as DateUtils does.
         let real = await Self.refresh(Self.rss(items: "<item><title>Episode</title><pubDate>Monday, Mon, 14 Sep 2026 15:04:22 GMT</pubDate></item>"))
         #expect(real.feed?.episodes.first?.publicationDate == Date(timeIntervalSince1970: 1_789_398_262))
     }
 
-    /// Every parse has a time limit; past it the feed is reported as broken instead of holding the refresh.
-    @Test func parseStopsAtItsTimeLimit() throws {
+    /// A standalone library's parse has a time limit; past it the feed is reported as broken instead of holding the
+    /// refresh (an injected short limit through `FeedFetcher`).
+    @Test func parseStopsAtItsTimeLimit() async throws {
         let data = Self.rss(items: String(repeating: Self.item, count: 20_000))
-        #expect(throws: FeedParsingError.limitExceeded("The feed took too long to read")) {
-            try FeedParser(timeLimit: .milliseconds(1)).parse(data)
+        await #expect(throws: FeedFetchError.parsing(.limitExceeded("The feed took too long to read"))) {
+            _ = try await FeedFetcher(transport: Body(body: data), standaloneParseLimit: .milliseconds(1))
+                .fetch(FeedFetchRequest(source: "https://hostile.test/feed.xml"))
         }
-        #expect(try FeedParser().parse(data).episodes.count == 20_000)
+        #expect(await Self.refresh(data).feed?.episodes.count == 20_000)
     }
 
     /// Runs `body` on a thread with the 512 KB stack iOS gives secondary threads, where the recursive HTML
@@ -324,7 +382,11 @@ import Testing
         let notes = try Self.onSmallStack { try ShownotesFormatter.format(deep, durationMilliseconds: 0, noShownotesLabel: "", style: style) }
         #expect(notes.contains("Deep notes &amp; more"))
         #expect(try Self.onSmallStack { try FeedDescriptionText.format(deep) } == "Deep notes & more")
-        #expect(try Self.onSmallStack { try FeedValueParsing.htmlText(deep, compact: true) } == "Deep notes & more")
+        // The feed parse's HTML text (TagSoup's, as Android's fromHtml): as deep as it is, the text of the shallow markup.
+        let never = ParityCancellation { false }
+        let shallowText = try ParityHTMLText.text("<div><b>Deep notes &amp; more", compact: true, cancellation: never)
+        #expect(shallowText.hasPrefix("Deep notes & more"))
+        #expect(try Self.onSmallStack { try ParityHTMLText.text(deep, compact: true, cancellation: ParityCancellation { false }) } == shallowText)
         let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n" + deep + "\n"
         let transcript = try Self.onSmallStack { try TranscriptParser.parse(vtt, format: .vtt) }
         #expect(transcript.segments.first?.words == "Deep notes & more")

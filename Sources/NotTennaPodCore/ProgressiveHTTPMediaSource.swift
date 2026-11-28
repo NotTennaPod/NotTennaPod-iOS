@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 
 /// Progressive HTTP source owned by one admitted playback load.
 /// Construction is inert. The owner's admitted player must request bytes before HTTP starts.
@@ -10,6 +11,10 @@ final class ProgressiveHTTPMediaSource: Sendable {
     let asset: AVURLAsset
     let cacheURL: URL
     private let worker: Worker
+#if DEBUG || NTP_TEST_SEAMS
+    /// Test witness: how many sources were ever made, so a test can show an HLS item never builds one.
+    static let createdForTesting = Atomic<Int>(0)
+#endif
 
     struct Snapshot: Sendable {
         let received: Int64
@@ -19,7 +24,7 @@ final class ProgressiveHTTPMediaSource: Sendable {
         let pendingRequests: Int
         let largestRead: Int
         let failure: String?
-        let requiresNativePlaylist: Bool
+        /// A response of unknown length, which AVPlayer plays on its own address instead.
         let requiresNativePlayback: Bool
         let cleanupFailure: String?
         let cachedRanges: [Range<Int64>]
@@ -31,16 +36,20 @@ final class ProgressiveHTTPMediaSource: Sendable {
     init(url: URL, cacheDirectory: URL = FileManager.default.temporaryDirectory,
          unknownLengthHandling: UnknownLengthHandling = .waitForEOF,
          credentials: FeedCredentials? = nil, proxy: PodcastProxy = .init(),
-         transientRetryLimit: Int = 3,
+         transientRetryLimit: Int = PlaybackLoadRetryPolicy.minimumRetryCount(progressiveLive: false),
          userAgent: String = HTTPUserAgent.unversioned,
          onFailure: @escaping @Sendable (Error) -> Void = { _ in }) throws {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
             throw PlaybackSourceError.invalidURL
         }
+#if DEBUG || NTP_TEST_SEAMS
+        Self.createdForTesting.add(1, ordering: .relaxed)
+#endif
         cacheURL = cacheDirectory.appendingPathComponent("antennapod-stream-\(UUID().uuidString).cache")
         worker = Worker(url: url, cacheURL: cacheURL, unknownLengthHandling: unknownLengthHandling,
                         authentication: PlaybackHTTPAuthentication(url: url, credentials: credentials), proxy: proxy,
-                        transientRetryLimit: max(0, transientRetryLimit), userAgent: userAgent, onFailure: onFailure)
+                        transientRetryLimit: max(0, transientRetryLimit), userAgent: userAgent,
+                        idleSeconds: PlaybackHTTPWaits.idleSeconds, retryWait: PlaybackHTTPWaits.retryWait, onFailure: onFailure)
         // Do not encode remote credentials or query parameters into the synthetic URL.
         asset = AVURLAsset(url: URL(string: "antennapod-stream://\(UUID().uuidString)/media")!)
         asset.resourceLoader.setDelegate(worker, queue: worker.queue)
@@ -69,6 +78,11 @@ final class ProgressiveHTTPMediaSource: Sendable {
         private let proxy: PodcastProxy
         private let userAgent: String
         private let transientRetryLimit: Int
+        private let idleSeconds: TimeInterval
+        /// Waits a retry's delay, in milliseconds; the retry is sent when it returns, unless the source was
+        /// cancelled or failed meanwhile, or the transfer was retired.
+        private let retryWait: PCMSourceRetry.Sleep
+        private var retryWaits: [ObjectIdentifier: Task<Void, Never>] = [:]
         private var plainSession: URLSession?
         private var secureSession: URLSession?
         private struct Transfer {
@@ -105,12 +119,14 @@ final class ProgressiveHTTPMediaSource: Sendable {
 
         init(url: URL, cacheURL: URL, unknownLengthHandling: UnknownLengthHandling,
              authentication: PlaybackHTTPAuthentication?, proxy: PodcastProxy, transientRetryLimit: Int,
-             userAgent: String, onFailure: @escaping @Sendable (Error) -> Void) {
+             userAgent: String, idleSeconds: TimeInterval, retryWait: @escaping PCMSourceRetry.Sleep,
+             onFailure: @escaping @Sendable (Error) -> Void) {
             self.url = url; self.cacheURL = cacheURL; self.onFailure = onFailure
             self.unknownLengthHandling = unknownLengthHandling
             self.authentication = authentication
             self.proxy = proxy; self.userAgent = userAgent
             self.transientRetryLimit = transientRetryLimit
+            self.idleSeconds = idleSeconds; self.retryWait = retryWait
         }
 
         func snapshot() async -> Snapshot {
@@ -119,9 +135,7 @@ final class ProgressiveHTTPMediaSource: Sendable {
                     continuation.resume(returning: Snapshot(received: self.received, expected: self.expected,
                         completed: self.completed, cancelled: self.cancelled, pendingRequests: self.requests.count,
                         largestRead: self.largestRead, failure: self.failure?.localizedDescription,
-                        requiresNativePlaylist: (self.failure as? StreamingAudioTypeError) == .requiresNativePlaylist,
-                        requiresNativePlayback: self.failure is NativeRoutingReason
-                            || (self.failure as? StreamingAudioTypeError) == .requiresNativePlaylist,
+                        requiresNativePlayback: self.failure is NativeRoutingReason,
                         cleanupFailure: self.cleanupFailure, cachedRanges: self.coverage.ranges,
                         activeTransfers: self.transfers.count,
                         pendingRetries: self.transfers.values.filter { $0.task.state == .suspended }.count,
@@ -134,6 +148,8 @@ final class ProgressiveHTTPMediaSource: Sendable {
             queue.async {
                 guard !self.cancelled else { return }
                 self.cancelled = true
+                for wait in self.retryWaits.values { wait.cancel() }
+                self.retryWaits.removeAll()
                 self.finishRequests(with: URLError(.cancelled))
                 self.invalidateSessions()
                 self.transfers.removeAll()
@@ -175,9 +191,7 @@ final class ProgressiveHTTPMediaSource: Sendable {
                     let configuration = URLSessionConfiguration.ephemeral
                     configuration.urlCache = nil; configuration.httpCookieStorage = nil
                     configuration.urlCredentialStorage = nil
-                    // The selected Media3 media source uses an eight-second idle wait;
-                    // the shared feed/HEAD client's thirty-second wait is a separate policy.
-                    configuration.timeoutIntervalForRequest = 8
+                    configuration.timeoutIntervalForRequest = idleSeconds
                     configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
                     configuration.waitsForConnectivity = false
                     try proxy.apply(to: configuration, scheme: scheme)
@@ -432,20 +446,14 @@ final class ProgressiveHTTPMediaSource: Sendable {
             }) { requestRemoteBytes(at: offset) }
         }
 
+        /// Media3's load-error rule, as the processed path applies it (`PlaybackLoadRetryPolicy`, with causes classified
+        /// by `PCMSourceRetry.causes`): every network or HTTP failure is retried after 0, 1, 2… seconds (at most 5),
+        /// except an invalid position (416) and a parser, missing-file, cleartext or loader error.
         private func retryTransientFailure(_ error: Error, transfer: Transfer) -> Bool {
-            let retryable: Bool
-            if case MediaDownloadError.httpStatus(let status) = error {
-                // Ordinary HTTP failures use the same bounded/deferred retry path
-                // as interrupted transfers. An invalid position cannot recover by
-                // repeating it; rejected proxy credentials retain their terminal
-                // authentication boundary after the single challenge above.
-                retryable = (400...599).contains(status) && status != 416 && status != 407
-            } else if let error = error as? URLError {
-                retryable = [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost,
-                             .cannotFindHost, .dnsLookupFailed].contains(error.code)
-            } else { retryable = false }
-            guard retryable, let target = transfer.request.url, let session = session(for: target) else { return false }
             let consecutive = transfer.retryCount + 1
+            guard let delay = try? PlaybackLoadRetryPolicy.retryDelayMilliseconds(errorCount: consecutive,
+                      causes: PCMSourceRetry.causes(of: error)),
+                  let target = transfer.request.url, let session = session(for: target) else { return false }
             // Repeated/undecodable prefixes are not new media progress. Otherwise an
             // origin ignoring Range could reset the failure count forever.
             let madeProgress = contentType != nil && coverage.count > transfer.receivedAtStart
@@ -468,12 +476,16 @@ final class ProgressiveHTTPMediaSource: Sendable {
             let id = ObjectIdentifier(next.task)
             transfers[id] = next
             if offset > 0 { rangeTaskID = id }
-            // Media3's retry delay is 0,1,2... seconds, capped at5. New media progress
-            // resets the consecutive-failure count for subsequent attempts.
-            let delay = min(consecutive - 1, 5)
-            queue.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
-                guard let self, !cancelled, failure == nil, let pending = transfers[id] else { return }
-                pending.task.resume()
+            // The delay follows this failure's place in the run; new media progress resets the count for the next.
+            let wait = retryWait
+            retryWaits[id] = Task { [weak self] in
+                do { try await wait(delay) } catch { return }
+                self?.queue.async { [weak self] in
+                    guard let self else { return }
+                    retryWaits.removeValue(forKey: id)
+                    guard !cancelled, failure == nil, let pending = transfers[id] else { return }
+                    pending.task.resume()
+                }
             }
             satisfyRequests()
             return true
@@ -533,6 +545,8 @@ final class ProgressiveHTTPMediaSource: Sendable {
         private func fail(_ error: Error) {
             guard failure == nil, !cancelled else { return }
             failure = error
+            for wait in retryWaits.values { wait.cancel() }
+            retryWaits.removeAll()
             finishRequests(with: error)
             invalidateSessions()
             transfers.removeAll()

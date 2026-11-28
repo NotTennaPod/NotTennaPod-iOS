@@ -8,13 +8,7 @@ final class ShownotesRaceTests: XCTestCase {
         app.launch()
         addTeardownBlock { @MainActor in app.terminate() }
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18765/shownotes-race.xml")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20))
-        app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/shownotes-race.xml")
 
         func label(_ element: XCUIElement, _ value: String) {
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
@@ -35,7 +29,7 @@ final class ShownotesRaceTests: XCTestCase {
             app.buttons["miniPlayerPlay"].tap(); label(app.buttons["miniPlayerPlay"], "Play")
             app.buttons["miniPlayerOpen"].tap(); app.buttons["playerShownotes"].tap()
             let notes = app.webViews["playerShownotesContent"], top = notes.staticTexts[marker]
-            XCTAssertTrue(top.waitForExistence(timeout: 10))
+            XCTAssertTrue(top.waitUntilExists(timeout: 10))
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "hittable == true"), object: top)], timeout: 5), .completed)
             XCTAssertFalse(notes.staticTexts[obsolete].exists)
@@ -47,11 +41,9 @@ final class ShownotesRaceTests: XCTestCase {
             // WebKit's accessibility positions follow the scroll a moment later than the screen does.
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "hittable == false"), object: top)], timeout: 5), .completed, "top scrolled away")
-            let paragraphs = notes.staticTexts.allElementsBoundByIndex.filter {
-                $0.label.hasPrefix(marker + " paragraph ") && $0.isHittable && notes.frame.insetBy(dx: 0, dy: 40).contains($0.frame)
-            }
-            XCTAssertFalse(paragraphs.isEmpty)
-            paragraphs[paragraphs.count / 2].press(forDuration: 1)
+            let paragraph = notes.middleVisible(.staticText, prefix: marker + " paragraph ", inside: notes.frame.insetBy(dx: 0, dy: 40))
+            XCTAssertNotNil(paragraph)
+            paragraph?.press(forDuration: 1)
             XCTAssertTrue(app.buttons["shownotesSelection-copy"].waitForExistence(timeout: 5))
             app.buttons["playerCollapse"].tap()
             XCTAssertTrue(app.buttons["shownotesSelection-copy"].waitForNonExistence(timeout: 5))

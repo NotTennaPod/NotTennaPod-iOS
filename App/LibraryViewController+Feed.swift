@@ -323,7 +323,7 @@ extension LibraryViewController {
             let accepted = manualRefresh.runOnce(feedID: feedID)
             Task { do { _ = try await accepted.value } catch { self?.showError(error) } }
         }, didUpdateURL: { [weak self] _ in self?.reloadLibrary(preservingEpisodeDetails: true) },
-            failed: { [weak self] in self?.showError($0) })
+            failed: { [weak self] in self?.showError($0) }, makeCountdown: makeFeedURLCountdown)
         feedURLEdit = flow; flow.show(from: self)
     }
 

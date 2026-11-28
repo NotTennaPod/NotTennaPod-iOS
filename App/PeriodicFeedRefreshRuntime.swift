@@ -163,7 +163,10 @@ import NotTennaPodCore
         guard let active = background, active.id == id else { return }
         background = nil; active.lease.complete(success: success)
     }
+#if DEBUG
+    /// View tests: the OS submissions requested so far have ended.
     func waitForScheduling() async { await submission?.value }
+#endif
 
     private func scheduleWake(token: UUID, minimumDelay: TimeInterval = 30) {
         // SDK27 submission may complete after an arbitrary delay. Serialize OS

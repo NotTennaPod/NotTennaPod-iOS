@@ -215,19 +215,6 @@ public struct LibraryFeed: Equatable, Codable, Sendable {
     /// Optional so existing stored headers decode as unfiltered.
     public var episodeFilterValues: [String]?
     public var episodeFilter: FeedEpisodeFilter { FeedEpisodeFilter(values: episodeFilterValues ?? []) }
-    public func filteredDisplayEpisodes(queuedIDs: Set<Int64>, globalSort: FeedEpisodeSortOrder = .dateNewest) -> [LibraryEpisode] {
-        let filter = episodeFilter
-        return sortedEpisodes(global: globalSort).filter { filter.includes($0, queued: queuedIDs.contains($0.id)) }
-    }
-
-    /// Test inspection API: not called by the app.
-    var displayEpisodes: [LibraryEpisode] {
-        sortedEpisodes()
-    }
-    public func sortedEpisodes(global: FeedEpisodeSortOrder = .dateNewest) -> [LibraryEpisode] {
-        let order = episodeSortOrderCode.flatMap(FeedEpisodeSortOrder.init(rawValue:)) ?? .global
-        return order.sorted(episodes, global: global)
-    }
 
     public var title: String? {
         if let customTitle, !customTitle.isEmpty { return customTitle }

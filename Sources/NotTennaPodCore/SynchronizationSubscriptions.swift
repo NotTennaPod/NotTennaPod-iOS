@@ -64,8 +64,8 @@ public struct SynchronizationRedirectChecker: Sendable {
         do {
             let transport = try transport.requestScope()
             var url = try FeedAddress.requestURL(source)
-            var candidate: String?
-            for hop in 0...20 {
+            var candidate: String?, previousStatus: Int?
+            for hop in 0...HTTPFollowUp.limit {
                 try Task.checkCancellation()
                 guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
                 components.user = nil; components.password = nil; components.fragment = nil
@@ -75,14 +75,25 @@ public struct SynchronizationRedirectChecker: Sendable {
                 request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
                 let response = try await transport.send(request)
                 try Task.checkCancellation()
-                guard [300, 301, 302, 303, 307, 308].contains(response.status),
-                      let location = response.header("Location"),
-                      let next = URL(string: location, relativeTo: response.url)?.absoluteURL,
-                      ["http", "https"].contains(next.scheme?.lowercased() ?? "") else { return candidate }
+                // The app's one follow-up rule (`HTTPFollowUp`, OkHttp's): a retried 408 or 503 is a hop to the same
+                // address, as it is a prior response in Android's chain.
+                let location = response.header("Location")
+                guard let step = HTTPFollowUp.next(status: response.status, location: location,
+                                                   retryAfter: response.header("Retry-After"), responseURL: response.url,
+                                                   previousStatus: previousStatus) else { return candidate }
+                // The address Android's chain records: the redirect's target with the `Location`'s fragment
+                // (`HttpUrl.resolve` keeps it), which only the request on the wire leaves out. Pending removals are
+                // matched against it exactly.
+                let next: URL
+                switch step {
+                case .redirect(let target): next = HTTPFollowUp.address(target, location: location, responseURL: response.url)
+                case .retry: next = url
+                }
                 if hop == 0, [301, 308].contains(response.status)
-                    || next.absoluteString == response.url.absoluteString.replacingOccurrences(of: "http://", with: "https://") {
+                    || next.absoluteString == url.absoluteString.replacingOccurrences(of: "http://", with: "https://") {
                     candidate = next.absoluteString
                 }
+                previousStatus = response.status
                 url = next
             }
             return nil // Source's failed redirect chain yields no permanent target.

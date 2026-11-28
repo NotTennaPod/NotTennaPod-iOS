@@ -62,9 +62,9 @@ import Testing
             #expect(row.tag == oracle["tag"] as? String)
             // Dialog title: "Swipe actions" + " - " + the screen label (`SwipeActionsDialog:86–112`).
             #expect(text["swipeactions_label"]! + " - " + title == oracle["dialog_title"] as? String)
-            if let screen = row.screen { #expect(text[screen.titleKey] == title) }
+            #expect(text[row.screen.titleKey] == title)
         }
-        #expect(SwipeActionsSettingsRow.downloads.screen == nil)
+        #expect(SwipeActionsSettingsRow.downloads.screen == .downloads)
     }
 
     @Test func everyScreenOffersTheSourcePickerInGridOrderWithTheSourceDefaults() throws {
@@ -74,16 +74,6 @@ import Testing
             let tag = try #require(oracle["tag"] as? String)
             let picker = try #require(oracle["picker"] as? [[String: Any]])
             let defaults = try #require(oracle["dialog_defaults"] as? [String: String])
-            if tag == "DownloadsFragment" {
-                // Downloads keeps its own model; its set and defaults still follow the source.
-                #expect(DownloadsSwipeAction.allCases.map(\.rawValue) == picker.map { $0["id"] as? String })
-                for (action, item) in zip(DownloadsSwipeAction.allCases, picker) {
-                    #expect(text[action.titleKey] == item["title"] as? String && action.icon == item["icon"] as? String)
-                }
-                let value = DownloadsSwipePreferences()
-                #expect(value.right.rawValue == defaults["right"] && value.left.rawValue == defaults["left"] && value.enabled)
-                continue
-            }
             let screen = try #require(screen(tag: tag), "screen \(tag)")
             #expect(screen.actions.map(\.rawValue) == picker.map { $0["id"] as? String }, "\(tag) picker order")
             for (index, (action, item)) in zip(screen.actions, picker).enumerated() {
@@ -148,8 +138,6 @@ import Testing
         var checked = 0
         for outcome in outcomes {
             let name = try #require(outcome["screen"] as? String)
-            // Downloads keeps its own model and tests (DownloadsSwipeTests).
-            guard name != "downloads" else { continue }
             let tag = try #require(Self.tagsByName[name]), screen = try #require(screen(tag: tag))
             let raw = try #require(outcome["action"] as? String), itemID = try #require(outcome["item"] as? Int)
             let action = try #require(SwipeAction(rawValue: raw))
@@ -173,7 +161,7 @@ import Testing
             }
             checked += 1
         }
-        #expect(checked == outcomes.count - outcomes.filter { $0["screen"] as? String == "downloads" }.count)
+        #expect(checked == outcomes.count, "every screen's outcomes, Downloads' 32 among them")
         #expect(checked > 600)
         // Queue and History: only Remove from queue / Remove from history slide out and offer Undo.
         for (screen, remover) in [(SwipeScreen.queue, SwipeAction.removeQueue), (.history, .removeHistory)] {
@@ -214,12 +202,15 @@ import Testing
         for session in sessions {
             let name = try #require(session["name"] as? String), tag = try #require(session["tag"] as? String)
             let result = try #require(results[name])
-            // Downloads: its own model. FOO,BAR and an action outside the picker cannot be stored on iOS (the store
-            // validates every Confirm), so Android's crash on a malformed pair has no iOS equivalent.
+            // FOO,BAR and an action outside the picker cannot be stored on iOS (the store validates every Confirm), so
+            // Android's crash on a malformed pair has no iOS equivalent.
             guard let screen = screen(tag: tag), result["stored_after"] != nil,
                   !(name == "queue_stored_action_outside_picker") else { continue }
             let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
-            let file = root.appendingPathComponent("swipe.json"), store = try SwipePreferenceStore(file: file)
+            // Downloads' configuration is kept in the download settings file, the others' in the swipe settings file.
+            let file = screen == .downloads ? root.appendingPathComponent("download-preferences.json") : root.appendingPathComponent("swipe.json")
+            let swipeFile = root.appendingPathComponent("swipe.json"), downloadsFile = root.appendingPathComponent("download-preferences.json")
+            let store = try SwipePreferenceStore(file: swipeFile, downloads: try DownloadPreferenceStore(file: downloadsFile))
             if let stored = configuration(session["stored_actions"] as? String, enabled: session["stored_enabled"] as? Bool, screen: screen) {
                 try store.confirm(.init(screen: screen, configuration: stored))
             }
@@ -260,7 +251,8 @@ import Testing
                 }
             }
             let storedAfter = try #require(result["stored_after"] as? [String: Any])
-            let reopened = try SwipePreferenceStore(file: file).value.configuration(for: screen)
+            let reopened = try SwipePreferenceStore(file: swipeFile, downloads: try DownloadPreferenceStore(file: downloadsFile))
+                .configuration(for: screen)
             if let actions = storedAfter["actions"] as? String {
                 let want = try #require(configuration(actions, enabled: storedAfter["enabled"] as? Bool, screen: screen))
                 #expect(reopened == want, "\(name) stored")
@@ -269,7 +261,7 @@ import Testing
             }
             checked += 1
         }
-        #expect(checked == 19)
+        #expect(checked == 21, "Downloads' two sessions among them")
     }
 
     @Test func firstUseDisabledAndConfiguredSwipesFollowTheOracle() throws {
@@ -279,10 +271,11 @@ import Testing
         var checked = 0
         for swipe in try #require(input["swipe_cases"] as? [[String: Any]]) {
             let name = try #require(swipe["name"] as? String), tag = try #require(swipe["tag"] as? String)
-            // Downloads: its own model. A malformed stored pair cannot exist on iOS (validated storage).
+            // A malformed stored pair cannot exist on iOS (validated storage).
             guard let screen = screen(tag: tag), name != "inbox_malformed_is_first_use" else { continue }
             let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
-            let store = try SwipePreferenceStore(file: root.appendingPathComponent("swipe.json"))
+            let store = try SwipePreferenceStore(file: root.appendingPathComponent("swipe.json"),
+                downloads: try DownloadPreferenceStore(file: root.appendingPathComponent("download-preferences.json")))
             if let stored = configuration(swipe["stored_actions"] as? String, enabled: swipe["stored_enabled"] as? Bool, screen: screen) {
                 try store.confirm(.init(screen: screen, configuration: stored))
             }
@@ -306,7 +299,7 @@ import Testing
             }
             checked += 1
         }
-        #expect(checked == 10)
+        #expect(checked == 11, "Downloads' configured swipe among them")
     }
 
     // MARK: Queue remove/Undo and History remove/Undo in the database
@@ -399,7 +392,7 @@ import Testing
                         $0.userState.positionMilliseconds = 120_000; $0.userState.playState = .unplayed
                     }
                 }
-                func history() async throws -> [Int] { EpisodeListQueries.history(try await store.snapshot().feeds).map { back($0.episode.id) } }
+                func history() async throws -> [Int] { FullReloadReference.history(try await store.snapshot().feeds).map { back($0.episode.id) } }
                 func started() async throws -> Int64 {
                     try LibraryStatistics(feeds: try await store.snapshot().feeds, includeMarkedAsPlayed: false, now: Date()).feeds.map(\.episodesStarted).reduce(0, +)
                 }

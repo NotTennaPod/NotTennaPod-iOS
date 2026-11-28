@@ -9,7 +9,6 @@ import Synchronization
 @MainActor
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var library: FeedLibraryStore?
-    var startupError: Error?
     /// The one owner of the graph's start (`AppDelegate+Startup.swift`): launch, retries after protected data was
     /// unavailable, and restarts after a switch, an import or a Keep.
     lazy var libraryStartup = makeLibraryStartup()
@@ -291,9 +290,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// restart (iOS cannot relaunch itself), and for a library switch, always through `libraryStartup`, which retires
     /// and discards what a failed start built and tries it again.
     func startLibraryGraph(restart: Bool) throws {
-        startupError = nil
         backgroundTransfersReconciled = false
-        var unreadablePreferences: Error?
         do {
             var directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             var mutedPlayback = false
@@ -328,7 +325,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             // wait, so nothing moves the imported library before its import is decided.
             let notices = PendingNotices(root: directory)
             pendingNotices = notices
-            try DatabaseImportRecovery.recover(root: directory, vault: KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds"),
+            try DatabaseImportRecovery.recover(root: directory, vault: KeychainSynchronizationCredentials.feeds,
                                                notices: notices)
             // An export the system ended, or whose failure nobody saw.
             let exports = ExportAttemptJournal(root: directory)
@@ -349,13 +346,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                                            gate: LibraryGate.shared)
             let opening = try openingLibrary(root: directory), location = opening.location
             libraryLocation = location
-            // A damaged settings file is set aside and its group starts from the defaults; the error is still shown once.
-            // One that cannot be read now (before the first unlock) is thrown and the start waits for it.
             func settingsFile<Store>(_ name: String, _ open: (URL) throws -> Store) throws -> Store {
-                try UnreadableSettingsFile.open(directory.appendingPathComponent(name), open) { error in
-                    Logger(subsystem: "org.nottennapod.app", category: "Preferences").error("Set aside unreadable \(name, privacy: .public)")
-                    if unreadablePreferences == nil { unreadablePreferences = error }
-                }
+                try Self.openSettingsFile(directory.appendingPathComponent(name), notices: notices, open)
             }
             let proxyPreferences = try ProxyPreferenceStore(persistence: KeychainProxyPreferences(account:
                 directory.lastPathComponent.hasPrefix("UITests-") ? directory.lastPathComponent : "default"))
@@ -460,20 +452,17 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             self.sleepTimerPreferences = sleepTimerPreferences
             let playbackQueuePreferences = try settingsFile("playback-queue.json") { try PlaybackQueuePreferenceStore(file: $0) }
             self.playbackQueuePreferences = playbackQueuePreferences
-            queueInteractionPreferences = try settingsFile("queue-interaction.json") { try QueueInteractionPreferenceStore(file: $0) }
+            queueInteractionPreferences = try settingsFile(QueueInteractionPreferenceStore.fileName) { try QueueInteractionPreferenceStore(file: $0) }
             timeDisplayPreferences = try settingsFile("time-display-preferences.json") { try TimeDisplayPreferenceStore(file: $0) }
             interfacePreferences = try settingsFile("interface-preferences.json") { try InterfacePreferenceStore(file: $0) }
             // Speeds and the shownotes position keyed by this library's IDs (PROTOCOL §15.4): the standalone library keeps
             // today's files; a server library its own playback-library.json beside its database.
             let playbackLibrary = try location.playbackLibraryFile.map { file in
-                try UnreadableSettingsFile.open(file, { try PlaybackLibraryFile(url: $0) }) { error in
-                    Logger(subsystem: "org.nottennapod.app", category: "Preferences").error("Set aside unreadable playback-library.json")
-                    if unreadablePreferences == nil { unreadablePreferences = error }
-                }
+                try Self.openSettingsFile(file, notices: notices) { try PlaybackLibraryFile(url: $0) }
             }
             if let playbackLibrary { shownotesScroll = ShownotesScrollStore(library: playbackLibrary) }
-            else { shownotesScroll = try settingsFile("shownotes-scroll.json") { try ShownotesScrollStore(file: $0) } }
-            let speedPreferences = try settingsFile("playback-speed-preferences.json") {
+            else { shownotesScroll = try settingsFile(ShownotesScrollStore.fileName) { try ShownotesScrollStore(file: $0) } }
+            let speedPreferences = try settingsFile(PlaybackSpeedPreferenceStore.fileName) {
                 try PlaybackSpeedPreferenceStore(file: $0, library: playbackLibrary)
             }
             self.speedPreferences = speedPreferences
@@ -532,7 +521,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             self.shownotesNetwork = shownotesNetwork
             let imageAccess = MobileImageAccess(preferences: mobilePreferences, proxyConfiguration: { proxyNetwork.newClientConfiguration() })
             EpisodeArtworkView.remoteLoader = { try await imageAccess.load($0) }
-            ArtworkImageCache.fetchAllowance = { try await imageAccess.fetchAllowance() }
+            ArtworkImageCache.admittedFetch = { fetch in try await imageAccess.admitted(fetch) ?? nil }
             ArtworkImageCache.unrestrictedNetwork = { try await imageAccess.waitUntilUnrestricted() }
             mobilePreferences.onChange = { [weak self, weak mobilePreferences] in
                 guard let self, let mobilePreferences else { return }
@@ -550,7 +539,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             }
             mobilePreferences.onChange?()
             let streaming = StreamingAccessProvider(preferences: mobilePreferences)
-            let preferences = try settingsFile("download-preferences.json") { try DownloadPreferenceStore(file: $0) }
+            let preferences = try settingsFile(DownloadPreferenceStore.fileName) { try DownloadPreferenceStore(file: $0) }
             downloadPreferences = preferences
             // The global new-episodes action, enqueue location and Keep sorted: the standalone library's are today's
             // preference values; a server library's are its account's (PROTOCOL §15.4).
@@ -559,7 +548,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 accountPolicy = .standalone(download: preferences, queue: queueInteractionPreferences)
             } else if let file = location.accountPoliciesFile {
                 // A converted library before its Keep is published keeps its policies in its own file (PROTOCOL §15.4).
-                accountPolicy = AccountPolicy(backing: FileAccountPolicy(file: file))
+                accountPolicy = AccountPolicy(backing: try Self.openSettingsFile(file, notices: notices) { try FileAccountPolicy(file: $0) })
             } else if let values = ServerAccountPolicyValues.read(database: location.database) {
                 // The account's records with this library's pending changes; changes are recorded as facts.
                 accountPolicy = AccountPolicy(backing: ServerAccountPolicyBacking(store: store, values: values))
@@ -569,7 +558,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             self.accountPolicy = accountPolicy
             // Enqueue location and Keep sorted apply to every addition, from launch on.
             store.setQueueInsertionSettings(accountPolicy.queueInsertionSettings())
-            inboxSwipePreferences = try settingsFile("inbox-swipe-preferences.json") { try SwipePreferenceStore(file: $0) }
+            // Downloads' swipe settings stay in the download settings file; every other list's in the swipe settings file.
+            inboxSwipePreferences = try settingsFile("inbox-swipe-preferences.json") { try SwipePreferenceStore(file: $0, downloads: preferences) }
             allEpisodesFilterPreferences = try settingsFile("all-episodes-filter.json") { try AllEpisodesFilterPreferenceStore(file: $0) }
             preferences.onRefreshIntervalChange = { [weak self] in self?.restartPeriodicRefresh(replace: true) }
             let routes = RoutedPlaybackEngine(local: ApplicationPlaybackEngine(muted: mutedPlayback, source: { episode in
@@ -680,10 +670,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             downloads = DownloadCoordinator(store: store, directory: location.media,
                                              transfer: router,
                                              transcriptLoader: transcriptLoader, preferences: {
-                                                 var value = preferences.value; value.allowMobile = mobilePreferences.allows(.episodeDownload)
+                                                 var value = preferences.value
                                                  value.enqueueLocation = accountPolicy.enqueueLocation
                                                  return value
-                                             }, credentials: { episodeID in
+                                             }, allowMobile: { mobilePreferences.allows(.episodeDownload) }, credentials: { episodeID in
                                                  try await feedAuthentication.credentials(feedID: store.feedID(forEpisode: episodeID))
                                              })
             if let downloads { startDownloadErrorDelivery(downloads, directory: directory) }
@@ -867,11 +857,50 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             // The start succeeded: a missing server library is said once, on the first screen a person sees.
             missingLibraryNotice.started(opening)
         } catch { throw error } // `libraryStartup` waits, retries or shows it.
-        startupError = unreadablePreferences
+    }
+
+    /// Opens a settings file as every start does: a damaged one is set aside and its group starts from the defaults,
+    /// said by a notice kept until a person has seen it (`PendingNotices`), even if iOS ends a background launch before
+    /// any screen appears; one that cannot be read now (before the first unlock) is thrown and the start waits for it.
+    static func openSettingsFile<Store>(_ file: URL, notices: PendingNotices, _ open: (URL) throws -> Store) throws -> Store {
+        try UnreadableSettingsFile.open(file, open) { _ in
+            Logger(subsystem: "org.nottennapod.app", category: "Preferences").error("Set aside unreadable \(file.lastPathComponent, privacy: .public)")
+            try notices.addSettingsSetAside(of: file)
+        }
     }
 
     /// NotTennaPod's first-launch statement: due until it has been shown once on this install.
     /// UI and view tests (UUID libraries) skip it unless a journey asks for it with `-test-first-launch-notice`.
+    /// What every screen of the started library is built from (`LibraryScreenOwners`): the main screen of each window
+    /// and the podcast previews over it.
+    func screenOwners(podcastSearch: PodcastSearchClient) -> LibraryScreenOwners {
+        var owners = LibraryScreenOwners(library: library, downloads: downloads, playback: playback,
+            timeDisplayPreferences: timeDisplayPreferences, navigationPreferences: navigationPreferences, speedPreferences: speedPreferences,
+            mobileNetworkPreferences: mobileNetworkPreferences, usage: usage, feedDeletion: feedDeletion, manualRefresh: manualRefresh,
+            podcastSearch: podcastSearch, feedAuthentication: feedAuthentication, automaticDownloadPreferences: automaticDownloadPreferences,
+            downloadPreferences: downloadPreferences, inboxSwipePreferences: inboxSwipePreferences,
+            allEpisodesFilterPreferences: allEpisodesFilterPreferences, proxyPreferences: proxyPreferences, proxyTransport: proxyNetwork,
+            transcriptLoader: transcriptLoader, chapterAccess: chapterAccess, intervalPreferences: intervalPreferences,
+            sleepTimerPreferences: sleepTimerPreferences, shownotesScroll: shownotesScroll, shownotesNetwork: shownotesNetwork ?? .unrestricted,
+            playbackQueuePreferences: playbackQueuePreferences, playbackHardwarePreferences: playbackHardwarePreferences,
+            queueInteractionPreferences: queueInteractionPreferences, queueEffects: { [weak self] in
+                guard let self, let store = library else { return }
+                _ = try await store.consumeFeedRefreshQueueEffects(location: accountPolicy?.enqueueLocation ?? .back)
+            }, castRuntime: castRuntime, synchronizationAccounts: synchronizationAccounts, synchronization: synchronization,
+            synchronizationDelivery: synchronizationDelivery, statisticsPreferences: statisticsPreferences, accountPolicy: accountPolicy)
+        owners.automaticBackup = automaticBackup; owners.homePreferences = homePreferences
+        owners.discoveryPreferences = discoveryPreferences; owners.subscriptionPreferences = subscriptionPreferences
+        owners.episodeListPreferences = episodeListPreferences; owners.notificationPreferences = notificationPreferences
+        owners.settingsSearchHistory = settingsSearchHistory; owners.interfacePreferences = interfacePreferences
+        guard library != nil else { return owners }
+        owners.importDatabase = { [weak self] url in try await self?.importDatabase(from: url) }
+        owners.importOutcomeShown = { [weak self] in self?.acknowledgeImportOutcome() }
+        owners.restartApplication = { [weak self] in self?.restartLibraryGraph() }
+        // Manual exports record their attempts and hold the background grant; read when an export starts.
+        owners.exportEnvironment = exportAttempts.map { ($0, backgroundWork) }
+        return owners
+    }
+
     var firstLaunchNoticeDue: Bool {
         guard let libraryDirectory else { return false }
 #if DEBUG
@@ -944,7 +973,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
               let liveIdentity = live.identityAtOpen?.identity else { throw FeedLibraryError.closed }
         // A converted library's own folder goes at its Keep's cleanup, which may run before the replacement (below).
         let directory = location.converted == nil ? location.folder : location.root
-        let vault = feedAuthentication?.credentialStore ?? KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds")
+        let vault = feedAuthentication?.credentialStore ?? KeychainSynchronizationCredentials.feeds
         importOutcomeNotice = nil
         let attempt = try DatabaseImportAttempt(root: root, folder: directory, live: location.database, liveIdentity: liveIdentity, vault: vault,
                                                 notices: pendingNotices ?? PendingNotices(root: root))
@@ -1062,7 +1091,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func takeRecoveryNotices() -> [LibraryViewController.LaunchNotice] {
         guard let notices = pendingNotices, let pending = try? notices.all() else { return [] }
         return pending.filter { noticesTaken.insert($0.id).inserted }.map { notice in
-            .init(message: Self.message(notice), shown: { try? notices.acknowledge(notice.id) },
+            .init(message: Self.message(notice), shown: {
+                try? notices.acknowledge(notice.id)
+                // Nothing records a set-aside notice again (each is its own occurrence): its acknowledgement need not stay.
+                if notice.kind == .settingsSetAside { try? notices.resolved(notice.id) }
+            },
                   release: { [weak self] in _ = self?.noticesTaken.remove(notice.id) })
         }
     }
@@ -1073,6 +1106,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         case .importRolledBack: Appearance.text("database_import_interrupted")
         case .exportLocationUnknown: Appearance.text("export_interrupted_location_unknown")
         case .exportMayBeIncomplete: String(format: Appearance.text("export_interrupted"), notice.name ?? "")
+        // The words the start shows for a damaged settings file it set aside (the decoding error's description).
+        case .settingsSetAside: CocoaError(.coderReadCorrupt).localizedDescription
         }
     }
 

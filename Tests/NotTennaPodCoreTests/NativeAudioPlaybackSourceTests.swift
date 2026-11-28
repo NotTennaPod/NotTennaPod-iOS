@@ -153,7 +153,11 @@ import Testing
         let cache = try SharedStreamingCache(directory: root)
         let proxy = proxyEnabled ? PodcastProxy(kind: .http, host: "127.0.0.1", port: server.url.port!) : PodcastProxy()
         let url = proxyEnabled ? URL(string: "http://native-deferred.invalid/audio")! : server.url
-        let remote = try await PCMRemoteInput.open(url: url, proxy: proxy, credentials: credentials, cache: cache)
+        // The live transfer stalls until the relay's idle limit (shortened to 1 s for this test;
+        // `MediaStreamingTimeoutTests` checks the real eight seconds).
+        let remote = try await PlaybackTestWaits.with(idleSeconds: 1) {
+            try await PCMRemoteInput.open(url: url, proxy: proxy, credentials: credentials, cache: cache)
+        }
         let source = try NativeAudioPlaybackSource(remote: remote, url: url, proxy: proxy, credentials: credentials, cache: cache)
         let old = try await source.makeDecoder()
         let actual = try await collect(old), expected = try baseline("tone.aac")

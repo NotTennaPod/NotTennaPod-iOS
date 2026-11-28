@@ -106,3 +106,16 @@ struct ParityDecodeTests {
         #expect(ParityDecode.prologEncoding(Array("<?xml encoding='a' encoding=\"b\" encoding=?>".utf8)).map { Array($0) } == Array("b".utf8))
     }
 }
+
+/// ISO-2022-JP's JIS X 0201 Roman set (ESC ( J) as Java's decoder reads it, which Android shows (the upgrade fixture's
+/// `enc-iso2022jp` device rows): 0x5C is the yen sign and 0x7E the overline; ASCII and JIS X 0208 around it as before.
+@Suite struct ParityISO2022JPTests {
+    @Test func theRomanSetIsJavas() throws {
+        for (input, expected) in [("x\u{1B}(J\\~\u{1B}(Bx", "x\u{A5}\u{203E}x"),
+                                  ("x\u{1B}(J\\~\u{1B}$B0!\u{1B}(J~\u{1B}(B\\~x", "x\u{A5}\u{203E}\u{4E9C}\u{203E}\\~x"),
+                                  ("\u{1B}(Jab\ncd", "ab\ncd")] {
+            let decoded = try ParityDecode.decodeCharset(Array(input.utf8)[...], name: "ISO-2022-JP")
+            #expect(decoded.map { String(decoding: $0, as: UTF8.self) } == expected, "\(input.debugDescription)")
+        }
+    }
+}

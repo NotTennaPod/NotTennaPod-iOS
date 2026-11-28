@@ -15,7 +15,7 @@ import Testing
     // MARK: - Helpers (as the discovery scenarios', on phones of their own devices)
 
     static func subscribe(_ phone: DevicePhone, _ url: String) async throws -> LibraryFeed {
-        guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: url)) else { throw HarnessError.server("no feed at \(url)") }
+        guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: url, parity: true)) else { throw HarnessError.server("no feed at \(url)") }
         let feed = try await phone.store.insert(fetched)
         try await Copies.waitForCatalog(phone, feedID: feed.id)
         return feed
@@ -457,7 +457,7 @@ extension ServerRecoveryDiscoveryTests {
             let backup = try await world.backUp()
             try await a.store.setFavorite(episodeID: ids[0], favorite: true)
             await a.exchange(); await b.exchange()
-            guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: world.url("nr.xml"))) else { throw HarnessError.server("no feed") }
+            guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: world.url("nr.xml"), parity: true)) else { throw HarnessError.server("no feed") }
             let feed = try await a.store.insert(fetched)
             Discovery.serve(world, "/nr.xml", "NR", Discovery.items("nr", 1...4))
             try await Self.refresh(a, feed.id)
@@ -554,7 +554,7 @@ extension ServerRecoveryDiscoveryTests {
             let backup = try await world.backUp()
             try await a.store.setFavorite(episodeID: ids[0], favorite: true)
             await a.exchange(); await b.exchange()
-            guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: world.url("ne.xml"))) else { throw HarnessError.server("no feed") }
+            guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: world.url("ne.xml"), parity: true)) else { throw HarnessError.server("no feed") }
             let feed = try await a.store.insert(fetched)
             Discovery.serve(world, "/ne.xml", "NE", Discovery.items("ne", 1...4))
             try await Self.refresh(a, feed.id)
@@ -605,7 +605,7 @@ extension ServerRecoveryDiscoveryTests {
             let backup = try await world.backUp()
             try await a.store.setFavorite(episodeID: ids[0], favorite: true)
             await a.exchange(); await b.exchange()
-            guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: world.url("ne.xml"))) else { throw HarnessError.server("no feed") }
+            guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: world.url("ne.xml"), parity: true)) else { throw HarnessError.server("no feed") }
             let feed = try await a.store.insert(fetched)
             Discovery.serve(world, "/ne.xml", "NE", Discovery.items("ne", 1...4))
             try await Self.refresh(a, feed.id)
@@ -927,7 +927,7 @@ extension ServerRecoveryDiscoveryTests {
         #expect(try await store.episode(id: sixty.id)?.userState.localFileURL == file.path, "the row keeps its file while its discovery is pending")
         #expect(FileManager.default.fileExists(atPath: file.path))
         #expect(try await store.feed(id: q.feed.id) != nil, "the merged feed waits with it")
-        _ = try await store.completeDeferredServerMerges(history: nil, now: 1_760_000_000_000)
+        _ = try await Self.completeDeferredMerges(fixture)
         #expect(try await store.episode(id: sixty.id) != nil, "still waiting")
         // The work reaches the server: it knows day 60 under P.
         try await store.retireEverythingForTesting()
@@ -935,12 +935,23 @@ extension ServerRecoveryDiscoveryTests {
         let occurrence: ContractJSON = ["k": "rss-guid+enclosure", "v": .string("rot\u{1F}" + ContractURL.normalize("https://media.example.test/slot-b.mp3")),
                                         "guid": "rot", "enclosure_url": "https://media.example.test/slot-b.mp3", "publication_time": .integer(Discovery.ms(60))]
         try await applier.apply([Self.identity("e0:survivor-60", podcast: p.podcast, occurrence: occurrence)])
-        while try await store.completeDeferredServerMerges(history: nil, now: 1_760_000_000_000).isEmpty == false {}
+        while try await Self.completeDeferredMerges(fixture) > 0 {}
         try await Merge.cleanUp(store)
         #expect(try await store.feed(id: q.feed.id) == nil, "the merge completed")
         let kept = try await store.feeds().flatMap(\.episodes).filter { $0.details.title == "Rot 60" || ($0.details.identifier == "rot" && $0.userState.localFileURL == file.path) }
         #expect(kept.count == 1 && kept.first?.userState.isDownloaded == true && kept.first?.userState.localFileURL == file.path, "one day-60 row, downloaded: \(kept.map(\.id))")
         #expect(FileManager.default.fileExists(atPath: file.path), "the file survives the deletion coordinator")
+    }
+
+    /// One step of every deferred merge candidate, as the engine runs them (`ServerDeferredMerges`): how many completed.
+    static func completeDeferredMerges(_ fixture: ServerLibraryFixture) async throws -> Int {
+        var completed = 0
+        for candidate in try ServerDeferredMerges.candidates(fixture.url) {
+            if try await ServerDeferredMerges.step(fixture.store, database: fixture.url, candidate: candidate, history: nil, now: 1_760_000_000_000) != nil {
+                completed += 1
+            }
+        }
+        return completed
     }
 
     /// Many merged podcasts waiting for this library's discovery work: each completion step handles one, holds the store

@@ -407,20 +407,21 @@ import Testing
 
     // MARK: - (d) Small commits never wait behind a big unit while playing
 
-    /// While a person listens (minute exports on another podcast): a 20,000-episode catalog arrives, then another
-    /// device's observation of it that every episode shows (its titles), then a queue edit, a favorite and a history
-    /// clear. Every commit applies while playing, in order, none stuck behind a big unit, and every unit stays within
-    /// its budget.
-    @Test func aCatalogItsObservationAndLaterSmallCommitsAllApplyWhilePlaying() async throws {
+    /// While a person listens (minute exports on another podcast): a 20,000-episode catalog arrives (2,000 in the
+    /// short set, a changed experiment: the same paths in fewer batches), then another device's observation of it that
+    /// every episode shows (its titles), then a queue edit, a favorite and a history clear. Every commit applies while
+    /// playing, in order, none stuck behind a big unit, and every unit stays within its budget.
+    @Test(arguments: TestSeeds.pick([20_000], short: [2_000]))
+    func aCatalogItsObservationAndLaterSmallCommitsAllApplyWhilePlaying(count: Int) async throws {
         let fixture = try await ServerLibraryFixture()
         let small = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched("https://example.test/small.xml", title: "Small", count: 2)).feed
         try await fixture.store.retireEverythingForTesting()
-        let count = 20_000, generation = Cutover.arrivingGeneration
+        let generation = Cutover.arrivingGeneration, sample = count / 4
         let history = (1...3).map { ServerRecord(entity: "episode", id: Cutover.wire($0), fieldGroup: "history", value: ["generation_id": .string(generation), "time": 1_760_000_000_000]) }
         let catalog = try Cutover.arrivingRecords(count: count) + history
         let observation = (1...count).map { Cutover.metadata($0, title: "Observed \($0)") }
         let key = try QueueKey.between(nil, nil, positionWriteID: UUID())
-        let queueEdit = [ServerProjectionUnitTests.membership(Cutover.wire(5_000), generation, true), ServerProjectionUnitTests.position(Cutover.wire(5_000), generation, key)]
+        let queueEdit = [ServerProjectionUnitTests.membership(Cutover.wire(sample), generation, true), ServerProjectionUnitTests.position(Cutover.wire(sample), generation, key)]
         let favorite = [ServerRecord(entity: "episode", id: Cutover.wire(10), fieldGroup: "favorite", value: ["generation_id": .string(generation), "on": true])]
         let historyClear = (1...3).map { ServerRecord(entity: "episode", id: Cutover.wire($0), fieldGroup: "history", value: nil) }
         let playing = PlayingFlag()
@@ -448,10 +449,11 @@ import Testing
         }
         #expect(saves >= 3, "the player exported meanwhile: \(saves) saves")
         #expect(try await Cutover.arrived(fixture.store)?.episodes.count == count)
+        #expect(reports.map(\.stagingBatches).reduce(0, +) > 1, "the catalog staged in bounded transactions: \(reports.map(\.stagingBatches))")
         #expect(reports.map(\.shownAhead).reduce(0, +) >= count - 10, "the observation's rows shown ahead: \(reports.map(\.shownAhead))")
         let observed = try #require(try await fixture.store.localEpisodeForTesting(wire: Cutover.wire(count)))
         #expect(try await fixture.store.episode(id: observed)?.details.title == "Observed \(count)", "the observation shows")
-        let queued = try #require(try await fixture.store.localEpisodeForTesting(wire: Cutover.wire(5_000)))
+        let queued = try #require(try await fixture.store.localEpisodeForTesting(wire: Cutover.wire(sample)))
         #expect(try await fixture.store.queue().map(\.id).contains(queued), "the queue edit")
         let favored = try #require(try await fixture.store.localEpisodeForTesting(wire: Cutover.wire(10)))
         #expect(try await fixture.store.episode(id: favored)?.userState.isFavorite == true, "the favorite")

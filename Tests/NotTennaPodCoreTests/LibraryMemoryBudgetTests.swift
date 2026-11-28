@@ -88,7 +88,7 @@ struct LibraryMemoryBudgetTests {
             let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
             let url = try await EpisodeListKeysTests.restoredLibrary(in: directory, episodes: episodes, feeds: feeds)
             let store = try FeedLibraryStore(url: url)
-            try await store.waitForDerivedData()
+            #expect(store.derivedReady, "a restored library is complete")
             // Live heap bytes (the allocator's in-use total): what stays allocated, without the reads' transient decoding
             // the footprint keeps as high water.
             func settled() -> Int64 {

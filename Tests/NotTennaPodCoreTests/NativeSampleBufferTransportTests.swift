@@ -144,7 +144,7 @@ import Testing
     func interruptionRecoveryUsesFreshNativeStreamAndHonorsIntent(speed: Float, action: RecoveryAction) async throws {
         let (url, input) = try PCMTestFixture.waveFixture()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let factory = try PCMRecoveryFactory(url: url, muted: true)
+        let factory = try PCMRecoveryFactory(nativeSourceURL: url, makeTransport: { NativeSampleBufferTransport(muted: true) })
         let parameters = PCMRecoverySession.Parameters(speed: speed, skipSilence: false)
         let initial = try await factory.make(positionMilliseconds: 0, parameters: parameters)
         try await initial.prepare()

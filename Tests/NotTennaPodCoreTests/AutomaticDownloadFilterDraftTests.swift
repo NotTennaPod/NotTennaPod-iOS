@@ -52,8 +52,7 @@ struct AutomaticDownloadFilterDraftTests {
         var draft = AutomaticDownloadFilterDraft(.init())
         draft.durationEnabled = true; draft.minutes = "35791395"
         #expect(draft.confirmed.minimumDurationSeconds == 2_147_483_700)
-        let episode = LibraryEpisode(id: 1, details: .init(title: "Short episode", media: .init(url: "https://example.org/audio.mp3", size: 1, durationMilliseconds: 30_000)))
-        #expect(!draft.confirmed.includes(episode))
+        #expect(!AutomaticDownloadFilter.Matcher(draft.confirmed, locale: .current).includes(title: "Short episode", durationMilliseconds: 30_000))
         #expect(AutomaticDownloadFilterDraft(draft.confirmed).minutes == "35791395")
     }
 }

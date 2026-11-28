@@ -93,10 +93,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             })
         }
 #endif
-        window.rootViewController = LibraryViewController(library: app.library, startupError: app.startupError, downloads: app.downloads, playback: app.playback, timeDisplayPreferences: app.timeDisplayPreferences, navigationPreferences: app.navigationPreferences, speedPreferences: app.speedPreferences, mobileNetworkPreferences: app.mobileNetworkPreferences, usage: app.usage, feedDeletion: app.feedDeletion, manualRefresh: app.manualRefresh, podcastSearch: podcastSearch, feedAuthentication: app.feedAuthentication, automaticDownloadPreferences: app.automaticDownloadPreferences, downloadPreferences: app.downloadPreferences, inboxSwipePreferences: app.inboxSwipePreferences, allEpisodesFilterPreferences: app.allEpisodesFilterPreferences, proxyPreferences: app.proxyPreferences, proxyTransport: app.proxyNetwork, transcriptLoader: app.transcriptLoader, chapterAccess: app.chapterAccess, intervalPreferences: app.intervalPreferences, sleepTimerPreferences: app.sleepTimerPreferences, shownotesScroll: app.shownotesScroll, shownotesNetwork: app.shownotesNetwork ?? .unrestricted, playbackQueuePreferences: app.playbackQueuePreferences, playbackHardwarePreferences: app.playbackHardwarePreferences, queueInteractionPreferences: app.queueInteractionPreferences, queueEffects: {
-            guard let store = app.library else { return }
-            _ = try await store.consumeFeedRefreshQueueEffects(location: app.accountPolicy?.enqueueLocation ?? .back)
-        }, castRuntime: app.castRuntime, synchronizationAccounts: app.synchronizationAccounts, synchronization: app.synchronization, synchronizationDelivery: app.synchronizationDelivery, statisticsPreferences: app.statisticsPreferences, accountPolicy: app.accountPolicy)
+        window.rootViewController = LibraryViewController(owners: app.screenOwners(podcastSearch: podcastSearch))
         if app.firstLaunchNoticeDue, let controller = window.rootViewController as? LibraryViewController {
             controller.showsFirstLaunchNotice = true
             controller.onFirstLaunchNoticeShown = { [weak app] in app?.recordFirstLaunchNoticeShown() }
@@ -133,19 +130,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             sceneID: session.persistentIdentifier, namespace: app.nextcloudRestorationNamespace)
         // The saved theme is in place before the first screen is drawn.
         if let interface = app.interfacePreferences { InterfaceTheme.apply(interface.value, to: window) }
-        (window.rootViewController as? LibraryViewController)?.interfacePreferences = app.interfacePreferences
         if let controller = window.rootViewController as? LibraryViewController, app.library != nil {
-            controller.importDatabase = { [weak app] url in try await app?.importDatabase(from: url) }
-            controller.importOutcomeShown = { [weak app] in app?.acknowledgeImportOutcome() }
-            controller.restartApplication = { [weak app] in app?.restartLibraryGraph() }
-            // Manual exports record their attempts and hold the background grant; read when an export starts.
-            controller.exportEnvironment = app.exportAttempts.map { ($0, app.backgroundWork) }
-            // Its owners, then the window's saved place, once, on the first screen of a started library (a start may have
-            // kept it waiting).
-            Self.prepare(controller, owners: SceneScreenOwners(automaticBackup: app.automaticBackup, homePreferences: app.homePreferences,
-                discoveryPreferences: app.discoveryPreferences, subscriptionPreferences: app.subscriptionPreferences,
-                episodeListPreferences: app.episodeListPreferences, notificationPreferences: app.notificationPreferences,
-                settingsSearchHistory: app.settingsSearchHistory), restoration: &restoration)
+            // The window's saved place, once, on the first screen of a started library (a start may have kept it waiting).
+            Self.restore(controller, restoration: &restoration)
             // The chosen server library could not be found, so this device's library opened: said once.
             app.connectMissingLibraryNotice(controller)
             // A library switch the Synchronization page asked for and that was applied at once reopens that page.
@@ -153,17 +140,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
-    /// What the scene gives the main screen of a started library, in this order: the owners its screens read, then the
-    /// window's saved place, whose screens are built with those owners.
+    /// The window's saved place, given to the main screen of a started library (built with all its owners), whose
+    /// screens are rebuilt from it.
     @discardableResult
-    static func prepare(_ controller: LibraryViewController, owners: SceneScreenOwners, restoration: inout SceneRestorationHandoff) -> Bool {
-        controller.automaticBackup = owners.automaticBackup
-        controller.homePreferences = owners.homePreferences
-        controller.discoveryPreferences = owners.discoveryPreferences
-        controller.subscriptionPreferences = owners.subscriptionPreferences
-        controller.episodeListPreferences = owners.episodeListPreferences
-        controller.notificationPreferences = owners.notificationPreferences
-        controller.settingsSearchHistory = owners.settingsSearchHistory
+    static func restore(_ controller: LibraryViewController, restoration: inout SceneRestorationHandoff) -> Bool {
         guard let state = restoration.take() else { return false }
         return controller.restoreSceneNavigation(state)
     }
@@ -277,15 +257,4 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if let route = app.pendingExternalRoute { app.pendingExternalRoute = nil; controller.openExternal(route) }
         controller.restoreNextcloudAuthorizationIfNeeded()
     }
-}
-
-/// The application's owners a scene gives its main screen besides the graph (`SceneDelegate.prepare`).
-struct SceneScreenOwners {
-    var automaticBackup: AutomaticDatabaseExportRuntime?
-    var homePreferences: HomeSectionPreferenceStore?
-    var discoveryPreferences: DiscoveryPreferenceStore?
-    var subscriptionPreferences: SubscriptionDisplayPreferenceStore?
-    var episodeListPreferences: EpisodeListPreferenceStore?
-    var notificationPreferences: NotificationPreferenceStore?
-    var settingsSearchHistory: SettingsSearchHistoryStore?
 }

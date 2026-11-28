@@ -7,11 +7,7 @@ final class SearchEpisodeActionTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18765/feed.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         openSearch(app)
         let first = app.buttons["episode-1"], second = app.buttons["episode-2"]
         XCTAssertTrue(first.waitForExistence(timeout: 8)); first.press(forDuration: 0.7)

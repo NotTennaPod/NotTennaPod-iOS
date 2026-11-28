@@ -37,6 +37,26 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["queue.json"])
     }
 
+    /// The same rule for a read that moves a library's values (a Keep): damaged content set aside and read as the
+    /// defaults, and a report that cannot be made leaves the bytes where they were, so the next attempt sets them aside
+    /// and reports.
+    @Test func transferReadsShareTheRuleAndAnUnmadeReportLeavesTheBytesInPlace() throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("download-preferences.json"), damaged = Data("{broken".utf8)
+        try damaged.write(to: file)
+        struct Unsaved: Error {}
+        #expect(throws: Unsaved.self) {
+            _ = try UnreadableSettingsFile.read(file, now: Date(timeIntervalSince1970: 1_000), DownloadPreferenceStore.value(in:)) { _ in throw Unsaved() }
+        }
+        #expect(try Data(contentsOf: file) == damaged)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["download-preferences.json"])
+        var reported = 0
+        let read = try UnreadableSettingsFile.read(file, now: Date(timeIntervalSince1970: 1_000), DownloadPreferenceStore.value(in:)) { _ in reported += 1 }
+        #expect(read == nil && reported == 1)
+        #expect(try Data(contentsOf: root.appendingPathComponent("download-preferences.json.unreadable-1000")) == damaged)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test func failureWithNothingToSetAsideIsRethrown() throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("missing/queue.json")

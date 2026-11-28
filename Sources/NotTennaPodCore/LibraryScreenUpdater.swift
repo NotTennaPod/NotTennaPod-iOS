@@ -50,6 +50,8 @@ import Foundation
     public var failed: (any Error) -> Void = { _ in }
     public var isActive: () -> Bool = { true }
     public var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    /// The clock the sync pacing is measured on (tests give their own, with `sleep`, so no wait depends on real time).
+    var now: () -> ContinuousClock.Instant = { .now }
 
 #if DEBUG
     /// Test-only mutations (`LibraryScreenMutationTests`). `applyMixedReads`: a read is applied whatever sequence it saw.
@@ -92,6 +94,10 @@ import Foundation
 
     /// The sets not yet shown.
     public var pendingCount: Int { pending.count }
+
+    /// No patch is running (no read, apply or retry in progress): what a test waits for before it checks that nothing
+    /// happened. A patch starts only from a delivery, an open, an activation, a settle or the pacing's wait.
+    var isIdle: Bool { running == nil }
 
     public func stop() {
         stopped = true
@@ -194,7 +200,7 @@ import Foundation
         if faults.contains(.paceLocal) { local = false }
 #endif
         if !local, let last = lastSyncPatch {
-            let wait = configuration.syncPacing - last.duration(to: .now)
+            let wait = configuration.syncPacing - last.duration(to: now())
             if wait > .zero {
                 guard pacing == nil else { return }
                 let sleep = sleep
@@ -230,7 +236,7 @@ import Foundation
                 reopen()
                 return
             }
-            if sets.allSatisfy({ $0.origin == .sync }) { lastSyncPatch = .now }
+            if sets.allSatisfy({ $0.origin == .sync }) { lastSyncPatch = now() }
             let result: LibraryMirrorRead
             do {
                 metrics.reads += 1

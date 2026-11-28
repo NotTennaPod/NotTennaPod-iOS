@@ -183,9 +183,8 @@ import Testing
 
     /// Proportional changes cost what they change: a podcast's hide costs the capture its own keys and the queue, never its
     /// episodes; a podcast's deletion and a statistics replacement cost their rows (the digest once per key, not per row).
-    /// The derived keys (schema 21) recompute the hidden podcast's eligibility row by row, feed-proportional by construction
-    /// (`LibrarySchema21`): that maintenance is measured alone, the same hide on a connection without the capture, and the
-    /// capture's own work (the difference) stays flat.
+    /// The hide's own maintenance, measured alone (the same hide on a connection without the capture), writes none of the
+    /// podcast's key rows (schema 23 keeps no eligibility), and the capture's own work (the difference) stays flat.
     @Test func proportionalChangesCostTheirRows() async throws {
         var hides: [Work] = [], maintenance: [Work] = [], deletions: [Work] = [], units: [Work] = []
         for size in [100, 1_000, 3_000] {
@@ -214,7 +213,7 @@ import Testing
             await fixture.close()
         }
         print("BUDGET a podcast's hide, the derived keys' maintenance alone: \(zip([100, 1_000, 3_000], maintenance).map { "\($0): \($1)" }.joined(separator: " | "))")
-        #expect(maintenance[2].rowsWritten - maintenance[0].rowsWritten == 2_900, "the derived maintenance writes the podcast's key rows: \(maintenance)")
+        #expect(maintenance[2].rowsWritten == maintenance[0].rowsWritten, "the hide writes none of the podcast's key rows: \(maintenance)")
         Self.expectFlat("a podcast's hide (100 → 3,000 episodes), the capture's own work", hides[0] - maintenance[0], hides[2] - maintenance[2], constant: 200)
         for (label, works) in [("a podcast's deletion", deletions), ("1 episode's statistics units deleted", units)] {
             print("BUDGET \(label): \(zip([100, 1_000, 3_000], works).map { "\($0): \($1)" }.joined(separator: " | "))")
@@ -227,7 +226,7 @@ import Testing
     /// The queue's work is linear in the queue (settled: queue capture and projection stay whole-queue): a move's VM steps
     /// and pages per member stay the same from 1,000 to 5,000 members. An order-preserving quadratic capture (a rank
     /// count per member, a mutation) fails.
-    @Test(arguments: [false, true]) func queueWorkIsLinearInTheQueue(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func queueWorkIsLinearInTheQueue(mutated: Bool) async throws {
         var moves: [Work] = []
         let lengths = [10, 1_000, 5_000]
         for length in lengths {
@@ -254,7 +253,7 @@ import Testing
 
     /// Hidden whole-library work inside a unit is metered on any connection: a scan on a second connection, and every
     /// podcast decoded in memory (mutations), each break the flat budget of a one-record unit; without them it is flat.
-    @Test(arguments: [nil, FeedLibraryStore.AdoptionFault.unitScansOnSecondConnection, .unitLoadsFeeds])
+    @Test(arguments: TestSeeds.faults([FeedLibraryStore.AdoptionFault.unitScansOnSecondConnection, .unitLoadsFeeds]))
     func hiddenLibraryWorkInAUnitIsCaught(fault: FeedLibraryStore.AdoptionFault?) async throws {
         var works: [Work] = []
         for (podcasts, episodes) in [(2, 450), (12, 450)] {
@@ -274,7 +273,7 @@ import Testing
     /// Routine work does not grow with one episode's accumulated statistics units (imports and merges add many): a
     /// favorite, a playback save, another device's checkpoint and a metadata change cost the same with 0, 1,000 and
     /// 10,000 units. An episode image that hashes its units (a mutation) breaks it.
-    @Test(arguments: [false, true]) func routineWorkIsFlatInAnEpisodesStatisticsUnits(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func routineWorkIsFlatInAnEpisodesStatisticsUnits(mutated: Bool) async throws {
         var results: [String: [Work]] = [:]
         for units in [0, 1_000, 10_000] {
             let (fixture, applier) = try await Self.library(podcasts: 1, episodes: 50)
@@ -319,7 +318,7 @@ import Testing
 
     /// An adoption check decodes the same sessions whatever the selected episode's acknowledged listening history (1,
     /// 10, 100 earlier sessions): acknowledged sessions are pruned. Keeping them all (a mutation) grows it.
-    @Test(arguments: [false, true]) func anAdoptionCheckIsFlatInTheSessionHistory(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func anAdoptionCheckIsFlatInTheSessionHistory(mutated: Bool) async throws {
         var works: [Work] = []
         for history in [1, 10, 100] {
             let (fixture, store, one, _) = try await ServerAdoptionBaselineTests.library()
@@ -342,7 +341,7 @@ import Testing
 
     /// The query-plan guard: every capture statement (each trigger body's statements with their row values bound, and
     /// each drain statement) searches library tables by key; only the queue (proportional to itself) may be scanned.
-    @Test(arguments: [false, true]) func everyCaptureStatementSearchesByKey(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func everyCaptureStatementSearchesByKey(mutated: Bool) async throws {
         let fixture = try await ServerLibraryFixture()
         try await fixture.store.ensureServerExchangeTablesForTesting()
         if mutated { try await fixture.store.setChangeCaptureFaultsForTesting([.unkeyedDownloadDigest]) }
@@ -608,7 +607,7 @@ import Testing
 
     /// Hiding one podcast costs its own keys, never the other podcasts': flat from 5 to 50 other podcasts. A capture
     /// that expands a hide over every podcast (a mutation) grows with them.
-    @Test(arguments: [false, true]) func aHideIsFlatInTheOtherPodcasts(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aHideIsFlatInTheOtherPodcasts(mutated: Bool) async throws {
         var works: [Work] = []
         for others in [5, 50] {
             let fixture = try await ServerLibraryFixture(server: false)
@@ -756,7 +755,7 @@ import Testing
 
     /// The performance mutation: putting back `SELECT count(*) FROM statistics_units` in the projection makes a unit's work
     /// grow with the library's statistics units; with the probe it stays flat.
-    @Test(arguments: [false, true]) func aStatisticsProbeNotACount(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aStatisticsProbeNotACount(mutated: Bool) async throws {
         var works: [Work] = []
         for units in [0, 100_000] {
             let (fixture, applier) = try await Self.library(podcasts: 1, episodes: 50)

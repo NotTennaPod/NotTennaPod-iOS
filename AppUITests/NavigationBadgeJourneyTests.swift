@@ -5,7 +5,8 @@ import XCTest
 /// database import) counts only NEW episodes of subscribed feeds, as VoiceOver reads it ("Inbox, 5 new
 /// notifications" in Android's TalkBack wording), drops at once after Mark as played and Remove from inbox
 /// from a row's long-press menu, and keeps its count after relaunch. Numbers: `counter-expected.json`
-/// (Android's own SQL through `navigation_counters.py`); the mounted test covers every other action.
+/// (Android's own SQL through `navigation_counters.py`); the mounted test covers the other Inbox actions, and the host oracle
+/// the downloaded counters.
 @MainActor final class NavigationBadgeJourneyTests: XCTestCase {
     private let app = XCUIApplication()
     private var inbox: [Int] = []
@@ -35,14 +36,14 @@ import XCTest
         let row = app.buttons["episode-\(episode)"]
         XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
         row.press(forDuration: 0.7)
-        XCTAssertTrue(app.buttons[action].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons[action].waitUntilExists(timeout: 5), app.debugDescription)
         app.buttons[action].tapWhenSettled()
         XCTAssertTrue(row.waitForNonExistence(timeout: 10), "episode \(episode) left the Inbox")
     }
 
     func testInboxBadgeCountsSubscribedNewAndDropsAtOnceAfterRowActions() throws {
         app.launch()
-        XCTAssertTrue(app.buttons["NewEpisodesFragment"].waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(app.buttons["NewEpisodesFragment"].waitUntilExists(timeout: 30), app.debugDescription)
         // NEW episodes of the archived feed and of the preview feed do not count.
         expectBadge(inbox[0], "restored library")
         app.buttons["NewEpisodesFragment"].tapWhenSettled()
@@ -51,7 +52,7 @@ import XCTest
         menuAction(29, "removeInbox")
         expectBadge(inbox[2], "after Remove from inbox")
         app.terminate(); app.launch()
-        XCTAssertTrue(app.buttons["NewEpisodesFragment"].waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(app.buttons["NewEpisodesFragment"].waitUntilExists(timeout: 30), app.debugDescription)
         expectBadge(inbox[2], "after relaunch")
     }
 }

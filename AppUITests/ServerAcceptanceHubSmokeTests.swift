@@ -73,7 +73,7 @@ import XCTest
 
     private func fill(_ id: String, _ text: String, secure: Bool = false) {
         let field = secure ? app.secureTextFields[id] : app.textFields[id]
-        XCTAssertTrue(field.waitForExistence(timeout: 20), id)
+        XCTAssertTrue(field.waitUntilExists(timeout: 20), id)
         field.tapWhenSettled()
         field.typeTextSettled(text)
     }
@@ -141,7 +141,7 @@ import XCTest
                                             "session": session])
         // The server library opens: its podcasts show.
         let subscriptions = app.navigation("Subscriptions")
-        if subscriptions.waitForExistence(timeout: 10) { subscriptions.tapWhenSettled() } else { tap("navigationMore"); tap("Subscriptions") }
+        if subscriptions.waitUntilExists(timeout: 10) { subscriptions.tapWhenSettled() } else { tap("navigationMore"); tap("Subscriptions") }
         let zebra = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Zebra")).firstMatch
         XCTAssertTrue(zebra.waitForExistence(timeout: 90), app.debugDescription)
         openSynchronization()
@@ -150,8 +150,8 @@ import XCTest
         // An action in the server library: the recorder's export is reported once its transaction commits.
         let action = try await mark("hub smoke: mark played")
         while app.buttons["toolbarBack"].exists { app.buttons["toolbarBack"].tapWhenSettled() }
-        if subscriptions.waitForExistence(timeout: 5) { subscriptions.tapWhenSettled() } else { tap("navigationMore"); tap("Subscriptions") }
-        XCTAssertTrue(zebra.waitForExistence(timeout: 30), app.debugDescription)
+        if subscriptions.waitUntilExists(timeout: 5) { subscriptions.tapWhenSettled() } else { tap("navigationMore"); tap("Subscriptions") }
+        XCTAssertTrue(zebra.waitUntilExists(timeout: 30), app.debugDescription)
         zebra.tapWhenSettled()
         let episode = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Episode 12")).firstMatch
         XCTAssertTrue(episode.waitForExistence(timeout: 20), app.debugDescription)

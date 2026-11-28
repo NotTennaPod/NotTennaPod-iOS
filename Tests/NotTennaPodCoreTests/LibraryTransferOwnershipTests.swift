@@ -63,9 +63,10 @@ import Testing
         #expect(tasks.filter(\.cancelled).map(\.taskIdentifier) == [4, 5], "only transfers of no download of any library")
         #expect(cancelled == 2)
 
-        // Before PROTOCOL §15.4, only the active library counted, so the inactive library's transfer was cancelled as an orphan.
+        // Every library's destinations and protected folders count (PROTOCOL §15.4), so an inactive library's transfer
+        // is not cancelled as an orphan.
         let previous = [ListedTask(2, destination: inactiveDestination)]
-        _ = try await downloads.reconcile(previous) { destinations }
+        _ = try await downloads.reconcile(listed: previous) { .init(destinations: destinations) }
         #expect(previous[0].cancelled)
         try await activeStore.close()
     }

@@ -11,7 +11,7 @@ actor FFmpegMediaReader {
         case audio(FFmpegAudioReader.Chunk)
         case video(PlaybackVideoFrame)
     }
-    enum Failure: Error { case invalidSelection, invalidTimestamp, formatChanged, capacity, decoding(Int32), cancelled }
+    enum Failure: Error { case invalidSelection, invalidTimestamp, capacity, decoding(Int32), cancelled }
     nonisolated let metadata: FFmpegMediaMetadata
     nonisolated let bufferState: PCMBufferState
     nonisolated var sourceFailure: PCMSourceFailure? { input.sourceFailure }
@@ -29,14 +29,16 @@ actor FFmpegMediaReader {
     private var decodedEnd = CMTime.zero
     private var lastVideoFrame: PlaybackVideoFrame?
 
+    /// `duration` replaces the demuxer's: a caller that has Media3's for this container (`FFmpegPlaybackSource`).
     static func open(input: any MediaByteInput, selection: FFmpegMediaSelection = .automatic,
-                     start: CMTime = .zero) async throws -> FFmpegMediaReader {
+                     start: CMTime = .zero, duration: CMTime? = nil) async throws -> FFmpegMediaReader {
         guard start.isNumeric, start.epoch == 0, start >= .zero else { throw FFmpegAudioReader.Failure.invalidSeek }
         let executor = BlockingReadExecutor()
         return try await withTaskCancellationHandler {
             let reader = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FFmpegMediaReader, any Error>) in
                 executor.queue.async {
-                    do { continuation.resume(returning: try FFmpegMediaReader(input: input, selection: selection, start: start, executor: executor)) }
+                    do { continuation.resume(returning: try FFmpegMediaReader(input: input, selection: selection, start: start,
+                                                                              duration: duration, executor: executor)) }
                     catch { input.cancel(); continuation.resume(throwing: error) }
                 }
             }
@@ -45,12 +47,13 @@ actor FFmpegMediaReader {
         } onCancel: { input.cancel() }
     }
 
-    private init(input: any MediaByteInput, selection: FFmpegMediaSelection, start: CMTime,
+    private init(input: any MediaByteInput, selection: FFmpegMediaSelection, start: CMTime, duration: CMTime?,
                  executor: BlockingReadExecutor) throws {
         self.input = input; self.executor = executor
         if start > .zero { input.prepareForSeek() }
         let demux = try FFmpegDemuxContext(url: nil, byteInput: input, mediaSelection: selection)
-        guard let metadata = demux.mediaMetadata else { throw Failure.invalidSelection }
+        guard var metadata = demux.mediaMetadata else { throw Failure.invalidSelection }
+        if let duration { metadata.duration = duration }
         self.metadata = metadata; self.demux = demux
         seekTarget = metadata.sourceSeekable ? start : .zero
         status = InputStatus(input: input, metadata: metadata)

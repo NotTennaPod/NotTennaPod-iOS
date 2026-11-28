@@ -12,7 +12,6 @@ import NotTennaPodCore
     private var animation: TranscriptScrollAnimation?
     private var update: ((CGFloat) -> Void)?
     private var start: CFTimeInterval = 0
-    var isRunning: Bool { link != nil }
     isolated deinit { link?.invalidate() }
 
     func run(_ animation: TranscriptScrollAnimation, update: @escaping (CGFloat) -> Void) {

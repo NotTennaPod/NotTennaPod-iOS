@@ -58,6 +58,12 @@ extension FeedLibraryStore {
         }
     }
 
+    /// The destructive identity of an episode's media now, for an action to capture before it runs (nil without media or
+    /// without the folder grant a local episode needs).
+    public func mediaDeletionTarget(episodeID: Int64) throws -> EpisodeMediaDeletionTarget? {
+        try database.transaction(write: false) { try loadMediaDeletionTarget(episodeID: episodeID) }
+    }
+
     /// Called while the library/search result owns a coherent read transaction.
     func loadMediaDeletionTarget(episodeID: Int64) throws -> EpisodeMediaDeletionTarget? {
         guard let episode = try loadEpisode(episodeID) else { return nil }

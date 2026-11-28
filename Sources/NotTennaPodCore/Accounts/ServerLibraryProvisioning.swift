@@ -50,26 +50,17 @@ public struct StoreServerLibraryProvisioning: ServerLibraryProvisioning {
     private let feedVault: @Sendable () -> any SynchronizationCredentialStore
 
     public init(feedVault: @escaping @Sendable () -> any SynchronizationCredentialStore = {
-        KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds")
+        KeychainSynchronizationCredentials.feeds
     }) {
         self.feedVault = feedVault
     }
 
     public func provision(_ location: LibraryLocation, _ provision: ServerLibraryProvision) async throws {
         try location.prepare()
-        let store = try FeedLibraryStore(url: location.database)
-        do {
-            if await !store.isServerLibrary {
-                try await store.initializeServerLibrary(ServerLibraryIdentity(
-                    libraryID: provision.libraryID, serverURL: provision.serverURL, serverID: provision.serverID,
-                    accountID: provision.accountID, namespace: provision.namespace, username: provision.username,
-                    installID: provision.installID, deviceMarker: provision.deviceMarker))
-            }
-            try await store.close()
-        } catch {
-            try? await store.close()
-            throw error
-        }
+        try FeedLibraryStore.initializeServerLibrary(at: location.database, ServerLibraryIdentity(
+            libraryID: provision.libraryID, serverURL: provision.serverURL, serverID: provision.serverID,
+            accountID: provision.accountID, namespace: provision.namespace, username: provision.username,
+            installID: provision.installID, deviceMarker: provision.deviceMarker))
     }
 
     public func installID(of location: LibraryLocation) throws -> String? {

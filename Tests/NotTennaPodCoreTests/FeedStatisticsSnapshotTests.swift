@@ -55,7 +55,7 @@ struct FeedStatisticsSnapshotTests {
                                 #expect(actual.release.next == .date(last.addingTimeInterval(86_400)))
                                 #expect(actual.release.scheduleKeys == ["release_schedule_daily"])
                             }
-                            if filtered { #expect(feed.filteredDisplayEpisodes(queuedIDs: []).isEmpty) }
+                            if filtered { #expect(FullReloadReference.filteredDisplayEpisodes(feed, queuedIDs: []).isEmpty) }
                         }
                     }
                 }

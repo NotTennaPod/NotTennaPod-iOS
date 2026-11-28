@@ -64,7 +64,7 @@ import XCTest
 
     func test01SectionsMatchTheOracleAndShuffle() {
         app.launch()
-        XCTAssertTrue(app.staticTexts["homeSectionTitle-QueueSection"].waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["homeSectionTitle-QueueSection"].waitUntilExists(timeout: 30), app.debugDescription)
         // Home may still be rendering its last sections when the first title appears.
         let visible = expected["visible_section_tags"] as? [String]
         let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in MainActor.assumeIsolated { self.titles() == visible } }, object: nil)
@@ -89,7 +89,7 @@ import XCTest
 
         // "more" opens the source destination.
         app.buttons["homeMore-SubscriptionsSection"].tap()
-        XCTAssertTrue(app.staticTexts["screenTitle"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["screenTitle"].waitUntilExists(timeout: 5))
         XCTAssertEqual(app.staticTexts["screenTitle"].label, "Subscriptions")
         app.terminate()
     }

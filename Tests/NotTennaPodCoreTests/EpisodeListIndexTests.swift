@@ -65,7 +65,7 @@ import Testing
         return specs
     }
 
-    @Test(arguments: Array(UInt64(1)...20))
+    @Test(arguments: TestSeeds.pick(Array(UInt64(1)...20), short: [1, 2, 3, 4, 5]))
     func randomChangesKeepEveryListEqualToItsFullRead(seed: UInt64) {
         var random = Random(state: seed)
         let feeds = Self.library(&random, feeds: 6, episodes: 60)

@@ -29,7 +29,7 @@ actor NativeIncrementalPCMDecoder: PCMDecoding {
     deinit { input.cancel() }
     func next() async throws -> NativePCMDecoder.Packet? {
         guard !cancelled else { throw CancellationError() }
-        guard !reading else { throw FFmpegPCMDecoder.Failure.concurrentRead }
+        guard !reading else { throw NativePCMDecoder.Failure.concurrentRead }
         reading = true
         defer { reading = false }
         do {

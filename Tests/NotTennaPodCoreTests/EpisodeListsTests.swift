@@ -3,7 +3,8 @@ import Testing
 @testable import NotTennaPodCore
 
 /// Episode list order and database effects against the independent oracle
-/// (written from the pinned source without reading this code).
+/// (written from the pinned source without reading this code), for the lists as the app shows them (an `EpisodeListIndex`
+/// per list over the screens' library) and for the frozen full read they are kept equal to (`FullReloadReference`).
 /// The fixture library comes from an Android-schema database through the database import.
 @Suite(.serialized) struct EpisodeListsTests {
     static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../..").standardized
@@ -30,31 +31,45 @@ import Testing
         let sort = (screen["by_sort"] as! [String: Any])[String(code)] as! [String: Any]
         return ((sort["first_page"] as? [Any] ?? []) + (sort["second_page"] as? [Any] ?? [])).compactMap { ($0 as? NSNumber)?.int64Value }
     }
-    private func ids(_ rows: [EpisodeListQueries.Row]) -> [Int64] { rows.map(\.episode.id) }
+    private func ids(_ rows: [FullReloadReference.Row]) -> [Int64] { rows.map(\.episode.id) }
+
+    /// A list as the screen opens it (`LibraryViewController.openIndexedList`): its index over the screens' library.
+    static func shipped(_ spec: EpisodeListSpec, _ mirror: LibraryScreenMirror) -> [Int64] {
+        let candidates = mirror.feeds.flatMap { feed in feed.episodes.map { (feed: feed, episode: $0) } }
+        return EpisodeListIndex(spec: spec, candidates: candidates, queued: mirror.queuedIDs).allIDs
+    }
 
     @Test func everyScreenAndSortMatchesTheSourceOrderIncludingTies() async throws {
         try await withLibrary { store in
             let snapshot = try await store.snapshot()
+            let mirror = LibraryScreenMirror(try await store.screenSnapshot())
             let feeds = snapshot.feeds, queued = Set(snapshot.queue.map(\.id))
             for code in [1, 2, 5, 6] {
                 let sort = try #require(EpisodeListSort(rawValue: code))
-                #expect(ids(EpisodeListQueries.inbox(feeds, sort: sort)) == order(screen("inbox"), code: code), "inbox \(code)")
-                #expect(ids(EpisodeListQueries.favorites(feeds, sort: sort)) == order(screen("favorites"), code: code), "favorites \(code)")
                 let filter = FeedEpisodeFilter()
                 let all = feeds.filter { $0.subscriptionState == .subscribed }.flatMap { feed in
                     feed.episodes.filter { filter.includes($0, queued: queued.contains($0.id)) }.map { (feed, $0) }
                 }
-                #expect(ids(EpisodeListQueries.episodes(all, filter: filter, sort: sort)) == order(screen("all_episodes"), code: code), "episodes \(code)")
+                for (label, inbox, favorites, episodes) in [
+                    ("shipped", Self.shipped(.inbox(sort), mirror), Self.shipped(.favorites(sort), mirror), Self.shipped(.episodes(AllEpisodesFilter(), sort), mirror)),
+                    ("reference", ids(FullReloadReference.inbox(feeds, sort: sort)), ids(FullReloadReference.favorites(feeds, sort: sort)),
+                     ids(FullReloadReference.episodes(all, filter: filter, sort: sort)))] {
+                    #expect(inbox == order(screen("inbox"), code: code), "\(label) inbox \(code)")
+                    #expect(favorites == order(screen("favorites"), code: code), "\(label) favorites \(code)")
+                    #expect(episodes == order(screen("all_episodes"), code: code), "\(label) episodes \(code)")
+                }
             }
             // History breaks equal completion times by FeedMedia id. The import keeps episode ids but not media
             // ids, and Android creates an item and its media together, so their orders agree in real data; the
             // fixture swaps them on purpose. Within the oracle's tie groups any order is accepted here.
-            let history = ids(EpisodeListQueries.history(feeds)), expectedHistory = order(screen("history"), code: 106)
+            let expectedHistory = order(screen("history"), code: 106)
             let ties = ((screen("history")["by_sort"] as! [String: Any])["106"] as! [String: Any])["ties"] as? [[String: Any]] ?? []
             let groups = ties.map { Set(($0["ids"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.int64Value }) }
-            #expect(history.count == expectedHistory.count)
-            for (a, e) in zip(history, expectedHistory) where a != e {
-                #expect(groups.contains { $0.contains(a) && $0.contains(e) }, "history \(history) vs \(expectedHistory)")
+            for (label, history) in [("shipped", Self.shipped(.history, mirror)), ("reference", ids(FullReloadReference.history(feeds)))] {
+                #expect(history.count == expectedHistory.count, "\(label) history")
+                for (a, e) in zip(history, expectedHistory) where a != e {
+                    #expect(groups.contains { $0.contains(a) && $0.contains(e) }, "\(label) history \(history) vs \(expectedHistory)")
+                }
             }
         }
     }
@@ -87,7 +102,8 @@ import Testing
                 if expectedState.playState == .new { expectedState.playState = .unplayed }
                 #expect(episode.userState == expectedState, "episode \(episode.id)")
             }
-            #expect(EpisodeListQueries.inbox(after.feeds, sort: .standard).isEmpty)
+            #expect(FullReloadReference.inbox(after.feeds, sort: .standard).isEmpty)
+            #expect(Self.shipped(.inbox(.standard), LibraryScreenMirror(try await store.screenSnapshot())).isEmpty, "the Inbox shows nothing")
         }
     }
 
@@ -105,7 +121,8 @@ import Testing
                 expectedState.lastPlayedHistoryMilliseconds = nil
                 #expect(episode.userState == expectedState, "episode \(episode.id)")
             }
-            #expect(EpisodeListQueries.history(after.feeds).isEmpty)
+            #expect(FullReloadReference.history(after.feeds).isEmpty)
+            #expect(Self.shipped(.history, LibraryScreenMirror(try await store.screenSnapshot())).isEmpty, "the history shows nothing")
             #expect(after.queue.map(\.id) == before.queue.map(\.id))
         }
     }

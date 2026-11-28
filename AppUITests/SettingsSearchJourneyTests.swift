@@ -25,7 +25,7 @@ import XCTest
         XCTAssertEqual(card.label, "Search…")
         card.tap()
         let field = app.textFields["settingsSearchField"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(field.waitUntilExists(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "the keyboard opens on the field")
         XCTAssertEqual(app.staticTexts["screenTitle"].label, "Settings")
         return field
@@ -70,7 +70,7 @@ import XCTest
         XCTAssertEqual(field.value as? String, "black", "Back returns to the search page with its query")
         XCTAssertEqual(result(0).label, "Full black")
         app.buttons["toolbarBack"].tap()
-        XCTAssertTrue(app.buttons["prefScreenInterface"].waitForExistence(timeout: 5), "then to Settings")
+        XCTAssertTrue(app.buttons["prefScreenInterface"].waitUntilExists(timeout: 5), "then to Settings")
         XCTAssertFalse(field.exists)
     }
 
@@ -92,7 +92,7 @@ import XCTest
         XCTAssertTrue(app.staticTexts["Podcast settings"].exists)
         capture("settings-search-speed-podcast-dialog")
         app.buttons["sourceMessageOK"].tapWhenSettled()
-        XCTAssertTrue(message.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(message.waitUntilGone(timeout: 5))
         XCTAssertTrue(global.exists, "the dialog leaves the results in place")
         global.tapWhenSettled()
         let row = app.buttons["prefPlaybackSpeedLauncher"]

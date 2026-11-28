@@ -19,7 +19,12 @@ struct MediaStreamingTimeoutTests {
         try #require(condition())
     }
 
-    @Test(arguments: [false, true], [false, true])
+    /// Android's timeout in real time, with the default configuration, on both routes that read it
+    /// (`PlaybackHTTPWaits.idleSeconds`): the processed path's relay and AVPlayer's progressive source, stalled before
+    /// the headers and mid-body (FULL); the short set stalls each route mid-body once. Other tests shorten the limit.
+    nonisolated static let stalls: [(Bool, Bool)] = TestSeeds.pick([(false, false), (false, true), (true, false), (true, true)],
+                                                                    short: [(false, true), (true, true)])
+    @Test(arguments: stalls)
     func stalledMediaFailsAfterEightSecondsAndReleasesItsRequest(relay: Bool, headersReceived: Bool) async throws {
         let bytes = try Data(contentsOf: fixture)
         let began = Mutex<ContinuousClock.Instant?>(nil)

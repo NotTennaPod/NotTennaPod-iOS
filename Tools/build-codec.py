@@ -24,25 +24,23 @@ def main():
     parser.add_argument("platform", choices=["macos", "simulator", "ios"])
     parser.add_argument("archive", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--profile", type=Path, help="Explicit bounded decoder configuration; omitted preserves the original audio experiment")
+    parser.add_argument("--profile", type=Path, required=True, help="The bounded decoder configuration (Tools/playback-codec-profile.json)")
     parser.add_argument("--dav1d-archive", type=Path, help="Verified dav1d source for an explicit libdav1d profile")
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    profile = None
-    if args.profile:
-        profile = json.loads(args.profile.read_text())
-        if set(profile) != {"name", "demuxers", "decoders", "parsers", "swscale", "rationale", "bitstreamFilters"}:
-            parser.error("Unexpected profile fields")
-        for key in ["demuxers", "decoders", "parsers", "bitstreamFilters"]:
-            if not isinstance(profile[key], list) or not profile[key] or any(
-                not isinstance(name, str) or not name.replace("_", "").isalnum() for name in profile[key]
-            ):
-                parser.error(f"Invalid {key}")
-        if not isinstance(profile["swscale"], bool):
-            parser.error("swscale must be a Boolean")
-    needs_dav1d = profile is not None and "libdav1d" in profile["decoders"]
+    profile = json.loads(args.profile.read_text())
+    if set(profile) != {"name", "demuxers", "decoders", "parsers", "swscale", "rationale", "bitstreamFilters"}:
+        parser.error("Unexpected profile fields")
+    for key in ["demuxers", "decoders", "parsers", "bitstreamFilters"]:
+        if not isinstance(profile[key], list) or not profile[key] or any(
+            not isinstance(name, str) or not name.replace("_", "").isalnum() for name in profile[key]
+        ):
+            parser.error(f"Invalid {key}")
+    if not isinstance(profile["swscale"], bool):
+        parser.error("swscale must be a Boolean")
+    needs_dav1d = "libdav1d" in profile["decoders"]
     if needs_dav1d != (args.dav1d_archive is not None):
         parser.error("A libdav1d profile requires exactly one --dav1d-archive")
     if args.dav1d_archive and hashlib.sha256(args.dav1d_archive.read_bytes()).hexdigest() != DAV1D_SHA256:
@@ -100,14 +98,13 @@ def main():
                  "--disable-doc", "--disable-debug", "--disable-shared", "--enable-static",
                  "--enable-pic", "--disable-network", "--disable-avdevice",
                  "--disable-avfilter", "--disable-gpl", "--disable-nonfree", "--disable-version3",
-                 "--enable-swscale" if profile and profile["swscale"] else "--disable-swscale", "--enable-swresample",
+                 "--enable-swscale" if profile["swscale"] else "--disable-swscale", "--enable-swresample",
                  "--enable-avformat", "--enable-avcodec", "--enable-avutil",
-                 "--enable-demuxer=" + ",".join(profile["demuxers"] if profile else ["ogg", "matroska"]),
-                 "--enable-decoder=" + ",".join(profile["decoders"] if profile else ["vorbis", "opus"]),
-                 "--enable-parser=" + ",".join(profile["parsers"] if profile else ["vorbis", "opus"]),
-                 "--enable-protocol=file", "--enable-zlib"]
-    if profile:
-        configure += ["--enable-bsf=" + ",".join(profile["bitstreamFilters"])]
+                 "--enable-demuxer=" + ",".join(profile["demuxers"]),
+                 "--enable-decoder=" + ",".join(profile["decoders"]),
+                 "--enable-parser=" + ",".join(profile["parsers"]),
+                 "--enable-protocol=file", "--enable-zlib",
+                 "--enable-bsf=" + ",".join(profile["bitstreamFilters"])]
     if needs_dav1d:
         configure += ["--enable-libdav1d", "--pkg-config-flags=--static"]
     metadata = {"version": VERSION, "archiveSHA256": SHA256, "platform": args.platform,
@@ -115,7 +112,7 @@ def main():
                 "compiler": capture(compiler, "--version"), "configure": configure,
                 "state": "pending", "jobs": args.jobs, "dependency": dependency,
                 "profile": profile,
-                "profileSHA256": hashlib.sha256(args.profile.read_bytes()).hexdigest() if args.profile else None,
+                "profileSHA256": hashlib.sha256(args.profile.read_bytes()).hexdigest(),
                 "buildScriptSHA256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
 
     def save():

@@ -40,14 +40,8 @@ public struct NextcloudAuthenticationClient: Sendable {
 
     public init(host: String, userAgent: String = HTTPUserAgent.unversioned,
                 transport: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport()) throws {
-        // Use the same host policy as the provider that will consume the result.
-        let explicitScheme = host.contains("://")
-        guard var parts = URLComponents(string: explicitScheme ? host : "https://" + host),
-              let name = parts.host, !name.isEmpty, ["http", "https"].contains(parts.scheme),
-              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              parts.port.map({ (1...65_535).contains($0) }) ?? true,
-              parts.rangeOfPort == nil || parts.port != nil else { throw SynchronizationError.invalidHost }
-        if !explicitScheme, parts.port == 80 { parts.scheme = "http" }
+        // The same host policy as the provider that will consume the result.
+        var parts = try SynchronizationHost.components(host)
         var prefix = parts.percentEncodedPath
         while prefix.hasSuffix("/") { prefix.removeLast() }
         parts.percentEncodedPath = prefix + "/index.php/login/v2"

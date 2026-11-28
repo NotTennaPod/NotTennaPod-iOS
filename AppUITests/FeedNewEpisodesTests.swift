@@ -7,12 +7,7 @@ final class FeedNewEpisodesTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18769/feed.xml?session=\(session)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18769/feed.xml?session=\(session)")
         XCTAssertTrue(app.buttons["feedSettings"].waitForExistence(timeout: 5))
         app.buttons["feedSettings"].tap()
         openChoice(app)
@@ -46,7 +41,7 @@ final class FeedNewEpisodesTests: XCTestCase {
         app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Action episode 2")).firstMatch.waitForExistence(timeout: 15))
         app.buttons["QueueFragment"].tap()
-        XCTAssertTrue(added.waitForExistence(timeout: 5))
+        XCTAssertTrue(added.waitUntilExists(timeout: 5))
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Action episode ")).count, 1)
     }
 
@@ -56,12 +51,7 @@ final class FeedNewEpisodesTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18769/feed.xml?session=\(session)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18769/feed.xml?session=\(session)")
         for (stage, raw) in [(1,3), (2,2), (3,1)] {
             app.buttons["navigationMore"].tap(); app.buttons["Settings"].tap(); app.buttons["prefScreenDownloads"].tap()
             app.buttons["prefNewEpisodesAction"].tap()

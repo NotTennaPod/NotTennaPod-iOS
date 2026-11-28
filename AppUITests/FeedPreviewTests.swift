@@ -85,7 +85,7 @@ final class FeedPreviewTests: XCTestCase {
         XCTAssertTrue(app.buttons["removeFavorite"].waitForExistence(timeout: 5)); app.buttons["removeFavorite"].tap()
         app.terminate(); app.launch(); app.buttons["SubscriptionFragment"].tap()
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 10)); app.buttons["subscriptionFeed-1"].tap()
-        XCTAssertTrue(app.buttons["feedInformation"].waitForExistence(timeout: 5)); XCTAssertFalse(app.buttons["subscribeFeed"].exists)
+        XCTAssertTrue(app.buttons["feedInformation"].waitUntilExists(timeout: 5)); XCTAssertFalse(app.buttons["subscribeFeed"].exists)
     }
     @MainActor private func requestCount(_ path: String) async throws -> Int {
         let (data, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18774/counts")!)

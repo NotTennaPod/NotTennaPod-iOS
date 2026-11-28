@@ -103,7 +103,7 @@ import Testing
         let consumer = Task { while try await producer.next() != nil {} }
         do { try await wait { producer.snapshot().waitingConsumer && input.snapshot().waitingReaders > 0 } }
         catch { await producer.cancel(); throw error }
-        await #expect(throws: FFmpegPacketProducer.Failure.concurrentRead) { try await producer.next() }
+        await #expect(throws: NativePCMDecoder.Failure.concurrentRead) { try await producer.next() }
         consumer.cancel()
         await #expect(throws: CancellationError.self) { try await consumer.value }
         await producer.cancel()
@@ -132,6 +132,25 @@ import Testing
         } catch { await producer.cancel(); throw error }
         await producer.cancel()
         #expect(producer.snapshot().exited && producer.snapshot().retained == 0)
+    }
+
+    /// The on-demand rule (`EncodedPacketLoader.swift`, "Load on demand, one read of the format's unit per waiting read"): the byte target is
+    /// reached, every loaded packet has been read, and the heard position is still zero, seconds behind them. The waiting
+    /// read is served instead of waiting for playback progress that cannot come.
+    @Test func aWaitingReaderIsServedPastTheByteBudget() async throws {
+        let url = try #require(Bundle.module.url(forResource: "long-opus", withExtension: "webm", subdirectory: "Fixtures/PacketProducer"))
+        let producer = try await FFmpegPacketProducer.open(url: url, targetBytes: 2 * 65_536)
+        do {
+            try await wait { producer.snapshot().waitingForBudget }
+            for _ in 0..<producer.snapshot().unread { _ = try await producer.next() }
+            try #require(producer.snapshot().unread == 0 && producer.snapshot().waitingForBudget)
+            let read = Task { try await producer.next() }
+            let watchdog = Task { try await Task.sleep(for: .seconds(5)); await producer.cancel() }
+            let packet = try? await read.value
+            watchdog.cancel()
+            #expect(packet != nil, "the waiting read was never served")
+        } catch { await producer.cancel(); throw error }
+        await producer.cancel()
     }
 
     @Test func sourceFailureWakesProducerWaitingForAllocationBudget() async throws {

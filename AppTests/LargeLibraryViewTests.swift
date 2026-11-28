@@ -14,18 +14,16 @@ import Testing
 struct LargeLibraryViewTests {
     struct Fixture { let root: URL; let summary: LargeAndroidLibrary.Summary; let store: FeedLibraryStore }
 
+    /// Its own copy of the run's restored 50,000-episode library (`LargeLibrarySeed`), closed as the app closes it
+    /// (readers first, then the store) before its files are removed, on success and on failure.
     private func withLibrary(_ body: @MainActor (Fixture) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("GapRobustView-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let backup = root.appendingPathComponent("Antennapod.db")
-        let summary = try LargeAndroidLibrary.write(to: backup)
-        let restored = try AndroidDatabaseRestore.read(backup, staging: root.appendingPathComponent("staging"))
-        let store = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
-        try await store.installRestoredLibrary(restored, carrying: try await store.restoreCarryOver())
+        let (store, summary) = try await LargeLibrarySeed.open(in: root)
         do { try await body(Fixture(root: root, summary: summary, store: store)) }
-        catch { try? await store.close(); throw error }
-        try await store.close()
+        catch { await store.closeReaders(); try? await store.close(); throw error }
+        await store.closeReaders(); try await store.close()
     }
 
     private func withController(_ fixture: Fixture, start: NavigationDestination,

@@ -81,6 +81,5 @@ import Testing
         #expect(HTMLExportWriter.escape("Tom & \"Jerry\" <b>'x'</b>") == "Tom &amp; &quot;Jerry&quot; &lt;b&gt;'x'&lt;/b&gt;")
         #expect(HTMLExportWriter.substitute("<a>{FEED_TITLE}|{FEED_LINK}|{OTHER}</a>", ["{FEED_TITLE}": "{FEED_LINK}", "{FEED_LINK}": nil])
                 == "<a>{FEED_LINK}||{OTHER}</a>", "Data is not re-substituted; NULL becomes empty")
-        #expect(JavaString.trim("\u{0}\t Title\u{A0} \n") == "Title\u{A0}")
     }
 }

@@ -58,9 +58,8 @@ import Testing
         })
         // Capture the existing shared-cache failure, then require local playback
         // through that same graph without touching the obstructing file.
-        await #expect(throws: (any Error).self) { try await owner.make(.remote(URL(string: "http://unused.invalid/audio")!, proxy: PodcastProxy())) }
-        let factory = try await owner.make(.local(url))
-        #expect(factory.providesSourceDuration)
+        await #expect(throws: (any Error).self) { try await owner.selected(URL(string: "http://unused.invalid/audio")!, proxy: PodcastProxy()) }
+        let factory = try await owner.selected(url)
         try FileManager.default.removeItem(at: url)
         try Data("Replacement after selection, before any decoder opens".utf8).write(to: url)
         let all = try expected(path)
@@ -78,9 +77,8 @@ import Testing
             // Lossless: exactly the file's audio from the shown position to the end.
             #expect(actual == Data(all.dropFirst(firstFrame * 2)) && output.closed)
         }
-        // Newly selecting the replaced (non-audio) file fails instead of playing.
-        let fresh = try await owner.make(.local(url))
-        await #expect(throws: (any Error).self) { try await fresh.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false)) }
+        // Newly selecting the replaced (non-audio) file does not play it.
+        await #expect(throws: (any Error).self) { try await owner.selected(url) }
     }
 
     @Test(arguments: files + ["Root/playback-30sec.mp3"])
@@ -103,7 +101,7 @@ import Testing
             })
             let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), resolveFactory: { _, selected in
                 #expect(selected == url)
-                return try await owner.make(.local(selected))
+                return try await owner.selected(selected)
             }, positionTicker: outputs.ticker, now: { 5000 })
             let player = PlaybackCoordinator(store: store, engine: engine, preferences: { _ in
                 var result = PlaybackPreferences(); result.end.smartMarkAsPlayedSeconds = 0; return result
@@ -162,8 +160,7 @@ import Testing
         let root = URL.temporaryDirectory.appendingPathComponent("selected-local-native-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let owner = PCMPlaybackFactory(cacheDirectory: root, makeTransport: { NativeSampleBufferTransport(muted: true) })
-        let factory = try await owner.make(.local(fixture(path)))
-        #expect(factory.providesSourceDuration)
+        let factory = try await owner.selected(fixture(path))
         for start: Int64 in [7000, 7500] {
             let session = try await factory.make(positionMilliseconds: start, parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))
             defer { session.close() }

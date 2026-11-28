@@ -24,13 +24,13 @@ final class ShownotesHitTypesTests: XCTestCase {
             // The player's notes load when the player first opens; wait for the text before holding it.
             XCTAssertTrue(notes.staticTexts["Selectableword"].waitForExistence(timeout: 10))
             notes.staticTexts["Selectableword"].press(forDuration: 1)
-            XCTAssertTrue(app.buttons["shownotesSelection-copy"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["shownotesSelection-copy"].waitUntilExists(timeout: 5))
         }
         let search = app.buttons["shownotesSelection-search"].firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5)); search.tap()
         let browser = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
         XCTAssertTrue(browser.wait(for: .runningForeground, timeout: 15))
-        let exactQuery = browser.textFields.matching(NSPredicate(format: "value == %@", "Selectableword")).firstMatch.waitForExistence(timeout: 15)
+        let exactQuery = browser.textFields.matching(NSPredicate(format: "value == %@", "Selectableword")).firstMatch.waitUntilExists(timeout: 15)
         XCTAssertTrue(exactQuery)
         app.activate()
         XCTAssertTrue(notes.staticTexts["Selectableword"].waitForExistence(timeout: 5))
@@ -72,7 +72,7 @@ final class ShownotesHitTypesTests: XCTestCase {
         XCTAssertTrue(notes.staticTexts["Selectableword"].waitForExistence(timeout: 10))
         notes.staticTexts["Selectableword"].press(forDuration: 1)
         let copy = app.buttons["shownotesSelection-copy"].firstMatch
-        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        XCTAssertTrue(copy.waitUntilExists(timeout: 5))
         let all = app.buttons["shownotesSelection-all"].firstMatch
         XCTAssertTrue(all.waitForExistence(timeout: 5)); all.tap()
         XCTAssertTrue(copy.waitForExistence(timeout: 5))
@@ -94,16 +94,12 @@ final class ShownotesHitTypesTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let field = app.textFields["rssAddress"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5)); field.tap()
-        field.typeTextSettled("http://127.0.0.1:18765/shownotes-hit-types.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/shownotes-hit-types.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         return app
     }
     @MainActor private func exercise(_ notes: XCUIElement, _ app: XCUIApplication, _ surface: String) {
-        XCTAssertTrue(notes.links["Text link"].waitForExistence(timeout: 10))
+        XCTAssertTrue(notes.links["Text link"].waitUntilExists(timeout: 10))
         XCTAssertFalse(app.staticTexts["SCRIPT RAN"].exists)
         for name in ["Linked image", "Plain image"] {
             let image = notes.images[name].firstMatch
@@ -126,7 +122,7 @@ final class ShownotesHitTypesTests: XCTestCase {
         let copy = app.buttons["shownotesLink-copy_url_label"]
         XCTAssertTrue(copy.waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["shownotesLinkTitle"].label, "https://example.invalid/text")
-        copy.tap(); XCTAssertTrue(copy.waitForNonExistence(timeout: 5))
+        copy.tap(); XCTAssertTrue(copy.waitUntilGone(timeout: 5))
         let text = notes.staticTexts["Selectableword"].firstMatch
         XCTAssertTrue(text.waitForExistence(timeout: 5)); text.press(forDuration: 1)
         let selectionCopy = app.buttons["shownotesSelection-copy"].firstMatch

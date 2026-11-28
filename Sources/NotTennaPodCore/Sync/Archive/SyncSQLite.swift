@@ -6,8 +6,10 @@ import SQLite3
 /// tables. WAL, `synchronous = FULL`, foreign keys off (these files have none).
 final class SyncSQLite {
     private var handle: OpaquePointer?
+#if NTP_TEST_SEAMS
     /// This connection's number for the work meter (its plans' identity).
     private let meterNumber = SQLWorkMeter.shared.connectionNumber()
+#endif
 
     init(url: URL, durable: Bool = true) throws {
         guard url.isFileURL, !url.path.contains("\0") else { throw FeedLibraryError.invalidLocation }
@@ -68,16 +70,6 @@ final class SyncSQLite {
 
     func execute(_ sql: String, _ values: [LibrarySQLValue] = []) throws { _ = try rows(sql, values) }
 
-    /// Pages the connection fetched since it opened (page-cache hits and misses), for the work meter.
-    private func pagesFetched(_ handle: OpaquePointer) -> Int64 {
-        var current: Int32 = 0, highest: Int32 = 0, total: Int64 = 0
-        for status in [SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS] {
-            sqlite3_db_status(handle, status, &current, &highest, 0)
-            total += Int64(current)
-        }
-        return total
-    }
-
     func rows(_ sql: String, _ values: [LibrarySQLValue] = []) throws -> [[LibrarySQLValue]] {
         var results: [[LibrarySQLValue]] = []
         try forEachRow(sql, values) { results.append($0) }
@@ -90,21 +82,25 @@ final class SyncSQLite {
         var statement: OpaquePointer?
         let preparation = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
         guard preparation == SQLITE_OK, let statement else { throw failure(preparation) }
+#if NTP_TEST_SEAMS
         let metering = SQLWorkMeter.shared.enabled
         // Explained before it is measured: the explanation's own reads are not the statement's.
         if metering, SQLWorkMeter.shared.recording {
             let name = sqlite3_db_filename(handle, "main").map { URL(fileURLWithPath: String(cString: $0)).lastPathComponent } ?? "memory"
             SQLWorkMeter.shared.explain(sql, handle: handle, connection: "sync #\(meterNumber) \(name)")
         }
-        let pagesBefore = metering ? pagesFetched(handle) : 0
+        let pagesBefore = metering ? LibrarySQLite.pagesFetched(handle) : 0
         let changesBefore = metering ? sqlite3_total_changes64(handle) : 0
         var rowsRead: Int64 = 0, bytesRead: Int64 = 0
+#endif
         defer {
+#if NTP_TEST_SEAMS
             if metering {
                 SQLWorkMeter.shared.add(sql: sql, steps: Int64(sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_VM_STEP, 0)),
-                                        pages: pagesFetched(handle) - pagesBefore, rows: rowsRead, bytes: bytesRead,
+                                        pages: LibrarySQLite.pagesFetched(handle) - pagesBefore, rows: rowsRead, bytes: bytesRead,
                                         written: sqlite3_total_changes64(handle) - changesBefore)
             }
+#endif
             sqlite3_finalize(statement)
         }
         guard sqlite3_bind_parameter_count(statement) == values.count else { throw FeedLibraryError.invalidMutation }
@@ -133,21 +129,27 @@ final class SyncSQLite {
             let status = sqlite3_step(statement)
             if status == SQLITE_DONE { return }
             guard status == SQLITE_ROW else { throw failure(status) }
+#if NTP_TEST_SEAMS
             rowsRead += 1
+#endif
             var row: [LibrarySQLValue] = []
             for index in 0..<sqlite3_column_count(statement) {
                 switch sqlite3_column_type(statement, index) {
                 case SQLITE_INTEGER: row.append(.integer(sqlite3_column_int64(statement, index)))
                 case SQLITE_BLOB:
                     let count = Int(sqlite3_column_bytes(statement, index))
+#if NTP_TEST_SEAMS
                     bytesRead += Int64(count)
+#endif
                     if count == 0 { row.append(.blob(Data())) }
                     else if let bytes = sqlite3_column_blob(statement, index) { row.append(.blob(Data(bytes: bytes, count: count))) }
                     else { throw FeedLibraryError.corruptRecord }
                 case SQLITE_TEXT:
                     guard let bytes = sqlite3_column_text(statement, index) else { throw FeedLibraryError.corruptRecord }
                     let count = Int(sqlite3_column_bytes(statement, index))
+#if NTP_TEST_SEAMS
                     bytesRead += Int64(count)
+#endif
                     row.append(.text(String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)))
                 case SQLITE_NULL: row.append(.null)
                 default: throw FeedLibraryError.corruptRecord

@@ -26,7 +26,11 @@ public struct QueueInteractionPreferences: Codable, Equatable, Sendable {
 }
 
 @MainActor public final class QueueInteractionPreferenceStore: JSONPreferenceStore<QueueInteractionPreferences> {
+    /// A saved-data identifier, never renamed.
+    public nonisolated static let fileName = "queue-interaction.json"
     public init(file: URL) throws { try super.init(file: file, defaultValue: .init()) }
+    /// The values saved in `file`, as the store reads them.
+    public nonisolated static func value(in file: URL) throws -> QueueInteractionPreferences? { try saved(in: file) }
     public func confirmLock(doNotShowAgain: Bool) throws {
         var next = value; next.locked = true; next.showLockWarning = !doNotShowAgain; try update(next)
     }

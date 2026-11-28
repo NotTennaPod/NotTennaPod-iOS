@@ -7,8 +7,11 @@ import Foundation
 /// transaction. What staging inserted into the base and the mappings is listed in `ntp_staging`, so a staging that
 /// never reached its unit (a crash, a stale shadow, a cancelled exchange) is taken out again, in bounded
 /// transactions, before anything is applied. The staged rows are hidden, so no local action can change them; a local
-/// change to a shown episode of the same podcast is the unit's switch to keep (`touchedRebase`). Only a feed staging
-/// writes into going away (a local removal) stops it: the shadow is then built again.
+/// change to a shown episode of the same podcast is the unit's switch to keep (`rebase`). A feed staging writes into
+/// gone, or a local change since the build that its switch defers for, stops it (`ServerApplyError.stale`): a refresh
+/// of a podcast it stages into, which shows its own row of an episode the unit would reveal (no read, the refresh's
+/// merge included, sees a staged row), a setting of that podcast, a removal. Such a unit is published as a whole when the
+/// budget allows, its staging taken out and the commit applied over the local rows, which then carry its identities.
 /// The content records a commit changes are staged too, and the shown rows only they change are shown ahead, each whole
 /// with the unit's image (stall fix (c), `ServerShadow.aheadRows`). Taking a staging out does not take such a row back:
 /// it shows content the same commit publishes when it applies (its rebuilt shadow finds the row already right).
@@ -19,8 +22,6 @@ struct ServerStagingCursor: Sendable, Equatable {
     var record: Int64 = 0
     var update: Int64 = 0
     var ahead: Int64 = 0
-    /// Showing rows ahead stopped (a local change since the build defers the unit): the rest are the switch's.
-    var aheadStopped = false
 }
 
 extension FeedLibraryStore {
@@ -35,10 +36,10 @@ extension FeedLibraryStore {
     /// One bounded staging transaction of `shadow`, from `cursor`: the hidden podcasts first, then their episodes,
     /// then the mappings and base records new to the library, then the content records the commit changes, then the
     /// shown rows only that content changes (stall fix (c)). Returns the rows it went through (0: all staged) and those it
-    /// showed. A feed it writes into gone (a local removal) makes the shadow stale (`ServerApplyError.stale`). Its own
-    /// rows are not local changes (`quietServerTouches`).
+    /// showed. A feed it writes into gone, or a local change since the build that its switch defers for, makes the shadow
+    /// stale (`ServerApplyError.stale`), nothing written. Its own rows are not local changes (`quietServerTouches`).
     func stageServerShadowBatch(_ shadow: ServerShadowBuild, seq: Int64, cursor: ServerStagingCursor) throws -> (rows: Int, shown: Int, cursor: ServerStagingCursor) {
-        guard serverContext != nil, let staging = shadow.staging else { return (0, 0, cursor) }
+        guard let staging = shadow.staging else { return (0, 0, cursor) }
         try ensureServerExchangeTables()
         try database.execute("ATTACH DATABASE ? AS shadow", [.text(shadow.url.path)])
         defer { try? database.execute("DETACH DATABASE shadow") }
@@ -50,6 +51,11 @@ extension FeedLibraryStore {
             guard try present.allSatisfy({ try database.scalar("SELECT count(*) FROM feeds WHERE id = ?", [.integer($0)]) == 1 }) else {
                 throw ServerApplyError.stale
             }
+            // The local changes since the build, read as the switch reads them: one its switch defers for (a refresh of a
+            // podcast it stages into can add a row of an episode it stages) stops the staging, which the whole
+            // publication takes out; the rows they touched are left to the switch, which re-projects them.
+            let touched: Set<Int64>
+            do { touched = try rebase(shadow.revisions, stagedWork: 0, workLimit: nil).rows } catch ServerApplyError.deferred { throw ServerApplyError.stale }
             return try quietServerTouches { () throws -> Int in
             if !next.feeds, !staging.created.isEmpty {
                 next.feeds = true
@@ -130,21 +136,14 @@ extension FeedLibraryStore {
             }
             // The shown rows only the commit's content changes (stall fix (c)), each whole, its image the unit's: the base
             // holds that content now. A row a local change touched since the build is left to the switch, which
-            // re-projects it (`rebase`); a local change that defers the unit stops them (the switch then defers too, and
-            // at the pause the unit is published as a whole over them).
-            guard !next.aheadStopped, staging.ahead > 0 else { return 0 }
+            // re-projects it (`rebase`); a local change that defers the unit has stopped the staging above (the switch
+            // then defers too, and at the pause the unit is published as a whole over the rows already shown).
+            guard staging.ahead > 0 else { return 0 }
             // Measured as rows shown ahead (the label is read when the transaction commits).
             database.transactionKind = ServerTransactionKind.shownAhead
             let ahead = try database.rows("SELECT id FROM shadow.episodes WHERE stage = 2 AND id > ? ORDER BY id LIMIT ?",
                                           [.integer(next.ahead), .integer(Int64(Self.stagingEpisodes))]).compactMap { $0[0].integer }
             guard let last = ahead.last else { return 0 }
-            let touched: Set<Int64>
-            do {
-                touched = try rebase(shadow.revisions, stagedWork: 0, workLimit: nil).rows
-            } catch ServerApplyError.deferred {
-                next.aheadStopped = true
-                return 0
-            }
             let shows = ContractJSON.array(ahead.filter { !touched.contains($0) }.map(ContractJSON.integer)).canonicalText
             try database.execute("UPDATE episodes SET pubdate = s.pubdate, record = s.record FROM shadow.episodes s WHERE s.id IN (SELECT value FROM json_each(?)) AND episodes.id = s.id AND episodes.feed_id = s.feed_id AND (episodes.pubdate IS NOT s.pubdate OR episodes.record IS NOT s.record)",
                                  [.text(shows)])
@@ -159,7 +158,6 @@ extension FeedLibraryStore {
 
     /// Whether a staging that never reached its unit is left to take out.
     func hasServerStaging() throws -> Bool {
-        guard serverContext != nil else { return false }
         try ensureServerExchangeTables()
         return try database.scalar("SELECT (SELECT count(*) FROM ntp_staging) + (SELECT count(*) FROM ntp_hidden_episodes) + (SELECT count(*) FROM ntp_hidden_feeds WHERE state = 'staging')") > 0
     }
@@ -204,7 +202,6 @@ extension FeedLibraryStore {
     }
 
     private func discardServerStagingBatchLabelled() throws -> Bool {
-        guard serverContext != nil else { return false }
         try ensureServerExchangeTables()
         return try database.transaction(durable: false) { () throws -> Bool in
             // Rows nobody ever saw: taking them out is not a local change.
@@ -264,9 +261,6 @@ extension ServerSyncEngine {
             // Each batch's rows are told as soon as it commits (a long catch-up shows its progress, PROTOCOL §6.8); the
             // scheduler paces what the screens read.
             await publishChanges(&report)
-            if step.cursor.aheadStopped, !cursor.aheadStopped {
-                log("apply", "commit \(seq): a local change since its build defers it; its remaining content is shown by its unit")
-            }
             if step.rows == 0 { break }
             batches += 1
             report.stagingBatches += 1

@@ -47,6 +47,32 @@ struct ParityQuadraticTests {
         }
     }
 
+    /// After an external DTD, Expat skips undeclared entities, and the reader collects their names for the decoder. The
+    /// collection reads each byte once however the references are made (a run of '&', a name as long as the document, a
+    /// million different names), asks for cancellation, and gives Expat's result (the server's
+    /// TestQuadraticSkippedEntities).
+    @Test func skippedEntitiesAreLinear() throws {
+        let prolog = "<?xml version=\"1.0\"?><!DOCTYPE rss SYSTEM \"x.dtd\"><rss version=\"2.0\"><channel><title>A"
+        let names = (0..<(1 << 20)).map { "&n\($0);" }.joined()
+        for (name, title, ok) in [("run of ampersands", String(repeating: "&", count: 2 << 20) + ";", false),
+                                  ("long name", "&" + String(repeating: "a", count: 4 << 20) + ";", true),
+                                  ("long name, no end", "&" + String(repeating: "a", count: 4 << 20), false),
+                                  ("many names", names, true),
+                                  ("names in a long run", String(repeating: "&a&b;", count: 1 << 20), false)] {
+            let doc = prolog + title + "B</title></channel></rss>"
+            Self.within(.seconds(30), name) {
+                if ok {
+                    #expect((try? Parse.parse(doc))?.title == "AB", "\(name)")
+                } else {
+                    #expect(Parse.isParserException { _ = try Parse.parse(doc) }, "\(name)")
+                }
+            }
+            #expect(throws: CancellationError.self, "\(name)") {
+                try ParitySAX.expandDocument(Array(doc.utf8), cancellation: ParityCancellation { true })
+            }
+        }
+    }
+
     /// Stray '&'s in a document that declares an entity each looked for the next ';' to the end of the document
     /// (2 MB took the server 53 s) and never asked for cancellation: the scan is linear and stoppable; the result is
     /// the same parser exception, and uses among them still expand.
@@ -227,7 +253,7 @@ struct ParityQuadraticTests {
         // A declared name among the runs is still found, and expands.
         let use = doc + "&&" + String(repeating: "n", count: w / 2) + ";" + String(repeating: run, count: runs - 1)
             + "</description></channel></rss>"
-        let out = try ParitySAX.expandDocument(Array(use.utf8), cancellation: ParityCancellation { false })
+        let out = try ParitySAX.expandDocument(Array(use.utf8), cancellation: ParityCancellation { false }).document
         #expect(String(decoding: out, as: UTF8.self).contains("<description>&v"))
     }
 

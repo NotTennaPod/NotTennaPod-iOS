@@ -11,10 +11,10 @@ import Testing
 /// it applies each scenario step to the Android file the way Android 3.12.1 writes it (cited per
 /// step) and compares both files under Android's read semantics (`normalize.py`).
 ///
-/// The iOS side uses the app's own paths: `AndroidDatabaseRestore.read` + `installRestoredLibrary`
-/// + Keychain credential save + restore journal (AppDelegate.importDatabase / applyRestoreJournal),
-/// each edit through the store call its control makes, and `AndroidDatabaseBackup.data` (the manual
-/// and automatic export payload).
+/// The iOS side uses the app's own paths: Database import (`DatabaseImportAttempt.stage` and `commit`, which
+/// `AppDelegate.importDatabase` runs), the reopened library with its pending speed journal applied
+/// (`AppDelegate.applyRestoreJournal`), each edit through the store call its control makes, and the export the manual
+/// export and the automatic backup make (`LibraryExport.collect` + `LibraryExportSource.databaseData()`).
 @MainActor @Suite(.serialized) struct AndroidBackupRoundTripOracleTests {
     static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .appendingPathComponent("../..").standardized
@@ -49,26 +49,33 @@ import Testing
         return directory
     }
 
-    /// AppDelegate.importDatabase (staging, install, credentials) then applyRestoreJournal.
+    /// Database import into the empty library at `directory` (AppDelegate.importDatabase: the attempt is journaled, the backup
+    /// staged into a complete library with its credentials in the vault, then committed in place of the live one), then the
+    /// next graph start: the library reopened and its pending per-feed speeds applied (AppDelegate.applyRestoreJournal).
     func restore(_ backup: URL, in directory: URL) async throws -> Library {
-        let restored = try AndroidDatabaseRestore.read(backup, staging: directory.appendingPathComponent("staging", isDirectory: true))
-        let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
-        let authentication = FeedAuthentication(store: store, vault: OracleVault())
-        try await store.installRestoredLibrary(restored, carrying: try await store.restoreCarryOver())
-        for (feedID, value) in restored.credentials.sorted(by: { $0.key < $1.key }) { try await authentication.save(value, feedID: feedID) }
+        let database = directory.appendingPathComponent("library.sqlite")
+        let live = try FeedLibraryStore(url: database)
+        let vault = OracleVault()
+        let attempt = try DatabaseImportAttempt(root: directory, folder: directory, live: database,
+                                                liveIdentity: try #require(live.identityAtOpen?.identity), vault: vault,
+                                                notices: PendingNotices(root: directory))
+        try await attempt.stage(backup: backup, live: live)
+        try await live.close()
+        try await attempt.commit(target: database, replacedFolders: [])
+        await attempt.finish()
+        let store = try FeedLibraryStore(url: database)
         let speeds = try PlaybackSpeedPreferenceStore(file: directory.appendingPathComponent("speed.json"))
         let journal = try #require(try await store.pendingRestoreJournal())
         try speeds.restore(feeds: journal.feedSpeeds, silence: journal.feedSilence)
         try await store.clearRestoreJournal()
-        return Library(store: store, authentication: authentication, speeds: speeds, directory: directory)
+        return Library(store: store, authentication: FeedAuthentication(store: store, vault: vault), speeds: speeds, directory: directory)
     }
 
-    /// The Database export payload (LibraryViewController.databaseExportFlow, AutomaticDatabaseExport).
+    /// The Database export payload the manual export and the automatic backup write, with this library's speeds and the
+    /// credentials its feeds name.
     func export(_ library: Library) async throws -> URL {
-        let authentication = library.authentication
-        let data = try await AndroidDatabaseBackup.data(library: library.store, speeds: library.speeds.value) {
-            try await authentication.credentials(feedID: $0)
-        }
+        let data = try await DatabaseExportPayload.data(library.store, root: library.directory, speeds: library.speeds.value,
+                                                        vault: library.authentication.credentialStore)
         let url = library.directory.appendingPathComponent("AntennaPodBackup.db")
         try data.write(to: url)
         return url
@@ -222,6 +229,41 @@ import Testing
         #expect(result.output.contains("EQUAL"))
     }
 
+    /// Values Android never writes (`older-versions/v3110000-edges.db`, with one reason-22 download-log row added in a copy)
+    /// come back from iOS with exactly these differences, each where Android itself throws or holds a value it cannot write:
+    /// the download-log row with reason 99 is left out (the list is compared by position, so its neighbour moves up), a NULL
+    /// speed reads as the global speed, a tag string that reads as no tags at all comes back as the top level, unknown volume
+    /// adaption, state and sort codes and a funding string Android throws on come back as their defaults, and an unreadable
+    /// transcript type goes. Every other field of every feed, item, media row, chapter, queue row and log row is compared.
+    @Test func edgeValuesComeBackWithOnlyTheirDocumentedDifferences() async throws {
+        let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
+        let android = try AndroidDatabaseRestoreTests.edgesWithReason22(in: directory)
+        let library = try await restore(android, in: directory)
+        let exported = try await export(library)
+        try await library.store.close()
+        let result = try oracle(android: android, ios: exported, scenario: nil)
+        let differences = result.output.split(separator: "\n").map(String.init).filter { $0.hasPrefix("DIFF ") }
+        #expect(differences == Self.edgeDifferences, "\(result.output)")
+    }
+
+    static let edgeDifferences = [
+        #"DIFF /download_log[1]/feedfile: android=1 ios="<absent>""#,
+        #"DIFF /download_log[1]/feedfile_type: android=0 ios=2"#,
+        #"DIFF /download_log[1]/reason: android={"invalid": 99} ios=0"#,
+        #"DIFF /download_log[1]/successful: android=false ios=true"#,
+        #"DIFF /download_log[1]/target/feed: android=1 ios="<absent>""#,
+        #"DIFF /download_log[1]/target/item: android="<absent>" ios=3"#,
+        #"DIFF /download_log[2]: android={"feedfile_type": 2, "reason": 0, "successful": true, "completion_date": 5, "reason_detailed": null, "title": null, "target": {"item": 3}} ios="<absent>""#,
+        #"DIFF /feeds/1/preferences/feed_playback_speed: android=0.0 ios=-1.0"#,
+        ##"DIFF /feeds/1/preferences/tags: android=[] ios=["#root"]"##,
+        #"DIFF /feeds/1/preferences/volume_adaption: android={"invalid": 9} ios="OFF""#,
+        #"DIFF /feeds/1/sort_order: android={"invalid": "101"} ios=null"#,
+        #"DIFF /feeds/1/state: android={"invalid": 7} ios="SUBSCRIBED""#,
+        #"DIFF /feeds/2/funding: android={"invalid": "https://x\u001e\u001f"} ios=[["https://x", ""]]"#,
+        #"DIFF /feeds/2/sort_order: android={"invalid": "abc"} ios=null"#,
+        #"DIFF /items/1/transcript: android={"url": "https://e.test/t.txt", "type": "text/plain"} ios=null"#,
+    ]
+
     /// Restore -> a person's edits on iOS -> export: Android gets exactly the state its own writers
     /// would have produced for the same actions (played/new flags, positions, favorites, queue order,
     /// feed settings, speed and silence, credentials, tags, download, statistics and history,
@@ -265,7 +307,8 @@ import Testing
         #expect(NSDictionary(dictionary: live) == NSDictionary(dictionary: recorded), "regenerate counter-expected.json")
     }
 
-    /// Restore the Android library, then after every action: the iOS counters equal Android's for the
+    /// Restore the Android library, then after every action of the recorded counter scenario: the counters the screens
+    /// show (the screens' model opened on the library, as the drawer and the Inbox badge read it) equal Android's for the
     /// same state, and Android reading the iOS export would count the same.
     @Test func countersMatchAndroidAfterEveryAction() async throws {
         let directory = try shared.temp(); defer { try? FileManager.default.removeItem(at: directory) }
@@ -276,23 +319,33 @@ import Testing
         for (index, oracle) in expected.enumerated() {
             if index > 0 { try await shared.perform(scenario.steps[index - 1], on: library) }
             let stage = index == 0 ? "restored" : "after \(scenario.steps[index - 1].action)"
-            let snapshot = try await library.store.snapshot()
+            let screens = LibraryScreenMirror(try await library.store.screenSnapshot())
             let entry = try shared.need(oracle["subscriptions_entry"] as? [String: Int])
             let perFeed = try shared.need(oracle["feed_counters"] as? [String: [String: Int]])
             for (name, setting) in Self.settings {
-                let counters = NavigationCounters(feeds: snapshot.feeds, queueLength: snapshot.queue.count, counter: setting)
+                var preferences = SubscriptionDisplayPreferences(); preferences.feedCounter = setting.stored
+                let shown = screens.subscriptionList(preferences: preferences, state: .subscribed, globalAutoDownload: false,
+                                                     latest: FeedLatestDates())
+                let counters = NavigationCounters(queueLength: screens.queue.count, inbox: screens.inboxCount, feedCounters: shown.counters)
                 #expect(counters.inbox == oracle["inbox"] as? Int, "\(stage): Inbox row and badge")
                 #expect(counters.queue == oracle["queue"] as? Int, "\(stage): Queue row")
                 #expect(counters.subscriptions == entry[name], "\(stage): Subscriptions row, \(name)")
                 let feeds = Dictionary(uniqueKeysWithValues: (perFeed[name] ?? [:]).map { (Int64($0.key)!, $0.value) })
-                #expect(SubscriptionListQueries.counters(snapshot.feeds, setting) == feeds, "\(stage): feed counters, \(name)")
+                #expect(shown.counters == feeds, "\(stage): feed counters, \(name)")
             }
-            // Android reading the exported library shows the same numbers.
+            // Android reading the exported library shows the same numbers, except that the export holds no download
+            // (iOS files never exist on Android: `AndroidDatabaseBackup` writes every media not downloaded), so its
+            // downloaded counters are Android's for no download.
             let exported = try await shared.export(library)
             let readBack = try shared.python("navigation_counters.py", [exported.path])
             #expect(readBack.status == 0, "\(readBack.output)")
             var android = try states(try json(Data(readBack.output.utf8)))[0]; android["after"] = nil
             var recorded = oracle; recorded["after"] = nil
+            let downloaded = ["SHOW_DOWNLOADED", "SHOW_DOWNLOADED_UNPLAYED"]
+            var counters = try shared.need(recorded["feed_counters"] as? [String: Any])
+            var sums = try shared.need(recorded["subscriptions_entry"] as? [String: Any])
+            for name in downloaded { counters[name] = [String: Int](); sums[name] = 0 }
+            recorded["feed_counters"] = counters; recorded["subscriptions_entry"] = sums
             #expect(NSDictionary(dictionary: android) == NSDictionary(dictionary: recorded), "\(stage): Android counts of the iOS export")
             try FileManager.default.removeItem(at: exported)
         }

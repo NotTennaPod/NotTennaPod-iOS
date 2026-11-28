@@ -314,11 +314,12 @@ public struct ServerFeedMerge: Sendable, Equatable {
 }
 
 extension FeedLibraryStore {
-    /// Completes one podcast merge a feed's pending discovery work deferred (`ServerDeferredMerges`, in steps): the
-    /// merged podcast is projected again in a unit of its own. Nil when it still waits or is done.
-    func completeDeferredServerMerge(podcast: String, feedID: Int64? = nil, classified: ServerMergeRows? = nil,
+    /// Completes one podcast merge a feed's pending discovery work deferred (`ServerDeferredMerges.step`): the merged
+    /// podcast is projected again in a unit of its own, with the classification read off the store. Nil when it still
+    /// waits, is done, or changed since its classification.
+    func completeDeferredServerMerge(podcast: String, feedID: Int64, classified: ServerMergeRows,
                                      history: ServerHistoryOracle?, now: Int64) throws -> ServerUnitResult? {
-        guard let context = serverContext else { return nil }
+        let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         let clock = ContinuousClock(), started = clock.now
         var completed = false
@@ -326,11 +327,9 @@ extension FeedLibraryStore {
             var result = ServerUnitResult(seq: try serverExchangeState().cursor?.seq ?? 0)
             let projector = try unitProjector(context: context, now: now)
             projector.history = history
-            if let classified, let feedID {
-                // The classification read off the store holds only while nothing changed since.
-                guard try ServerMergeRows.token(database, feedID: feedID) == classified.token else { return result }
-                projector.precomputedMerges[feedID] = classified
-            }
+            // The classification read off the store holds only while nothing changed since.
+            guard try ServerMergeRows.token(database, feedID: feedID) == classified.token else { return result }
+            projector.precomputedMerges[feedID] = classified
             guard let feed = try projector.feed(ofPodcast: podcast), try !projector.mergeWaits(podcast: podcast, feedID: feed) else { return result }
             var scope = ServerProjectionScope()
             scope.podcasts[podcast] = [.subscription]
@@ -347,21 +346,8 @@ extension FeedLibraryStore {
         return result
     }
 
-    /// Every deferred merge that no longer waits, one unit each (a small library, tests): the engine runs
-    /// `ServerDeferredMerges` steps instead.
-    @discardableResult
-    func completeDeferredServerMerges(history: ServerHistoryOracle?, now: Int64) throws -> [ServerUnitResult] {
-        guard serverContext != nil else { return [] }
-        var results: [ServerUnitResult] = []
-        for candidate in try database.transaction(write: false, { try ServerDeferredMerges.candidates(database) }) {
-            if let result = try completeDeferredServerMerge(podcast: candidate.podcast, history: history, now: now) { results.append(result) }
-        }
-        return results
-    }
-
     /// The podcast merges whose per-feed speed and skip silence are still to carry, oldest first.
     public func serverFeedMerges() throws -> [ServerFeedMerge] {
-        guard serverContext != nil else { return [] }
         return try database.rows("SELECT source_feed, survivor_feed FROM ntp_feed_merges ORDER BY rowid").compactMap { row in
             guard let source = row[0].integer, let survivor = row[1].integer else { return nil }
             return ServerFeedMerge(source: source, survivor: survivor)
@@ -371,7 +357,6 @@ extension FeedLibraryStore {
     /// Called once the copy is saved: a crash before it redoes the (idempotent) copy. A pair that moved on to another
     /// survivor meanwhile stays.
     public func finishServerFeedMerge(_ merge: ServerFeedMerge) throws {
-        guard serverContext != nil else { return }
         try database.transaction {
             try database.execute("DELETE FROM ntp_feed_merges WHERE source_feed = ? AND survivor_feed = ?", [.integer(merge.source), .integer(merge.survivor)])
         }

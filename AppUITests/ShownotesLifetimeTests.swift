@@ -1,17 +1,13 @@
 import XCTest
 
 final class ShownotesLifetimeTests: XCTestCase {
-    @MainActor func testForegroundRetainsScrollAndCollapseResetsNotesAndMenu() {
+    @MainActor func testForegroundRetainsScrollAndCollapseResetsNotesAndMenu() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18765/shownotes-lifetime.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/shownotes-lifetime.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         app.buttons["episodeSecondaryAction"].tap()
         let play = app.buttons["episodePrimaryAction"]
@@ -24,9 +20,8 @@ final class ShownotesLifetimeTests: XCTestCase {
         XCTAssertTrue(top.waitForExistence(timeout: 10)); XCTAssertTrue(top.isHittable)
         let initialY = top.frame.minY
         notes.swipeUp(velocity: .slow)
-        let visible = notes.staticTexts.allElementsBoundByIndex.filter { $0.label.hasPrefix("Paragraph ") && $0.isHittable && notes.frame.insetBy(dx: 0, dy: 40).contains($0.frame) }
-        XCTAssertFalse(visible.isEmpty)
-        let anchor = visible[visible.count / 2], label = anchor.label, beforeY = anchor.frame.minY
+        let anchor = try XCTUnwrap(notes.middleVisible(.staticText, prefix: "Paragraph ", inside: notes.frame.insetBy(dx: 0, dy: 40)))
+        let label = anchor.label, beforeY = anchor.frame.minY
         XCTAssertFalse(top.isHittable)
         let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
         settings.launch(); XCTAssertTrue(settings.wait(for: .runningForeground, timeout: 5))
@@ -58,27 +53,20 @@ final class ShownotesLifetimeTests: XCTestCase {
         XCTAssertFalse(app.buttons["shownotesSelection-copy"].exists)
         XCTAssertEqual(app.buttons["playerPlay"].label, "Play")
     }
-    @MainActor func testNestedEpisodeNavigationRetainsReadingPositionAndReopenStartsFresh() {
+    @MainActor func testNestedEpisodeNavigationRetainsReadingPositionAndReopenStartsFresh() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18765/shownotes-lifetime.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/shownotes-lifetime.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         let notes = app.webViews["episodeShownotes"], top = notes.staticTexts["Selectableword"]
         XCTAssertTrue(top.waitForExistence(timeout: 10)); XCTAssertTrue(top.isHittable)
         let initialY = top.frame.minY
         notes.swipeUp(velocity: .slow)
-        let visible = notes.staticTexts.allElementsBoundByIndex.filter {
-            $0.label.hasPrefix("Paragraph ") && $0.isHittable && notes.frame.insetBy(dx: 0, dy: 30).contains($0.frame)
-        }
-        XCTAssertFalse(visible.isEmpty)
-        let anchor = visible[visible.count / 2], label = anchor.label, beforeY = anchor.frame.minY
+        let anchor = try XCTUnwrap(notes.middleVisible(.staticText, prefix: "Paragraph ", inside: notes.frame.insetBy(dx: 0, dy: 30)))
+        let label = anchor.label, beforeY = anchor.frame.minY
         XCTAssertFalse(top.isHittable)
         app.buttons["episodePodcast"].tap()
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
@@ -103,7 +91,7 @@ final class ShownotesLifetimeTests: XCTestCase {
     // System text services (Speak Selection) are not used here: turning them on
     // needs a Settings change that a fresh Simulator cannot reliably make or undo.
     // Their overflow integration is a view test; real Speak is a hardware check.
-    @MainActor func testSharingRetainsScrolledPausedPlayer() {
+    @MainActor func testSharingRetainsScrolledPausedPlayer() throws {
         continueAfterFailure = false
 
         let app = XCUIApplication()
@@ -111,11 +99,7 @@ final class ShownotesLifetimeTests: XCTestCase {
         app.launch()
         addTeardownBlock { @MainActor in app.terminate() }
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18765/shownotes-modal.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/shownotes-modal.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         app.buttons["episodeSecondaryAction"].tap()
         let play = app.buttons["episodePrimaryAction"]
@@ -126,19 +110,15 @@ final class ShownotesLifetimeTests: XCTestCase {
         mini.tap(); app.buttons["miniPlayerOpen"].tap(); app.buttons["playerShownotes"].tap()
         let notes = app.webViews["playerShownotesContent"]
         XCTAssertTrue(notes.staticTexts["Selectableword"].waitForExistence(timeout: 10))
-        @MainActor func visible(_ links: Bool) -> XCUIElement {
-            let viewport = notes.frame.insetBy(dx: 0, dy: 50)
-            let candidates = (links ? notes.links : notes.staticTexts)
-                .matching(NSPredicate(format: "label BEGINSWITH %@", links ? "Link " : "Paragraph "))
-                .allElementsBoundByIndex.filter { viewport.contains($0.frame) && $0.isHittable }
-            XCTAssertFalse(candidates.isEmpty)
-            return candidates[candidates.count / 2]
+        @MainActor func visible(_ links: Bool) throws -> XCUIElement {
+            try XCTUnwrap(notes.middleVisible(links ? .link : .staticText, prefix: links ? "Link " : "Paragraph ",
+                                              inside: notes.frame.insetBy(dx: 0, dy: 50)))
         }
         for action in ["URL Share", "Text Share"] {
             notes.swipeUp(velocity: .slow)
-            let anchor = visible(false), anchorLabel = anchor.label, beforeY = anchor.frame.minY
+            let anchor = try visible(false), anchorLabel = anchor.label, beforeY = anchor.frame.minY
             if action == "URL Share" {
-                visible(true).press(forDuration: 1)
+                try visible(true).press(forDuration: 1)
                 let share = app.buttons["shownotesLink-share_url_label"]
                 XCTAssertTrue(share.waitForExistence(timeout: 5)); share.tap()
             } else {

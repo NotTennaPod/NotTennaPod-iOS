@@ -7,7 +7,7 @@ import Testing
 /// "Keep using this library" at logout (PROTOCOL §15.4): the Keep transaction on a device with a standalone
 /// library and a server library, uninterrupted, crashed and failed after every step, recovered (also under another
 /// application root), twice in a row, and opened before publication.
-@MainActor @Suite(.serialized) struct LibraryKeepTests {
+@MainActor @Suite(.serialized, StepMatrixCleanup()) struct LibraryKeepTests {
     nonisolated static let now = Date(timeIntervalSince1970: 1_780_000_000)
     nonisolated static let source = "11111111-2222-4333-8444-555555555555"
 
@@ -48,9 +48,12 @@ import Testing
         var speeds = PlaybackSpeedPreferences()
         speeds.global = 1.25; speeds.feeds[ownFeed.id] = 1.5; speeds.currentEpisodeID = ownEpisodes[0]; speeds.temporary = 1.5
         try JSONEncoder().encode(speeds).write(to: root.appendingPathComponent("playback-speed-preferences.json"))
-        try JSONEncoder().encode(ShownotesPosition(episodeID: ownEpisodes[0], offset: 42)).write(to: root.appendingPathComponent("shownotes-scroll.json"))
-        var download = DownloadPreferences(); download.newEpisodesAction = .queue; download.enqueueLocation = .back; download.allowMobile = true
-        try JSONEncoder().encode(download).write(to: root.appendingPathComponent("download-preferences.json"))
+        try JSONEncoder().encode(ShownotesScrollStore.Position(episodeID: ownEpisodes[0], offset: 42)).write(to: root.appendingPathComponent("shownotes-scroll.json"))
+        var download = DownloadPreferences(); download.newEpisodesAction = .queue; download.enqueueLocation = .back
+        // The file's own `allowMobile` key, a device value Keep leaves as it is.
+        var downloadFile = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(download)) as? [String: Any])
+        downloadFile["allowMobile"] = true
+        try JSONSerialization.data(withJSONObject: downloadFile).write(to: root.appendingPathComponent("download-preferences.json"))
         try JSONEncoder().encode(QueueInteractionPreferences(keepSorted: false, keepSortedOrderName: "DATE_OLD_NEW"))
             .write(to: root.appendingPathComponent("queue-interaction.json"))
 
@@ -283,8 +286,10 @@ import Testing
         // The root settings: S's library-owned values replace the old ones; device values stay.
         let speeds = try JSONDecoder().decode(PlaybackSpeedPreferences.self, from: Data(contentsOf: device.root.appendingPathComponent("playback-speed-preferences.json")))
         #expect(speeds.global == 1.25 && speeds.feeds.values.sorted() == [2.0] && speeds.temporary == 2.0)
-        let download = try JSONDecoder().decode(DownloadPreferences.self, from: Data(contentsOf: device.root.appendingPathComponent("download-preferences.json")))
-        #expect(download.enqueueLocation == .front && download.allowMobile == true)
+        let downloadData = try Data(contentsOf: device.root.appendingPathComponent("download-preferences.json"))
+        let download = try JSONDecoder().decode(DownloadPreferences.self, from: downloadData)
+        let downloadFile = try #require(try JSONSerialization.jsonObject(with: downloadData) as? [String: Any])
+        #expect(download.enqueueLocation == .front && downloadFile["allowMobile"] as? Bool == true)
         let queue = try JSONDecoder().decode(QueueInteractionPreferences.self, from: Data(contentsOf: device.root.appendingPathComponent("queue-interaction.json")))
         #expect(queue.keepSorted && queue.keepSortedOrderName == QueueSortOrder.dateNewOld.rawValue)
         // S's folder, installation items and the manifest are gone; transfer records name their current folders.
@@ -307,10 +312,20 @@ import Testing
 
     /// A crash after every step, then recovery at the next graph start (and the same crash again during recovery):
     /// the result equals an uninterrupted Keep, under another application root too (a backup restored elsewhere).
-    @Test(arguments: LibraryKeep.Step.allCases)
-    func aCrashAtAnyStepRecoversToTheSameResult(_ crashAt: LibraryKeep.Step) async throws {
+    /// The two-library device and the result of an uninterrupted Keep on a copy of it, built once for both step
+    /// matrices and never changed: every case copies the template (its files and its secrets) and compares with the
+    /// same expected state.
+    @MainActor private static var stepMatrix: (template: Device, expected: [String: String])?
+
+    /// The shared device's files, removed once the suite has run (`StepMatrixCleanup`).
+    static func releaseStepMatrix() {
+        if let built = stepMatrix { try? FileManager.default.removeItem(at: built.template.root) }
+        stepMatrix = nil
+    }
+
+    func stepMatrix() async throws -> (template: Device, expected: [String: String]) {
+        if let built = Self.stepMatrix { return built }
         let template = try await device()
-        defer { remove(template) }
         let baseline = try copy(template)
         defer { remove(baseline) }
         let manifest = try baseline.keep().request(source: Self.source)
@@ -318,7 +333,13 @@ import Testing
         let expected = try await state(baseline)
         #expect(expected["root.library"]?.contains("server-status true") == false, "a kept library shows no server refresh status")
         #expect(expected["root.library"]?.contains("Server failed false") == true)
+        Self.stepMatrix = (template, expected)
+        return (template, expected)
+    }
 
+    @Test(arguments: LibraryKeep.Step.allCases)
+    func aCrashAtAnyStepRecoversToTheSameResult(_ crashAt: LibraryKeep.Step) async throws {
+        let (template, expected) = try await stepMatrix()
         let device = try copy(template)
         defer { remove(device) }
         let crashed = device.keep { if $0 == crashAt { throw LibraryKeepInterruption() } }
@@ -341,13 +362,7 @@ import Testing
     /// it the converted library opens where it is. A retry finishes with the same result.
     @Test(arguments: LibraryKeep.Step.allCases)
     func aFailureAtAnyStepLeavesBothLibrariesCompleteAndRetries(_ failAt: LibraryKeep.Step) async throws {
-        let template = try await device()
-        defer { remove(template) }
-        let baseline = try copy(template)
-        defer { remove(baseline) }
-        _ = baseline.keep().run(try baseline.keep().request(source: Self.source))
-        let expected = try await state(baseline)
-
+        let (template, expected) = try await stepMatrix()
         let device = try copy(template)
         defer { remove(device) }
         let failing = device.keep { if $0 == failAt { throw POSIXError(.ENOSPC) } }
@@ -370,6 +385,8 @@ import Testing
         case .finished:
             // After the commit a manifest write that fails is corrected from the database's mark.
             #expect(failAt == .convertWrite, "a failure at \(failAt.rawValue) went unnoticed")
+        case .interrupted:
+            Issue.record("a full disk at \(failAt.rawValue) is a failure, not an interruption")
         }
         let keep = device.keep()
         if let pending = try keep.unfinished() { #expect(keep.run(pending) == .finished) }
@@ -432,6 +449,45 @@ import Testing
         let latest = try await store.logs(feedID: failing.id).first
         #expect(latest?.kind.isSuccessful == true)
         #expect(FeedLogDetails.refreshFailure(latestLog: latest, feed: own, text: text, date: { _ in "date" }) == nil)
+        try await store.close()
+    }
+
+    /// Keep converts a server library to a standalone one. Its next refresh parses as the server library did (one parse
+    /// for both kinds): a title stays what the server library showed (the device's, "Tom & Jerry "), and the
+    /// conversion leaves no reconciliation state (no legacy flags, no encounter keys).
+    @Test func aKeptLibrarysNextRefreshKeepsItsTitlesAndHasNoReconciliationState() async throws {
+        let expected = try #require(try FeedFetchCharacterizationTests.deviceValue(kind: "html_compact", input: "Tom & Jerry <3"))
+        let device = try await device()
+        defer { remove(device) }
+        let server = try FeedLibraryStore(url: device.source.database)
+        _ = FeedAuthentication(store: server, vault: MemoryCredentialVault())
+        let feed = try #require(try await server.feeds().first { $0.metadata.title == "Server" })
+        let episode = try #require(feed.episodes.first { $0.details.identifier != nil && $0.details.media?.url != nil })
+        // The title as the server library's parse stores it.
+        try await server.updateEpisode(id: episode.id, scope: .metadata) { $0.details.title = expected }
+        try await server.close()
+        let keep = device.keep()
+        #expect(keep.run(try keep.request(source: Self.source)) == .finished)
+        let url = device.root.appendingPathComponent("library.sqlite")
+        let store = try FeedLibraryStore(url: url)
+        #expect(await !store.isServerLibrary)
+        do {
+            let database = try LibrarySQLite(url: url)
+            defer { try? database.close() }
+            #expect(try database.scalar("SELECT count(*) FROM legacy_parse_episodes") == 0)
+            #expect(try database.scalar("SELECT count(*) FROM episode_encounter_keys") == 0)
+        }
+        let item = "<item><guid>\(episode.details.identifier!)</guid><title>Tom &amp; Jerry &lt;3</title>"
+            + "<enclosure url=\"\(episode.details.media!.url!)\" length=\"1000\" type=\"audio/mpeg\"/></item>"
+        struct Transport: FeedHTTPTransport {
+            let body: Data
+            func send(_ request: URLRequest) async throws -> FeedHTTPResponse { FeedHTTPResponse(url: request.url!, status: 200, body: body) }
+        }
+        let body = Data("<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Server</title>\(item)</channel></rss>".utf8)
+        let service = FeedRefreshService(store: store, fetcher: FeedFetcher(transport: Transport(body: body)), clock: { Self.now.addingTimeInterval(120) })
+        guard case .updated = try await service.refresh(feedID: feed.id, force: true) else { Issue.record("not refreshed"); try await store.close(); return }
+        let refreshed = try #require(try await store.episode(id: episode.id))
+        #expect(refreshed.details.title == expected)
         try await store.close()
     }
 
@@ -507,7 +563,7 @@ import Testing
         // Later changes are saved in the converted library's own files.
         let playback = try PlaybackLibraryFile(url: location.playbackLibraryFile!)
         try playback.update { $0.speeds.feeds[feed.id] = 2.5 }
-        let policy = FileAccountPolicy(file: try #require(location.accountPoliciesFile))
+        let policy = try FileAccountPolicy(file: try #require(location.accountPoliciesFile))
         #expect(policy.enqueueLocation == .front)
         try policy.setEnqueueLocation(.afterCurrentlyPlaying)
         // The retry at the next safe point publishes those values.
@@ -661,8 +717,19 @@ import Testing
 extension LibraryKeep.Outcome {
     func assertInterrupted(sourceLocation: SourceLocation = #_sourceLocation) {
         switch self {
-        case .notCommitted(.interrupted), .notPublished(.interrupted), .cleanupPending: break
+        case .interrupted, .cleanupPending: break
         default: Issue.record("expected an interruption, got \(self)", sourceLocation: sourceLocation)
         }
+    }
+}
+
+/// Removes the step matrices' shared device once `LibraryKeepTests` has run, so no temporary device is left behind.
+struct StepMatrixCleanup: SuiteTrait, TestScoping {
+    func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
+        do { try await function() } catch {
+            await MainActor.run { LibraryKeepTests.releaseStepMatrix() }
+            throw error
+        }
+        await MainActor.run { LibraryKeepTests.releaseStepMatrix() }
     }
 }

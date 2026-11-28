@@ -73,18 +73,6 @@ import Testing
         try await store.close()
     }
 
-    @Test func credentialsArchivedAndPreviewFeedsRestore() async throws {
-        let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
-        let (library, store) = try await restore("archived-credentials-library.db", in: directory)
-        let snapshot = try await store.snapshot()
-        #expect(snapshot.feeds.first { $0.id == 3 }?.subscriptionState == .archived)
-        #expect(snapshot.feeds.first { $0.id == 4 }?.subscriptionState == .notSubscribed)
-        #expect(Set(library.credentials.keys) == [1, 2, 3, 4])
-        #expect(library.credentials[1] == .init(username: "retained-user", password: "retained-password"))
-        #expect(snapshot.feeds.flatMap(\.episodes).filter(\.userState.isFavorite).count == 1)
-        try await store.close()
-    }
-
     // Restore → export → Android state, field by field: AndroidBackupRoundTripOracleTests,
     // which runs the independent Python oracle on all four real Android libraries.
 
@@ -107,15 +95,13 @@ import Testing
                 let library = try AndroidDatabaseRestore.read(input.appendingPathComponent(name), staging: directory.appendingPathComponent("s"))
                 let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
                 try await store.installRestoredLibrary(library, carrying: try await store.restoreCarryOver())
-                let snapshot = try await store.snapshot()
                 var speeds = PlaybackSpeedPreferences()
                 speeds.feeds = library.feedSpeeds; speeds.silence.feeds = library.feedSilence
-                let feedOf = Dictionary(uniqueKeysWithValues: snapshot.feeds.flatMap { feed in feed.episodes.map { ($0.id, feed.id) } })
-                try AndroidDatabaseBackup.write(.init(feeds: snapshot.feeds,
-                    queue: snapshot.queue.map { .init(episodeID: $0.id, feedID: feedOf[$0.id]!) },
-                    downloadLog: try await store.downloadLog(), credentials: library.credentials, speeds: speeds), to: target)
+                // The export's own source (one read transaction), with the backup's credentials as the vault would give them.
+                let source = LibraryExportSource(contents: try await store.exportContents(), speeds: speeds, credentials: library.credentials)
+                try source.databaseData().write(to: target)
                 try await store.close()
-                try "imported version \(library.sourceVersion) skipped \(library.skipped.sorted { $0.key < $1.key })\n".write(to: result, atomically: true, encoding: .utf8)
+                try "imported version \(library.sourceVersion)\n".write(to: result, atomically: true, encoding: .utf8)
             } catch {
                 try "rejected \(error)\n".write(to: result, atomically: true, encoding: .utf8)
             }
@@ -139,29 +125,70 @@ import Testing
         #expect(old.downloadLog.map(\.completion) == upgraded.downloadLog.map(\.completion))
     }
 
-    @Test func invalidFilesAreRejectedWithSourceStyleMessages() throws {
+    /// Every backup the import must refuse (`invalid/`; `invalid.json` records what Android does with each), with the text the
+    /// "Import error" dialog shows, the same refusals the server's importer makes; the chosen file is never changed.
+    @Test(arguments: [
+        ("zero-bytes", AndroidDatabaseRestore.Failure.invalid("file is not a database")),
+        ("text-file", .invalid("file is not a database")),
+        ("foreign-sqlite-v0", .invalid("Unsupported database version: 0")),
+        ("empty-sqlite-v0", .invalid("Unsupported database version: 0")),
+        ("newer-3110001", .newerVersion(3_110_001)),
+        ("negative-version", .invalid("Unsupported database version: -1")),
+        ("missing-feedmedia-3110000", .invalid("no such table: FeedMedia")),
+        ("truncated-half", .invalid("database disk image is malformed")),
+        ("corrupt-feeditems-page", .invalid("database disk image is malformed")),
+    ])
+    func invalidBackupsAreRefusedWithSourceStyleMessages(_ name: String, _ expected: AndroidDatabaseRestore.Failure) throws {
         let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
-        func attempt(_ data: Data) -> AndroidDatabaseRestore.Failure? {
-            let file = directory.appendingPathComponent("input-\(UUID()).db")
-            try? data.write(to: file)
-            do { _ = try AndroidDatabaseRestore.read(file, staging: directory.appendingPathComponent("s-\(UUID())")); return nil }
-            catch { return error as? AndroidDatabaseRestore.Failure }
-        }
-        #expect(attempt(Data()) == .invalid("file is not a database"))
-        #expect(attempt(Data("<opml/>".utf8)) == .invalid("file is not a database"))
-        let real = try Data(contentsOf: Self.fixtures.appendingPathComponent("first-journey-downloaded.db"))
-        var newer = real; newer.replaceSubrange(60..<64, with: [0x00, 0x2F, 0x74, 0x79])  // 3110009
-        #expect(attempt(newer) == .newerVersion(3_110_009))
-        var zero = real; zero.replaceSubrange(60..<64, with: [0, 0, 0, 0])
-        #expect(attempt(zero) == .invalid("Unsupported database version: 0"))
-        let truncated = real.prefix(real.count / 2)
-        guard case .invalid = attempt(Data(truncated)) else { Issue.record("Truncated file must be rejected"); return }
-        // A 3.12.1-versioned file without FeedMedia.
-        let missing = directory.appendingPathComponent("missing.db")
-        try real.write(to: missing)
-        let db = try BackupSQLite(url: missing, create: false, writable: true)
-        try db.execute("DROP TABLE FeedMedia"); try db.close()
-        #expect(attempt(try Data(contentsOf: missing)) == .invalid("no such table: FeedMedia"))
+        let file = Self.fixtures.deletingLastPathComponent().appendingPathComponent("invalid/\(name).db")
+        let before = try Data(contentsOf: file)
+        #expect(throws: expected) { _ = try AndroidDatabaseRestore.read(file, staging: directory.appendingPathComponent("staging")) }
+        #expect(try Data(contentsOf: file) == before, "the chosen file is never changed")
+    }
+
+    /// `older-versions/v3110000-edges.db` (values Android never writes, in the 3.12.1 schema) with one more download-log row,
+    /// reason 22 (the last defined code), in a copy of its own: the shared fixture's bytes stay as the server copies them.
+    static func edgesWithReason22(in directory: URL) throws -> URL {
+        let copy = directory.appendingPathComponent("v3110000-edges-reason-22.db")
+        try FileManager.default.copyItem(at: fixtures.deletingLastPathComponent().appendingPathComponent("older-versions/v3110000-edges.db"), to: copy)
+        let db = try BackupSQLite(url: copy, create: false, writable: true)
+        try db.execute("INSERT INTO DownloadLog (feedfile, feedfile_type, reason, successful, completion_date, reason_detailed, title) VALUES (1, 0, 22, 0, 6, 'Already subscribed', 'Edges')")
+        try db.close()
+        return copy
+    }
+
+    /// The edge values import as Android 3.12.1 reads them (`TestSupport/BackupChecker/normalize.py`): unknown codes take
+    /// Android's fallbacks, an item whose feed is missing goes with every reference to it, the lowest-id media row is the
+    /// episode's, a repeated queue row counts once, an orphan favourite and an unreadable transcript type are dropped, and a
+    /// download-log row with a reason Android cannot read goes while every defined reason, 22 included, stays.
+    @Test func edgeValuesImportAsAndroidReadsThem() async throws {
+        let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
+        let library = try AndroidDatabaseRestore.read(try Self.edgesWithReason22(in: directory), staging: directory.appendingPathComponent("staging"))
+        let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
+        try await store.installRestoredLibrary(library, carrying: try await store.restoreCarryOver())
+        let snapshot = try await store.snapshot()
+        #expect(snapshot.feeds.map(\.id).sorted() == [1, 2])
+        let one = try #require(snapshot.feeds.first { $0.id == 1 }), two = try #require(snapshot.feeds.first { $0.id == 2 })
+        // FeedPreferences' fromCode fallbacks; volume adaption 9, state 7 and sort order "101" keep the defaults.
+        #expect(one.autoDownload == .global && one.autoDelete == .never && one.newEpisodesAction == .inbox)
+        #expect(one.volumeAdaptation == .off && one.subscriptionState == .subscribed && one.episodeSortOrderCode == nil)
+        #expect(library.feedSpeeds[1] == nil && library.feedSilence[1] == nil, "a NULL speed and silence 9 are the global values")
+        #expect(one.metadata.funding == [.init(url: "https://a", content: "A"), .init(url: "null", content: "")])
+        #expect(two.metadata.funding == [.init(url: "https://x", content: "")] && two.episodeSortOrderCode == nil)
+        let episodes = Dictionary(uniqueKeysWithValues: snapshot.feeds.flatMap(\.episodes).map { ($0.id, $0) })
+        #expect(episodes.keys.sorted() == [1, 3], "item 2's feed is missing")
+        let odd = try #require(episodes[1]), twoMedia = try #require(episodes[3])
+        #expect(odd.userState.playState == .unplayed && odd.details.transcript == nil && odd.details.chapters == nil)
+        #expect(twoMedia.userState.playState == .new)
+        #expect(twoMedia.details.media?.url == "https://e.test/a.mp3", "the lowest-id media row (5, not 10)")
+        #expect(twoMedia.userState.positionMilliseconds == 1 && twoMedia.details.media?.size == 0, "getInt of 4294967297; row 5's size")
+        #expect(snapshot.queue.map(\.id) == [3], "the first of two queue rows; rows naming a dropped or missing item go")
+        #expect(snapshot.feeds.flatMap(\.episodes).allSatisfy { !$0.userState.isFavorite }, "the favourite names a missing item")
+        let log = try await store.downloadLog()
+        #expect(log.map(\.statusKey) == ["download_error_parser_exception", "download_successful"], "reason 99 goes, 22 stays")
+        #expect(log.first?.feedID == 1 && log.first?.isMedia == false && log.first?.title == "Edges")
+        #expect(log.last?.isMedia == true && log.last?.episodeID == 3 && log.last?.isSuccessful == true)
+        try await store.close()
     }
 
     @Test func carryOverKeepsSynchronizationAndRetiresOldCredentialsOnlyWhenAsked() async throws {

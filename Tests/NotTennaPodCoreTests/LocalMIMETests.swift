@@ -18,7 +18,7 @@ struct LocalMIMETests {
         #expect(oracle.mapping.count == 630 && oracle.cases.count == 6645)
         #expect(AndroidMIMEMap.extensions == oracle.mapping)
         for item in oracle.cases {
-            #expect(FeedMIME.resolve(item.provider, url: item.url) == item.expected,
+            #expect(try ParityValues.mimeType(item.provider, item.url) == item.expected,
                 "provider=\(item.provider ?? "nil"), url=\(item.url ?? "nil")")
         }
     }
@@ -31,7 +31,7 @@ struct LocalMIMETests {
         <item><title>AIFF</title><enclosure url="https://example.test/c.AIFF" length="100"/></item>
         </channel></rss>
         """
-        let feed = try FeedParser().parse(Data(xml.utf8))
+        let feed = try ParsedFeed.parsed(Data(xml.utf8))
         #expect(feed.episodes.map { $0.media?.mimeType } == ["audio/mpeg", "audio/mp4", "audio/x-aiff"])
     }
 

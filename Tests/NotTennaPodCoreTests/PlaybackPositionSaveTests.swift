@@ -5,9 +5,9 @@ import Testing
 /// The 5-second position save while playing writes only the few database pages that change, the same whatever the size
 /// of the episode's show notes and of the library, and does not wait for the disk; every other write still does.
 @Suite struct PlaybackPositionSaveTests {
-    /// The pages a steady-state save writes: the episode, session and change-generation rows, the episode's key row, the
-    /// history, has-history and last-played indexes, whose keys every listening save moves, and the persisted order's row
-    /// (`library_change_sequence`, one row update per visible commit) (measured: 8).
+    /// The pages a steady-state save writes: the episode, session and change-generation rows, the episode's key row and
+    /// its history-entry index, whose key every listening save moves, and the persisted order's row
+    /// (`library_change_sequence`, one row update per visible commit) (measured: 6 at schema 23, 8 at schema 22).
     static let pagesPerSave: Int64 = 8
 
     /// The pages each of twenty steady-state saves wrote (counted by the store's connection, whatever the log's layout),

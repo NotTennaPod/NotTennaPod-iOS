@@ -72,9 +72,17 @@ import Testing
             old.advance(2400)
             engine.receive(.interrupted(reason: 0))
             let position = engine.reading?.sample.positionMilliseconds
+            // While the rebuilt output prepares, the engine targets the position it had.
+            let gate = PCMPlaybackEngineTests.PreparationGate(); gate.attach(outputs)
             old.onFailure?(NativeSampleBufferTransport.Failure.reconfigurationRequired)
-            try await helper.wait { outputs.values.count == 2 && !engine.reading!.buffering }
+            try await gate.waitForCount(1)
             #expect(engine.reading?.sample.positionMilliseconds == position)
+            await gate.release(0)
+            try await helper.wait { outputs.values.count == 2 && !engine.reading!.buffering }
+            // The rebuilt source starts at its first whole decoded buffer at or after the position, as Media3's seek
+            // drops whole buffers before its target: within one 4096-frame buffer (85 ms at 48 kHz).
+            let resumedAt = try #require(engine.reading?.sample.positionMilliseconds)
+            #expect(resumedAt >= position! && resumedAt - position! <= 86, "recovered at \(resumedAt) ms from \(position!) ms")
             #expect(engine.reading?.speed == speed && engine.reading?.skipSilence == silence)
             #expect(engine.reading?.sample.status == .paused && !outputs.values[1].playing)
             engine.receive(.resumptionRecommended(true))
@@ -83,7 +91,7 @@ import Testing
             // Media3 renderer recovery seeks and flushes its processors. Compare the complete
             // resumed output with fresh processing at the mapped target, not an uninterrupted
             // Sonic phase or silence-detection state that the original also discards.
-            let target = try #require(position)
+            let target = resumedAt
             let resumed = outputs.values[1]
             try await helper.drain(resumed) { player.phase == .idle }
             let actual = try resumed.buffers.reduce(into: Data()) { data, buffer in
@@ -113,7 +121,8 @@ import Testing
 
     @Test(arguments: [Float(0.5), 2], [false, true])
     func delayedFlushBeforeConsumedSpeedBoundaryRebuildsAtOriginalMediaTime(speed: Float, paused: Bool) async throws {
-        try await helper.withPlayer(maximumOutputFrames: 127, maximumQueuedBuffers: 1) {
+        // The app's 4096-frame decode, presented in 127-frame buffers so that the presentation can be stopped inside it.
+        try await helper.withPlayer(maximumOutputFrames: 127, maximumQueuedBuffers: 1, decodingFrames: 4096) {
             store, player, engine, outputs, _, _ in
             try await player.select(episodeID: 1)
             try await helper.wait { outputs.values.first?.playing == true }
@@ -129,10 +138,18 @@ import Testing
             old.advance(5000)
             if paused { try await player.pause() }
             #expect(engine.reading!.sample.positionMilliseconds > 85)
+            let gate = PCMPlaybackEngineTests.PreparationGate(); gate.attach(outputs)
             old.onFailure?(NativeSampleBufferTransport.Failure.automaticallyFlushed(
                 at: CMTime(value: 2400, timescale: 48000)))
+            // The flush time maps to 50 ms of media, before the speed boundary: the rebuild targets it.
+            try await gate.waitForCount(1)
+            #expect(engine.reading?.sample.positionMilliseconds == 50)
+            await gate.release(0)
             try await helper.wait { outputs.values.count == 2 && engine.reading?.buffering == false }
-            #expect(old.closed && engine.reading?.sample.positionMilliseconds == 50)
+            // The rebuilt source starts at its first whole decoded buffer at or after it, as Media3's seek drops whole
+            // buffers before its target.
+            let resumedAt = try #require(engine.reading?.sample.positionMilliseconds)
+            #expect(old.closed && resumedAt >= 50 && resumedAt - 50 <= 86, "rebuilt at \(resumedAt) ms")
             #expect(engine.reading?.speed == speed && outputs.values[1].playing == !paused)
             #expect(player.episode?.id == 1 && player.phase != .failed)
             #expect(try await store.episode(id: 1)?.userState.playState != .played)
@@ -143,7 +160,7 @@ import Testing
             let actual = try resumed.buffers.reduce(into: Data()) { data, buffer in
                 data.append(try #require(buffer.content.withContiguousStorageIfAvailable { Data($0) }))
             }
-            PCMTestFixture.expectAudiblyEquivalent(actual, try freshProcessedBytes(at: 50, speed: speed, silence: false))
+            PCMTestFixture.expectAudiblyEquivalent(actual, try freshProcessedBytes(at: resumedAt, speed: speed, silence: false))
             #expect(try await store.episode(id: 1)?.userState.playState == .played)
         }
     }

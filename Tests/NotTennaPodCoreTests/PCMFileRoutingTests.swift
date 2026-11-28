@@ -28,7 +28,7 @@ import Testing
         if name == "tone-opus.ogg" || name == "tone-opus.webm" { return (nil, 384648, 1, 48000) }
         // Implicit-profile M4A is compared with the packet-identical ADTS file.
         let reference = name.hasPrefix("he") ? name.replacingOccurrences(of: ".m4a", with: ".aac") : name
-        let decoder = try NativePCMDecoder(url: fixture(reference))
+        let decoder = try PCMReferenceDecoder(url: fixture(reference))
         var samples: [Int16] = [], channels = 1, rate = 48000
         while let packet = try await decoder.next() {
             samples += packet.samples; channels = packet.channels; rate = packet.sampleRate
@@ -58,7 +58,7 @@ import Testing
         })
         let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), resolveFactory: { _, selected in
             #expect(selected == url)
-            return try await owner.make(.local(selected))
+            return try await owner.selected(selected)
         }, positionTicker: outputs.ticker)
         defer { engine.unload() }
         let player = PlaybackCoordinator(store: store, engine: engine, preferences: { _ in
@@ -71,7 +71,7 @@ import Testing
             consumeEvent?(event)
         }
         if filename == "download.wrong", !name.contains("ogg"), !name.contains("webm") {
-            let direct = try NativePCMDecoder(url: url)
+            let direct = try PCMReferenceDecoder(url: url)
             await direct.cancel()
         }
         try await player.select(episodeID: 1, play: false)
@@ -116,17 +116,23 @@ import Testing
             Issue.record("Malformed input must not allocate an output")
             return SampleBufferPCMOutputTests.Transport()
         })
-        let factory = try await owner.make(.local(url))
-        await #expect(throws: (any Error).self) {
-            try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
+        // The app's selection refuses it, hands it to AVPlayer (nil), or selects a source that fails to open.
+        let factory = try? await owner.processedIfSupported(url: url, proxy: PodcastProxy(), credentials: nil,
+            userAgent: HTTPUserAgent.unversioned)
+        if let factory {
+            await #expect(throws: (any Error).self) {
+                try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
+            }
         }
     }
 
     @Test func missingFileAndCancellationRemainErrors() async throws {
+        let owner = PCMPlaybackFactory(cacheDirectory: URL.temporaryDirectory.appendingPathComponent("file-missing-\(UUID())"),
+            makeTransport: { SampleBufferPCMOutputTests.Transport() })
         let url = URL.temporaryDirectory.appendingPathComponent("absent-\(UUID()).ogg")
-        await #expect(throws: (any Error).self) { try await PCMFileContainer.select(url: url) }
+        await #expect(throws: (any Error).self) { try await owner.selected(url) }
         let fixture = try fixture("tone-vorbis.ogg")
-        let task = Task { try await PCMFileContainer.select(url: fixture) }
+        let task = Task { try await owner.selected(fixture) }
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
     }

@@ -32,6 +32,6 @@ struct FFmpegMediaMetadata: Sendable {
     let containerName: String
     let tracks: [Track]
     let selectedAudioTrackID, selectedVideoTrackID: Int32?
-    let duration: CMTime?
+    var duration: CMTime?
     let sourceSeekable: Bool
 }

@@ -10,7 +10,7 @@ import Testing
     typealias World = ServerAccountsTests.World
 
     @Test func anAccountWithoutThisLibrarysHistoryPausesThenStartsOver() async throws {
-        let server = try await NTPServerProcess.start()
+        let server = try await ExchangeServer.start()
         defer { server.stop() }
         let world = try World(server: server, admin: try await ServerAccountsTests.AdminSession(server: server))
         defer { world.cleanUp() }
@@ -67,7 +67,7 @@ import Testing
     /// authenticated account), with its unsent change; choosing a kept library's own Log in keeps that choice; the old
     /// lineage stays inactive and is never resumed by the other account.
     @Test func loggingBackInAfterStartOverResumesTheNewLibrary() async throws {
-        let server = try await NTPServerProcess.start()
+        let server = try await ExchangeServer.start()
         defer { server.stop() }
         let world = try World(server: server, admin: try await ServerAccountsTests.AdminSession(server: server))
         defer { world.cleanUp() }

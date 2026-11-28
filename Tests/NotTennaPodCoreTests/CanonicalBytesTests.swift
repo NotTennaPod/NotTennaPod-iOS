@@ -48,8 +48,6 @@ struct CanonicalBytesTests {
         _ = try await store.mirrorRead(request)
         let readers = try await store.readers()
         _ = try await readers.quick.mirrorRead(request)
-        _ = try await readers.quick.keys(ids: Array(ids.prefix(100)))
-        _ = try await readers.quick.counts()
         _ = try await readers.bulk.listFeedHeaders()
         _ = try await readers.bulk.searchMatches(words: ["the"])
         _ = try readers.detail.episode(id: ids[0])
@@ -70,7 +68,7 @@ struct CanonicalBytesTests {
         if let fixture { await fixture.close() } else { try await store.close() }
     }
 
-    /// Schema 22's step (its file-name and NEW indexes) keeps every canonical byte.
+    /// Schema 22's step (its file-name and NEW indexes, then schema 23's) keeps every canonical byte.
     @Test func schema22KeepsEveryCanonicalByte() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = try await EpisodeListKeysTests.restoredLibrary(in: directory, episodes: 600, feeds: 12)
@@ -80,10 +78,42 @@ struct CanonicalBytesTests {
         let before = try CanonicalBytes.hashes(url)
         let store = try FeedLibraryStore(url: url)
         try await store.close()
-        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["22"]])
+        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
         #expect(try RawLibrary.rows(url, "SELECT name FROM sqlite_master WHERE name IN ('episode_list_keys_file', 'episode_list_keys_file_name', 'episode_list_keys_new') ORDER BY name")
                 == [["episode_list_keys_file_name"], ["episode_list_keys_new"]])
         #expect(CanonicalBytes.changed(before, try CanonicalBytes.hashes(url)).isEmpty)
+    }
+
+    /// Schema 23's step (schema 21's counts, eligibility and screen indexes removed, the episode triggers narrowed) keeps
+    /// every canonical byte of a complete schema-22 library and of one whose fill had not finished, and removes exactly
+    /// those objects.
+    @Test(arguments: [false, true])
+    func schema23KeepsEveryCanonicalByte(partial: Bool) async throws {
+        let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let url = try await EpisodeListKeysTests.restoredLibrary(in: directory, episodes: 600, feeds: 12)
+        try DerivedDataOracle.makeSchema22(url, unfilledAfter: partial ? 300 : nil)
+        #expect(try RawLibrary.rows(url, "SELECT count(*) FROM sqlite_master WHERE name = 'feed_list_counts' OR name LIKE 'derived_counts_%' OR name LIKE 'derived_eligible_%'") == [["12"]])
+        let before = try CanonicalBytes.hashes(url)
+        try CanonicalBytes.expectCoverage(url, before, required: ["episodes", "feeds", "queue", "sqlite_sequence", "feed_changes", "statistics_units"])
+        let store = try FeedLibraryStore(url: url)
+        #expect(store.derivedReady == !partial)
+        try await store.close()
+        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
+        #expect(CanonicalBytes.changed(before, try CanonicalBytes.hashes(url)).isEmpty, "the migration")
+        let objects = try RawLibrary.rows(url, "SELECT type, name FROM sqlite_master WHERE name LIKE 'episode_list_keys%' OR name LIKE 'derived_%' OR name = 'feed_list_counts' ORDER BY type, name").map { "\($0[0] ?? "") \($0[1] ?? "")" }
+        #expect(objects == ["index episode_list_keys_downloaded", "index episode_list_keys_file_name", "index episode_list_keys_guid", "index episode_list_keys_history_any",
+                            "index episode_list_keys_media_url", "index episode_list_keys_new", "table derived_fill", "table episode_list_keys",
+                            "trigger derived_details_delete", "trigger derived_details_insert", "trigger derived_details_update", "trigger derived_feed_delete",
+                            "trigger derived_hidden_delete", "trigger derived_hidden_insert", "trigger derived_hidden_update", "trigger derived_keys_delete",
+                            "trigger derived_keys_insert", "trigger derived_keys_update"], "\(objects)")
+        try EpisodeListKeysTests.expectExact(url, "migrated")
+        if partial {
+            let reopened = try FeedLibraryStore(url: url)
+            try await reopened.fillDerivedData()
+            try await reopened.close()
+            #expect(CanonicalBytes.changed(before, try CanonicalBytes.hashes(url)).isEmpty, "the fill")
+            try EpisodeListKeysTests.expectExact(url, "filled")
+        }
     }
 
     /// Mutation: a read path that writes a projection back (its show notes and chapters lost) is caught by the oracle, and

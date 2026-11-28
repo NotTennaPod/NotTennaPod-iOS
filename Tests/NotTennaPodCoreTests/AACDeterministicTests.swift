@@ -42,7 +42,7 @@ import Testing
         await decoder.cancel()
         producer.stop(); await producer.waitForExit()
 
-        let local = try NativePCMDecoder(url: url, start: time)
+        let local = try PCMReferenceDecoder(url: url, start: time)
         var positionedFile: [Int16] = []
         var first: CMTime?
         while let packet = try await local.next() {

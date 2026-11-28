@@ -123,23 +123,11 @@ struct ServerSyncSession: Codable, Equatable, Sendable {
     var duration: Int32 = 0
     var cutAccepted: Cut?
     var cutPending: Cut?
-    /// Why the server does not get this session's listening (PROTOCOL §6.13), nil while it does.
-    var exportRefused: ExportRefusal?
-    /// Kept on this device only: the contribution a later statistics reset here covered, and the time up to which a later
-    /// history clear or removal here covered its history entries (PROTOCOL §8.8: local cuts cover local listening).
+    /// Kept on this device only (`ntp_refused`, PROTOCOL §6.13): the contribution a later statistics reset here covered, and
+    /// the time up to which a later history clear or removal here covered its history entries (PROTOCOL §8.8: local cuts
+    /// cover local listening).
     var localCut: Int64?
     var localHistoryCut: Int64?
-
-    /// `tooLarge`: an export is larger than the server accepts; nothing more of the session is recorded until an explicit
-    /// retry (Synchronize now, Needs attention's "Try again"), and its listening stays here. `keptLocal`: the person chose
-    /// "Keep only on this device": its unexported listening is this device's own, never exported, and local cuts cover it.
-    enum ExportRefusal: String, Codable, Sendable {
-        case tooLarge = "too_large"
-        case keptLocal = "kept_local"
-    }
-
-    /// Whether what it journaled is owed to the server (a session kept on this device owes nothing).
-    var owesServer: Bool { exportRefused != .keptLocal }
 
     init(localSession: UUID, episodeID: Int64, incarnation: String, start: Int32) {
         id = ContractIdentity.randomUUID()
@@ -238,7 +226,9 @@ struct ServerSyncSession: Codable, Equatable, Sendable {
             guard let data = row[0].data else { throw ServerRecordingError.corruptState("ntp_sessions") }
             return try JSONDecoder().decode(ServerSyncSession.self, from: data)
         }
+#if NTP_TEST_SEAMS
         SQLWorkMeter.shared.noteSessionsDecoded(sessions.count)
+#endif
         return sessions
     }
 
@@ -315,14 +305,13 @@ struct ServerTransitionFact: Codable, Equatable, Sendable {
     /// A leave's dependencies, fixed when it was decided (what the device had seen then): one recorded late (owed) is
     /// not ordered after what arrived meanwhile.
     var dependencies: [String]?
-    /// Larger than the server accepts (PROTOCOL §6.13): kept due, never recorded until an explicit retry (`tooLarge`), or
-    /// kept on this device for good (`keptLocal`). Its history entry stays this device's either way.
-    var refused: ServerSyncSession.ExportRefusal?
-    /// Kept on this device: the time up to which a later history clear or removal here covered its entry.
+    /// Kept on this device (`ntp_refused`, PROTOCOL §6.13): the time up to which a later history clear or removal here
+    /// covered its entry.
     var localHistoryCut: Int64?
 
-    /// Whether its history entry shows (a kept one up to a local history cut does not).
-    var showsHistory: Bool { refused != .keptLocal || localHistoryCut.map { time > $0 } ?? true }
+    /// Whether its history entry shows: a refused or kept one stays this device's; a kept one up to a local history cut
+    /// does not show.
+    func showsHistory(kept: Bool) -> Bool { !kept || localHistoryCut.map { time > $0 } ?? true }
 }
 
 /// `ntp_library.pending_transition`: the current transition, the transition facts owed, and the journal's order: every
@@ -375,7 +364,7 @@ extension FeedLibraryStore {
     /// An export of the session's latest save is due, decided now by this opening, in the journal's order.
     func markExportDue(_ session: inout ServerSyncSession, now: Int64, _ transitions: inout ServerTransitionState) {
         guard let last = session.last, last.index > session.exportedIndex else { return }
-        session.exportDue = playbackIncarnation
+        session.exportDue = serverState.playbackIncarnation
         session.exportDueTime = now
         session.exportDueIndex = last.index
         session.exportDueSequence = transitions.next()
@@ -406,9 +395,11 @@ extension FeedLibraryStore {
 
     /// The displayed claim and, when it is not one of this library's journaled claims, the position shown under it.
     func displayedPosition(_ episodeID: Int64) throws -> (claim: String?, position: Int64?) {
-        guard let context = serverContext else { return (nil, nil) }
+        let context = try serverLibraryContext()
         var owed: (time: Int64, op: String)?
-        for session in try ServerSyncSession.load(database, episode: episodeID) where session.owesServer {
+        let refusals = try self.refusals()
+        // A session kept on this device owes the server nothing.
+        for session in try ServerSyncSession.load(database, episode: episodeID) where refusals.state(session: session.id) != .kept {
             if !session.startRecorded, owed.map({ session.startTime >= $0.time }) ?? true { owed = (session.startTime, session.startOp) }
             for save in session.unexported { if let claim = save.claim, owed.map({ save.time >= $0.time }) ?? true { owed = (save.time, claim.op) } }
         }
@@ -423,7 +414,8 @@ extension FeedLibraryStore {
     /// folder, PROTOCOL §7.6), which keeps Android's arithmetic.
     /// `live`: the session a save just journaled, as it stands (not read back).
     func serverPlayedTime(_ episodeID: Int64, live: ServerSyncSession? = nil) throws -> Int64? {
-        guard let context = serverContext, try !isLocalFolderEpisode(episodeID) else { return nil }
+        guard try !isLocalFolderEpisode(episodeID) else { return nil }
+        let context = try serverLibraryContext()
         let projector = try unitProjector(context: context, now: 0)
         // Only the base a pending statistics reset keeps: every save asks, and the episode's pending overlays grow with
         // each export of a long offline session.
@@ -439,7 +431,7 @@ extension FeedLibraryStore {
     /// Every open session is closed locally first, its unexported save exported (a reload consumes the transition
     /// without completion, PROTOCOL §8).
     func journalPlaybackLoad(previous: LibraryPlaybackSession?, session: LibraryPlaybackSession, now: Int64) throws {
-        guard serverContext != nil else { return }
+        guard isServerLibrary else { return }
         var transitions = try transitionState()
         if try isLocalFolderEpisode(session.episodeID) {
             try database.execute("DELETE FROM ntp_sessions WHERE state = 'pending'")
@@ -464,7 +456,7 @@ extension FeedLibraryStore {
             open.state = .closed
             try storeSyncSession(open, journal)
         }
-        try storeSyncSession(ServerSyncSession(localSession: session.id, episodeID: session.episodeID, incarnation: playbackIncarnation,
+        try storeSyncSession(ServerSyncSession(localSession: session.id, episodeID: session.episodeID, incarnation: serverState.playbackIncarnation,
                                                start: session.startPositionMilliseconds), journal)
         transitions.current = try loadedTransition(session.episodeID)
         try storeTransitionState(transitions, journal)
@@ -481,14 +473,19 @@ extension FeedLibraryStore {
         // loaded), and not while a recovery fence shows another image (a held position, a base not installed), unless
         // that image is this version's own claim and position.
         var fromRecord = try !pendingOwnPositionIntent(episodeID)
-        if fromRecord, !adoptionFaults.contains(.settleFencedLoad), let wire = try wireEpisode(local: episodeID), try positionFenced(wire: wire) {
+#if NTP_TEST_SEAMS
+        let settlesFenced = adoptionFaults.contains(.settleFencedLoad), unsettledListening = adoptionFaults.contains(.highWaterFromUnsettledLoad)
+#else
+        let settlesFenced = false, unsettledListening = false
+#endif
+        if fromRecord, !settlesFenced, let wire = try wireEpisode(local: episodeID), try positionFenced(wire: wire) {
             let raw = try database.rows("SELECT value FROM ntp_records WHERE entity = 'episode' AND id = ? AND field_group = 'position'", [.text(wire)])
                 .first?.first?.data.map { try ContractJSON.decode($0) }
             fromRecord = raw?["claim_id"]?.stringValue == shown.claim && raw?["position"]?.integerValue == shown.position
         }
         observed?.settled = fromRecord
         // Only a settled version's listening moves the high-water mark; an unsettled one is weighed when it is decided.
-        let recordListening = fromRecord || adoptionFaults.contains(.highWaterFromUnsettledLoad) ? observed?.lastPlayed ?? 0 : 0
+        let recordListening = fromRecord || unsettledListening ? observed?.lastPlayed ?? 0 : 0
         let high = max(recordListening, try ownListening(episodeID))
         return .init(id: ContractIdentity.randomUUID(), kind: .leave, episodeID: episodeID, generation: try loadedGeneration(episodeID),
                      claim: shown.claim, claimPosition: shown.position, observed: observed, listenedHighWater: high)
@@ -503,7 +500,9 @@ extension FeedLibraryStore {
     /// Sessions nothing needs any more: ended or closed, nothing due, every export retired and no pending cut. The
     /// server's record then holds what they added, so `others` (PROTOCOL §8.8) counts them exactly as before.
     private func pruneSyncSessions(keeping transitions: ServerTransitionState) throws {
+#if NTP_TEST_SEAMS
         if adoptionFaults.contains(.keepAcknowledgedSessions) { return }
+#endif
         let kept = Set([transitions.current?.session].compactMap { $0 } + transitions.due.compactMap(\.transition.session))
         for session in try syncSessions("state IN ('sealed', 'closed')") where !kept.contains(session.id) && !session.hasDue {
             guard session.cutPending == nil, session.exportedIndex == session.last?.index ?? 0 else { continue }
@@ -526,7 +525,7 @@ extension FeedLibraryStore {
         switch session.state {
         case .pending:
             session.state = .open
-            session.incarnation = playbackIncarnation
+            session.incarnation = serverState.playbackIncarnation
             session.startPosition = max(0, position)
             session.startTime = now
             session.exportedAt = now
@@ -538,11 +537,11 @@ extension FeedLibraryStore {
             }
             session.claims = [session.startOp]
             session.startSequence = transitions.next()
-            session.addSave(position: position, time: now, incarnation: playbackIncarnation)
-        case .open where session.incarnation == playbackIncarnation:
+            session.addSave(position: position, time: now, incarnation: serverState.playbackIncarnation)
+        case .open where session.incarnation == serverState.playbackIncarnation:
             let claim = ServerSessionSave.Claim(op: ContractIdentity.randomUUID(), observed: try displayedPositionClaim(session.episodeID),
                                                 sequence: transitions.next(), dependencies: try observedProvenance(session.episodeID))
-            session.addSave(position: position, time: now, incarnation: playbackIncarnation, claim: claim)
+            session.addSave(position: position, time: now, incarnation: serverState.playbackIncarnation, claim: claim)
             session.claims.append(claim.op)
         default:
             return false
@@ -578,9 +577,9 @@ extension FeedLibraryStore {
     }
 
     func playbackSaveKind(local: UUID, episodeID: Int64) throws -> PlaybackSaveKind {
-        guard serverContext != nil, try !isLocalFolderEpisode(episodeID) else { return .unsynced }
+        guard isServerLibrary, try !isLocalFolderEpisode(episodeID) else { return .unsynced }
         let session = try liveSyncSession(local: local)
-        guard let session, session.state == .open, session.episodeID == episodeID, session.incarnation == playbackIncarnation else {
+        guard let session, session.state == .open, session.episodeID == episodeID, session.incarnation == serverState.playbackIncarnation else {
             return .notListening(session)
         }
         return .listening(session)
@@ -596,7 +595,7 @@ extension FeedLibraryStore {
         case .unsynced:
             return nil
         case .listening(var session):
-            let save = session.addSave(position: sample.positionMilliseconds, time: now, incarnation: playbackIncarnation)
+            let save = session.addSave(position: sample.positionMilliseconds, time: now, incarnation: serverState.playbackIncarnation)
             if sample.seekable, sample.durationMilliseconds > 0 { session.duration = sample.durationMilliseconds }
             if synchronize || resetsTimeline || now - session.exportedAt >= Self.checkpointInterval {
                 var transitions = try transitionState()
@@ -625,8 +624,8 @@ extension FeedLibraryStore {
 
     /// Whether a save of this local session at `now` exports (PROTOCOL §8.2): the minute's export is a durable transaction.
     func playbackExportDue(local: UUID, now: Int64) throws -> Bool {
-        guard serverContext != nil, let session = try liveSyncSession(local: local), session.state == .open,
-              session.incarnation == playbackIncarnation else { return false }
+        guard isServerLibrary, let session = try liveSyncSession(local: local), session.state == .open,
+              session.incarnation == serverState.playbackIncarnation else { return false }
         return now - session.exportedAt >= Self.checkpointInterval
     }
 
@@ -635,7 +634,7 @@ extension FeedLibraryStore {
     /// is left (`episode.leave`, PROTOCOL §8.4). The recorder reports `endPlayback`'s decisions; it never re-decides them.
     func journalPlaybackEnd(local: UUID, episodeID: Int64, reason: PlaybackEndReason, completed: Bool, removeFromQueue: Bool,
                             thresholdMs: Int64, position: Int32, now: Int64) throws {
-        guard serverContext != nil else { return }
+        guard isServerLibrary else { return }
         try database.execute("DELETE FROM ntp_sessions WHERE state = 'pending' AND local_session = ?", [.text(local.uuidString)])
         var transitions = try transitionState()
         guard let transition = transitions.current, transition.episodeID == episodeID else { return }
@@ -644,10 +643,10 @@ extension FeedLibraryStore {
         switch transition.kind {
         case .finalize:
             guard let id = transition.session, var session = try syncSession(id) else { break }
-            if session.state == .open && session.incarnation == playbackIncarnation {
+            if session.state == .open && session.incarnation == serverState.playbackIncarnation {
                 session.end = .init(op: ContractIdentity.randomUUID(), reason: reasonText, completed: completed, thresholdMs: thresholdMs,
                                     removeFromQueue: removeFromQueue, history: true, time: now, dependencies: [],
-                                    incarnation: playbackIncarnation, recorded: false, sequence: transitions.next())
+                                    incarnation: serverState.playbackIncarnation, recorded: false, sequence: transitions.next())
                 session.state = .sealed
             } else if !session.finalized {
                 // A session of an earlier opening exports what it journaled first (passively), then is finalized.
@@ -673,7 +672,7 @@ extension FeedLibraryStore {
     /// `resetPlaybackPosition` (PROTOCOL §8): the episode's sessions export their unexported save and close locally; the
     /// pending transition is cleared.
     func journalPositionReset(episodeID: Int64, now: Int64) throws {
-        guard serverContext != nil else { return }
+        guard isServerLibrary else { return }
         try database.execute("DELETE FROM ntp_sessions WHERE state = 'pending' AND episode_id = ?", [.integer(episodeID)])
         var transitions = try transitionState()
         for var session in try syncSessions("state = 'open' AND episode_id = ?", [.integer(episodeID)]) {
@@ -701,7 +700,7 @@ extension FeedLibraryStore {
     /// The restart export (PROTOCOL §8.2, §6.10): an open session of an earlier opening exports its unexported save, passively,
     /// before anything else of this opening is recorded.
     func journalRestartExport(now: Int64) throws {
-        let sessions = try syncSessions("state = 'open' AND incarnation != ?", [.text(playbackIncarnation)])
+        let sessions = try syncSessions("state = 'open' AND incarnation != ?", [.text(serverState.playbackIncarnation)])
             .filter { !$0.unexported.isEmpty && $0.exportDue == nil }
         guard !sessions.isEmpty else { return }
         var transitions = try transitionState()
@@ -814,9 +813,10 @@ extension FeedLibraryStore {
         let owed = try episode == nil && database.scalar("SELECT export_owed FROM ntp_library WHERE id = 1") == 1
         guard s.capture.playbackDue || owed else { return }
         // Only sessions bound to the author and generation they were played under, for one episode: nothing registers.
-        // A session the server refused, or kept on this device, records nothing (PROTOCOL §6.13).
+        // A session the server refused, kept on this device, or ended with its episode records nothing (PROTOCOL §6.13).
+        let refusals = try self.refusals()
         var sessions = try (episode.map { try syncSessions("state != 'pending' AND episode_id = ? AND author_id IS NOT NULL", [.integer($0)]) }
-            ?? syncSessions("state != 'pending'")).filter { $0.hasDue && $0.exportRefused == nil }
+            ?? syncSessions("state != 'pending'")).filter { $0.hasDue && refusals.state(session: $0.id) == nil }
         var transitions = try transitionState()
         enum Item { case start(Int), claim(Int, Int64), checkpoint(Int), end(Int), transition(Int) }
         // In the order the journal decided them (`ServerTransitionState.sequence`); within one decision a start before
@@ -841,6 +841,8 @@ extension FeedLibraryStore {
         // items are skipped) and keeps its listening here; the other sessions go on. Nothing of the refused fact was written
         // (the bound is checked before its first write).
         var refused = Set<Int>()
+        /// The sessions this pass refused: their finalizations wait with them.
+        var refusedNow = Set<String>()
         var kept: [ServerTransitionFact] = []
         for entry in items {
             do {
@@ -865,32 +867,29 @@ extension FeedLibraryStore {
                     if try recordEnd(&sessions[index], s) { everything.insert(sessions[index].episodeID) }
                 case .transition(let index):
                     let fact = transitions.due[index]
-                    // Refused (too large) or kept on this device: it stays due, this device's own, unrecorded.
-                    if fact.refused != nil { kept.append(fact); continue }
-                    // A finalization follows its session's last export: while that session's listening is refused it waits
-                    // with it; a session kept on this device keeps every finalization of its own here, whenever it was made
-                    // (before or after Keep, after a relaunch): this device's, never sent, its history kept as the session's.
-                    if fact.transition.kind == .finalize, let id = fact.transition.session,
-                       let refusal = try sessions.first(where: { $0.id == id })?.exportRefused ?? syncSession(id)?.exportRefused {
-                        var waiting = fact
-                        if refusal == .keptLocal { waiting.refused = .keptLocal }
-                        kept.append(waiting)
-                        continue
-                    }
+                    // Refused (too large), kept on this device or ended with its episode: it stays due, this device's own,
+                    // unrecorded. A finalization follows its session's (`ServerRefusals.state(of:)`): while that session's
+                    // listening is refused it waits with it; a session kept on this device keeps every finalization of its
+                    // own here, whenever it was made: this device's, never sent, its history kept as the session's.
+                    if refusals.state(of: fact) != nil { kept.append(fact); continue }
+                    if fact.transition.kind == .finalize, let id = fact.transition.session, refusedNow.contains(id) { kept.append(fact); continue }
                     if try recordTransition(fact, sessions: sessions, s) { everything.insert(fact.transition.episodeID) }
                 }
             } catch ServerRecordingError.factTooLarge(let type, let bytes) {
                 switch entry.item {
                 case .start(let index), .claim(let index, _), .checkpoint(let index), .end(let index):
-                    try refuseExport(&sessions[index], type: type, bytes: bytes, s)
+                    // The session records nothing more until an explicit retry; its listening stays on this device (shown,
+                    // never lost), and Needs attention names the episode, with "Try again" and "Keep only on this device".
+                    try noteRefused(.session, subject: sessions[index].id, episode: sessions[index].episodeID, type: type, bytes: bytes,
+                                    createdAt: s.now, s)
                     refused.insert(index)
+                    refusedNow.insert(sessions[index].id)
                 case .transition(let index):
                     // A leave or finalization alone too large: kept due as this device's (its history, completion and queue
                     // decision), never recorded until an explicit retry, and listed under Needs attention.
-                    var fact = transitions.due[index]
-                    fact.refused = .tooLarge
+                    let fact = transitions.due[index]
                     kept.append(fact)
-                    try noteRefusedListening(id: fact.op, episode: fact.transition.episodeID, type: type, bytes: bytes, s)
+                    try noteRefused(.transition, subject: fact.op, episode: fact.transition.episodeID, type: type, bytes: bytes, createdAt: s.now, s)
                 }
             }
         }
@@ -912,24 +911,6 @@ extension FeedLibraryStore {
         }
     }
 
-    /// A session export larger than the server accepts (PROTOCOL §6.13): the session records nothing more until an explicit
-    /// retry, its listening stays on this device (shown, never lost), and Needs attention names the episode, with "Try
-    /// again" and "Keep only on this device". The sync log says so once the write commits.
-    private func refuseExport(_ session: inout ServerSyncSession, type: String, bytes: Int, _ s: RecordingSession) throws {
-        session.exportRefused = .tooLarge
-        try noteRefusedListening(id: session.id, episode: session.episodeID, type: type, bytes: bytes, s)
-    }
-
-    /// Needs attention's item for refused listening (a session, or a leave or finalization), by its episode.
-    private func noteRefusedListening(id: String, episode: Int64, type: String, bytes: Int, _ s: RecordingSession) throws {
-        var record: ContractObject = ["episode": .integer(episode)]
-        if let title = try loadEpisode(episode)?.details.title { record["title"] = .string(title) }
-        try s.writer.execute("INSERT INTO ntp_attention(id, kind, record, created_at) VALUES (?, 'listening_refused', ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, record = excluded.record",
-                             [.text(id), .blob(try ContractJSON.object(record).canonicalData()), .integer(s.now)])
-        s.capture.refusedExport = true
-        s.capture.afterCommit.append { $0.noteServerDiagnostic("too_large", "\(ServerLogValue.type(type)) \(bytes) bytes: listening kept on this device") }
-    }
-
     /// Before the player's episode is cut loose from the account (PROTOCOL §6.8): what its journal holds that no fact carries
     /// yet, listening saved before the removal, is exported now, each session under the author and generation it was played
     /// under (an unbound session under the generation the episode was loaded under), never a later one. A session that
@@ -939,14 +920,12 @@ extension FeedLibraryStore {
     /// stays unsent.
     /// `closed`: the generation the removal closed, for a session that was never bound.
     func exportJournalBeforeDetach(_ episodeID: Int64, closed: String?, now: Int64) throws {
-        guard let context = serverContext else { return }
+        let context = try serverLibraryContext()
         var sessions = try syncSessions("state != 'pending' AND episode_id = ?", [.integer(episodeID)])
         var transitions = try transitionState()
         guard !sessions.isEmpty || transitions.due.contains(where: { $0.transition.episodeID == episodeID }) else { return }
-        for index in sessions.indices where sessions[index].exportRefused == .tooLarge { sessions[index].exportRefused = nil }
-        for index in transitions.due.indices where transitions.due[index].transition.episodeID == episodeID && transitions.due[index].refused == .tooLarge {
-            transitions.due[index].refused = nil
-        }
+        try database.execute("DELETE FROM ntp_refused WHERE local_episode = ? AND disposition = 'refused' AND kind IN ('session', 'transition')",
+                             [.integer(episodeID)])
         let podcast = try database.rows("SELECT podcast_id FROM ntp_episodes WHERE local_id = ?", [.integer(episodeID)]).first?.first?.text
         let loaded = transitions.current.flatMap { $0.episodeID == episodeID ? $0.generation : nil } ?? closed
         for index in sessions.indices {
@@ -963,7 +942,7 @@ extension FeedLibraryStore {
         let capture = ChangeCapture(clientTime: Date(timeIntervalSince1970: Double(now) / 1_000))
         capture.playbackDue = true
         let s = RecordingSession(intent: .remote, capture: capture,
-                                 writer: ServerOutboxWriter(database: database, context: context, failAfter: nil, factBound: factBoundOverride),
+                                 writer: outboxWriter(context, injectsFailure: false),
                                  clientTime: now, now: now)
         try recordPlaybackDue(s, episode: episodeID)
         if s.writer.writes > 0 { activeCapture?.afterCommit.append { $0.noteServerOutboxChanged() } }
@@ -1114,9 +1093,10 @@ extension FeedLibraryStore {
     /// A session kept on this device is cut locally at its whole contribution: the reset covers its listening here as the
     /// server's cut covers what it exported.
     func notePendingStatisticsCut(_ s: RecordingSession, main: String, deferred: [String: String]) throws {
+        let refusals = try self.refusals()
         for var session in try syncSessions("state != 'pending'") {
             var changed = false
-            if session.exportRefused == .keptLocal { session.localCut = session.contribution; changed = true }
+            if refusals.state(session: session.id) == .kept { session.localCut = session.contribution; changed = true }
             if session.startRecorded, let latest = session.exports.last(where: { $0.void != true }) {
                 var op: String? = main
                 if let registration = session.registrationOp,
@@ -1133,7 +1113,9 @@ extension FeedLibraryStore {
     /// `time`. Returns each covered session's earlier cut, for the removal's Undo.
     func noteLocalHistoryCut(_ s: RecordingSession, episode: Int64?, time: Int64) throws -> [(session: String, previous: Int64?)] {
         var covered: [(session: String, previous: Int64?)] = []
-        for var session in try keptSessions(episode: episode) {
+        let refusals = try self.refusals()
+        let kept = "session_id IN (SELECT subject FROM ntp_refused WHERE kind = 'session' AND disposition = 'kept')"
+        for var session in try episode.map({ try syncSessions("episode_id = ? AND \(kept)", [.integer($0)]) }) ?? syncSessions(kept) {
             covered.append((session.id, session.localHistoryCut))
             session.localHistoryCut = max(session.localHistoryCut ?? time, time)
             try storeSyncSession(session, s.writer.execute)
@@ -1141,7 +1123,7 @@ extension FeedLibraryStore {
         // A leave or finalization kept on this device, the same.
         var transitions = try transitionState()
         var changed = false
-        for index in transitions.due.indices where transitions.due[index].refused == .keptLocal
+        for index in transitions.due.indices where refusals.state(of: transitions.due[index]) == .kept
             && (episode == nil || transitions.due[index].transition.episodeID == episode) {
             covered.append((transitions.due[index].op, transitions.due[index].localHistoryCut))
             transitions.due[index].localHistoryCut = max(transitions.due[index].localHistoryCut ?? time, time)
@@ -1154,37 +1136,19 @@ extension FeedLibraryStore {
     /// An Undo of a removal gives the kept sessions and transitions it covered their earlier history cut back.
     func restoreLocalHistoryCuts(_ s: RecordingSession, _ covered: [(session: String, previous: Int64?)]) throws {
         var transitions = try transitionState()
+        let refusals = try self.refusals()
         var changed = false
         for (id, previous) in covered {
             if var session = try syncSession(id) {
-                guard session.exportRefused == .keptLocal else { continue }
+                guard refusals.state(session: id) == .kept else { continue }
                 session.localHistoryCut = previous
                 try storeSyncSession(session, s.writer.execute)
-            } else if let index = transitions.due.firstIndex(where: { $0.op == id && $0.refused == .keptLocal }) {
+            } else if let index = transitions.due.firstIndex(where: { $0.op == id && refusals.state(of: $0) == .kept }) {
                 transitions.due[index].localHistoryCut = previous
                 changed = true
             }
         }
         if changed { try storeTransitionState(transitions, s.writer.execute) }
-    }
-
-    /// Leaves and finalizations the server refused as too large (of `episode`, or all).
-    func refusedTransitions(episode: Int64? = nil) throws -> [ServerTransitionFact] {
-        try transitionState().due.filter { $0.refused == .tooLarge && (episode == nil || $0.transition.episodeID == episode) }
-    }
-
-    /// Sessions kept on this device (of `episode`, or all).
-    func keptSessions(episode: Int64? = nil) throws -> [ServerSyncSession] {
-        let kept = "CAST(record AS TEXT) LIKE '%\"exportRefused\":\"kept_local\"%'"
-        guard let episode else { return try syncSessions(kept) }
-        return try syncSessions("episode_id = ? AND \(kept)", [.integer(episode)])
-    }
-
-    /// Sessions whose listening the server refused as too large (of `episode`, or all).
-    func refusedSessions(episode: Int64? = nil) throws -> [ServerSyncSession] {
-        let refused = "CAST(record AS TEXT) LIKE '%\"exportRefused\":\"too_large\"%'"
-        guard let episode else { return try syncSessions(refused) }
-        return try syncSessions("episode_id = ? AND \(refused)", [.integer(episode)])
     }
 
     /// In the unit that applies a commit (PROTOCOL §6.8): this library's session facts the commit refused add nothing

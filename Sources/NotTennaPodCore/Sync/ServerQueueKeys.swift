@@ -37,7 +37,7 @@ extension FeedLibraryStore {
             try s.writer.execute("DELETE FROM ntp_queue_keys WHERE episode_id = ?", [.integer(id)])
         }
         var restore: (episodeID: Int64, key: StoredQueueKey)?
-        if let undo = s.capture.queueRestore, let old = queueRemovalKeys[undo.operationID] { restore = (undo.episodeID, old) }
+        if let undo = s.capture.queueRestore, case .queueKey(let old)? = serverState.undo(for: undo.operationID) { restore = (undo.episodeID, old) }
         var deviceOnly = Set<Int64>()
         for id in order where try isDeviceOnly(id, s) { deviceOnly.insert(id) }
         let planned = try Self.planQueueKeys(order: order, stored: stored, forced: Set(s.capture.movedQueueEpisodes),

@@ -71,14 +71,14 @@ import Testing
         for path in ["late.mp3", "late-no-length.mp3"] {
             await #expect(throws: FeedBodyLimitExceeded.self, "\(path)") {
                 _ = try await reader.artwork(EmbeddedChapterImage(offset: Int64(late.count - picture.count), length: picture.count),
-                                             url: URL(string: "http://chapter-media.invalid/\(path)")!, budget: budget)
+                                             url: URL(string: "http://chapter-media.invalid/\(path)")!, allowance: .init(bytes: budget, restricted: false, pathLocked: false))
             }
         }
         let reference = EmbeddedChapterImage(offset: 1024 * 1024, length: picture.count)
-        #expect(try await reader.artwork(reference, url: URL(string: "http://chapter-media.invalid/early.mp3")!, budget: budget) == picture)
+        #expect(try await reader.artwork(reference, url: URL(string: "http://chapter-media.invalid/early.mp3")!, allowance: .init(bytes: budget, restricted: false, pathLocked: false)) == picture)
         // A response that ends before the picture gives no picture.
         await #expect(throws: (any Error).self) {
-            _ = try await reader.artwork(reference, url: URL(string: "http://chapter-media.invalid/short.mp3")!, budget: budget)
+            _ = try await reader.artwork(reference, url: URL(string: "http://chapter-media.invalid/short.mp3")!, allowance: .init(bytes: budget, restricted: false, pathLocked: false))
         }
         // One request each: nothing is retried.
         #expect(proxy.requests.count == 4)
@@ -100,7 +100,7 @@ import Testing
         defer { proxy.stop(); signal.finish() }
         let reader = RemoteChapterMediaReader(proxy: .init(kind: .http, host: "127.0.0.1", port: proxy.url.port!))
         let url = URL(string: "http://chapter-media.invalid/long-\(declaresLength)-\(budget).mp3")!
-        let read = try await reader.artworkTransfer(EmbeddedChapterImage(offset: Int64(offset), length: picture.count), url: url, budget: budget)
+        let read = try await reader.artworkTransfer(EmbeddedChapterImage(offset: Int64(offset), length: picture.count), url: url, allowance: .init(bytes: budget, restricted: false, pathLocked: false))
         #expect(read.picture == picture)
         let end = offset + picture.count
         #expect(read.received >= end && read.received <= end + 128 * 1024, "received \(read.received) for a picture ending at \(end)")
@@ -165,7 +165,7 @@ import Testing
         defer { proxy.stop() }
         let reader = RemoteChapterMediaReader(proxy: .init(kind: .http, host: "127.0.0.1", port: proxy.url.port!))
         #expect(try await reader.artwork(EmbeddedChapterImage(offset: Int64(offset), length: picture.count),
-                                         url: URL(string: "http://chapter-media.invalid/edge.mp3")!, budget: budget) == picture)
+                                         url: URL(string: "http://chapter-media.invalid/edge.mp3")!, allowance: .init(bytes: budget, restricted: false, pathLocked: false)) == picture)
     }
     /// A proxy that asks for its login does not use up one of the 20 redirects a picture may follow.
     @Test func proxyChallengeDoesNotUseARedirect() async throws {
@@ -200,7 +200,7 @@ import Testing
         let finished = Mutex(false)
         let load = Task {
             defer { finished.withLock { $0 = true } }
-            return try await reader.artwork(EmbeddedChapterImage(offset: 30 * 1024 * 1024, length: 100_000), url: url, budget: 5 * 1024 * 1024)
+            return try await reader.artwork(EmbeddedChapterImage(offset: 30 * 1024 * 1024, length: 100_000), url: url, allowance: .init(bytes: 5 * 1024 * 1024, restricted: false, pathLocked: false))
         }
         let deadline = ContinuousClock.now + .seconds(10)
         while proxy.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }

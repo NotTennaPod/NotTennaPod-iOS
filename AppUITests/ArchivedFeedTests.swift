@@ -7,11 +7,7 @@ final class ArchivedFeedTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18768/selection.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18768/selection.xml")
         XCTAssertTrue(app.buttons["feedListMore"].waitForExistence(timeout: 10))
         app.buttons["feedListMore"].tap(); app.buttons["removeArchiveFeed"].tap()
         XCTAssertTrue(app.buttons["archiveFeed"].waitForExistence(timeout: 5)); app.buttons["archiveFeed"].tap()
@@ -32,7 +28,7 @@ final class ArchivedFeedTests: XCTestCase {
         XCTAssertFalse(app.buttons["restoreFeed"].exists); XCTAssertFalse(app.staticTexts["feedUpdatesDisabled"].exists)
         app.terminate(); app.launch(); app.buttons["SubscriptionFragment"].tap()
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 10)); app.buttons["subscriptionFeed-1"].tap()
-        XCTAssertTrue(app.buttons["feedFilter"].waitForExistence(timeout: 5)); XCTAssertTrue(app.buttons["episode-action-1"].exists)
+        XCTAssertTrue(app.buttons["feedFilter"].waitUntilExists(timeout: 5)); XCTAssertTrue(app.buttons["episode-action-1"].exists)
         XCTAssertFalse(app.buttons["restoreFeed"].exists)
     }
 }

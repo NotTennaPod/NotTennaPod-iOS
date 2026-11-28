@@ -218,7 +218,6 @@ enum ServerFullReprojection {
 extension FeedLibraryStore {
     /// This library's registrations still waiting for their resolution, with their local feeds.
     func pendingServerRegistrations() throws -> [String: Int64?] {
-        guard serverContext != nil else { return [:] }
         var result: [String: Int64?] = [:]
         for row in try database.rows("SELECT op_id, feed_id FROM ntp_registrations WHERE state = 'pending'") {
             if let op = row[0].text { result[op] = row[1].integer }
@@ -228,7 +227,7 @@ extension FeedLibraryStore {
 
     /// The drafts these registrations' materialization turns into facts (the publication's work, PROTOCOL §6.8).
     func serverDraftCount(registrations: [String]) throws -> Int {
-        guard serverContext != nil, !registrations.isEmpty else { return 0 }
+        guard !registrations.isEmpty else { return 0 }
         return Int(try database.scalar("SELECT count(*) FROM ntp_drafts WHERE registration_op IN (SELECT value FROM json_each(?))",
                                        [.text(ContractJSON.array(registrations.map(ContractJSON.string)).canonicalText)]))
     }
@@ -251,7 +250,7 @@ extension FeedLibraryStore {
                                  crash: (@Sendable (String) throws -> Void)?, ticket: ServerPublicationTicket? = nil,
                                  workLimit: Int? = nil, history: ServerHistoryOracle? = nil,
                                  resolutions: [ServerDecision] = [], budget: Int64? = nil) throws -> ServerUnitResult {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+        let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         try database.execute("ATTACH DATABASE ? AS full", [.text(build.url.path)])
         defer { try? database.execute("DETACH DATABASE full") }

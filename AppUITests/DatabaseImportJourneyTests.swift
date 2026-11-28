@@ -100,7 +100,7 @@ import XCTest
         tap("databaseImportRestart")
 
         // Fresh application state: the restored library, nothing playing.
-        XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["navigationMore"].waitUntilExists(timeout: 20))
         XCTAssertFalse(app.buttons["miniPlayerOpen"].waitForExistence(timeout: 3), "Playback of the replaced library ended")
         destination("QueueFragment", title: "Queue")
         XCTAssertTrue(app.buttons["episode-20"].waitForExistence(timeout: 15), app.debugDescription)
@@ -111,7 +111,7 @@ import XCTest
 
         app.terminate(); app.launch()
         destination("QueueFragment", title: "Queue")
-        XCTAssertTrue(app.buttons["episode-20"].waitForExistence(timeout: 15), "Relaunch keeps the restored library")
+        XCTAssertTrue(app.buttons["episode-20"].waitUntilExists(timeout: 15), "Relaunch keeps the restored library")
         app.terminate()
     }
 

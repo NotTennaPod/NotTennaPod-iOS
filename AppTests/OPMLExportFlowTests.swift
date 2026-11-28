@@ -89,8 +89,8 @@ struct OPMLExportFlowTests {
 
     @Test func suggestedNameUsesLaunchDateInUSFormat() throws {
         let instant = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01T00:00:00Z
-        #expect(DocumentExportOperation.suggestedName(now: instant, timeZone: .gmt) == "nottennapod-feeds-2026-01-01.opml")
-        #expect(DocumentExportOperation.suggestedName(now: instant, timeZone: try #require(TimeZone(identifier: "America/Los_Angeles")))
+        #expect(ExportFileName.opml(at: instant, timeZone: .gmt) == "nottennapod-feeds-2026-01-01.opml")
+        #expect(ExportFileName.opml(at: instant, timeZone: try #require(TimeZone(identifier: "America/Los_Angeles")))
             == "nottennapod-feeds-2025-12-31.opml")
     }
 
@@ -151,10 +151,10 @@ struct OPMLExportFlowTests {
         let data = Data((0..<65_536).map { UInt8($0 % 251) }), complete = directory.appendingPathComponent("complete.db")
         try await DocumentExportOperation.sizeVerifiedWrite(data, to: complete)
         #expect(try Data(contentsOf: complete) == data)
-        #expect(throws: DocumentExportOperation.IncompleteWrite(expected: 65_536, actual: 4_096)) {
+        #expect(throws: IncompleteDatabaseWrite(expected: 65_536, actual: 4_096)) {
             try DocumentExportOperation.verifyWrittenSize(expected: 65_536, actual: 4_096)
         }
-        #expect(DocumentExportOperation.IncompleteWrite(expected: 65_536, actual: 4_096).errorDescription
+        #expect(IncompleteDatabaseWrite(expected: 65_536, actual: 4_096).errorDescription
                 == "Unable to write entire database. Expected to write 66 KB, but wrote 4 KB.")
     }
 

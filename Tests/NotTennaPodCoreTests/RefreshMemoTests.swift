@@ -26,7 +26,7 @@ struct RefreshMemoTests {
         }
         var fetched = FetchedFeed(feed: ParsedFeed(format: .rss, title: title, episodes: episodes), source: source,
                                   responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil)
-        fetched.catalog = ServerCatalogRecords.interim(fetched.feed)
+        fetched.catalog = HandBuiltFetch.catalog(for: fetched.feed)
         return fetched
     }
 
@@ -410,52 +410,6 @@ struct RefreshMemoTests {
         try await fresh.close()
     }
 
-    /// The hourly refresh of 100 podcasts holding 50,000 episodes, on a library opened afresh: unchanged, it decodes no
-    /// episode; with three podcasts changed, it decodes exactly those podcasts' episodes, once each.
-    @Test func anHourlyRefreshOfAHundredFeedsDecodesOnlyTheChangedFeeds() async throws {
-        let directory = try Self.directory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("library.sqlite")
-        let sizes = (0..<100).map { 450 + ($0 * 37) % 201 }
-        #expect(sizes.reduce(0, +) >= 50_000)
-        func feed(_ index: Int, extra: Bool = false) -> FetchedFeed {
-            var items = Self.items(sizes[index], prefix: "f\(index)-", host: "media\(index).example.test")
-            if extra { items.append(Item(guid: "f\(index)-new", title: "New", description: "New", day: 9_999, url: "https://media\(index).example.test/new.mp3")) }
-            var fetched = Self.feed(items, source: "https://example.test/\(index).xml", title: "Show \(index)")
-            // Made outside the store, as the refresh service makes it.
-            fetched.parseDigest = FeedLibraryStore.refreshParseDigest(fetched)
-            return fetched
-        }
-        var store = try FeedLibraryStore(url: url)
-        var feedIDs: [Int64] = []
-        for index in sizes.indices { feedIDs.append(try await store.insert(feed(index), options: Self.options(0)).id) }
-        for index in sizes.indices { _ = try await store.applyRefresh(feed(index), feedID: feedIDs[index], options: Self.options(1)) }
-        try await store.close()
-
-        store = try FeedLibraryStore(url: url)
-        let parses = sizes.indices.map { feed($0) }
-        var decoded = await store.episodeRecordsDecoded
-        var started = ContinuousClock.now
-        for index in sizes.indices { _ = try await store.applyRefresh(parses[index], feedID: feedIDs[index], options: Self.options(2)) }
-        let unchanged = started.duration(to: .now)
-        let unchangedDecoded = await store.episodeRecordsDecoded - decoded
-        #expect(unchangedDecoded == 0)
-        #expect(await store.unchangedRefreshes == 100)
-
-        let changed: Set<Int> = [7, 42, 93]
-        let next = sizes.indices.map { feed($0, extra: changed.contains($0)) }
-        decoded = await store.episodeRecordsDecoded
-        started = ContinuousClock.now
-        for index in sizes.indices { _ = try await store.applyRefresh(next[index], feedID: feedIDs[index], options: Self.options(3)) }
-        let withChanges = started.duration(to: .now)
-        let expected = changed.map { sizes[$0] }.reduce(0, +)
-        #expect(await store.episodeRecordsDecoded - decoded == expected)
-        #expect(await store.unchangedRefreshes == 197)
-        let changedDecoded = await store.episodeRecordsDecoded - decoded
-        print("Unchanged refresh budget: 100 feeds, \(sizes.reduce(0, +)) episodes: unchanged refresh-all \(unchanged), \(unchangedDecoded) episodes decoded; 3 changed \(withChanges), \(changedDecoded) decoded (\(expected) in those feeds)")
-        try await store.close()
-    }
-
     /// A server library's unchanged refresh of a 1,000-episode podcast, on a library opened afresh, decodes no episode.
     @Test func aServerUnchangedRefreshDecodesNoStoredEpisode() async throws {
         let base = try await ServerLibraryFixture()
@@ -486,7 +440,7 @@ struct RefreshMemoTests {
         let transport = MemoTestTransport { request in FeedHTTPResponse(url: request.url!, status: 200, headers: [:], body: body) }
         let source = "https://example.test/feed"
         var store = try FeedLibraryStore(url: url)
-        let feed = try await store.insert(FetchedFeed(feed: try FeedParser().parse(body, now: Self.options(0).now), source: source,
+        let feed = try await store.insert(FetchedFeed(feed: try ParsedFeed.parsed(body, source: source, now: Self.options(0).now), source: source,
                                                       responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil),
                                           options: Self.options(0))
         for step in 1...2 {

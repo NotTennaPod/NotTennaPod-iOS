@@ -53,10 +53,16 @@ public struct PlaybackLibraryData: Codable, Equatable, Sendable {
 
     public init(url: URL) throws {
         self.url = url
-        let value = try SavedState.contents(of: url).map { try JSONDecoder().decode(PlaybackLibraryData.self, from: $0) }
-            ?? PlaybackLibraryData()
+        value = try Self.value(in: url) ?? PlaybackLibraryData()
+    }
+
+    /// The data saved in `url`, read and validated as the store reads it; nil when there is none.
+    public nonisolated static func value(in url: URL) throws -> PlaybackLibraryData? {
+        guard let value = try SavedState.contents(of: url).map({ try JSONDecoder().decode(PlaybackLibraryData.self, from: $0) }) else {
+            return nil
+        }
         try value.speeds.validate()
-        self.value = value
+        return value
     }
 
     public func update(_ change: (inout PlaybackLibraryData) throws -> Void) throws {

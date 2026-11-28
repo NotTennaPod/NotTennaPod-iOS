@@ -30,7 +30,7 @@ extension FeedLibraryStore {
     public func installRestoredLibrary(_ library: AndroidDatabaseRestore.Library, carrying carry: RestoreCarryOver) throws {
         try Task.checkCancellation()
         // A database import would bring a library into the account from the phone (PROTOCOL §11.5).
-        guard serverContext == nil else { throw ServerRecordingError.refusedInServerLibrary("database import") }
+        guard !isServerLibrary else { throw ServerRecordingError.refusedInServerLibrary("database import") }
         try database.transaction {
             guard try database.scalar("SELECT count(*) FROM feeds") == 0 else { throw FeedLibraryError.invalidMutation }
             // The derived list keys are made once for the whole library at the end, not per row (schema 21).

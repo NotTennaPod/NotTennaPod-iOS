@@ -131,11 +131,21 @@ public actor FeedLibraryStore {
     /// The feed-credential Keychain store (adopted by `FeedAuthentication`), which a server library uses to keep a
     /// subscription URL's userinfo as the feed's credentials secret. Unused in a standalone library.
     let credentialVault = Mutex<(any SynchronizationCredentialStore)?>(nil)
+    /// What a server library's store keeps between its transactions for this opening (`ServerStoreState`).
+    var serverState = ServerStoreState()
+    /// The capture of the `write(intent:)` transaction in progress, in a server library: what an action tells the recorder.
+    var activeCapture: ChangeCapture? {
+        get { serverState.capture }
+        set { serverState.capture = newValue }
+    }
+#if NTP_TEST_SEAMS
+    // The store's test-only members (test builds only, `NTP_TEST_SEAMS`): counters of its work, the switches of the
+    // differential references and sync's seams. The app's builds have none of them.
     /// Feeds whose episode records were read (`loadFeed`), for tests of avoided whole-feed reads. Nothing decoded is kept
     /// between reads: a feed's episodes are read from the database each time a caller needs them.
     private(set) var feedEpisodeReads = 0
     /// Whole-library screen reads (`snapshot()` and `screenSnapshot()`), for the screens' budgets.
-    public internal(set) var snapshotReads = 0
+    var snapshotReads = 0
     /// Durable write commits made by this store, for tests of batched work.
     var writeCommits: Int { database.writeCommits }
     /// A refresh reads each of its feed's server tables once and hands what it read on (the merge's observed hashes to the
@@ -147,27 +157,16 @@ public actor FeedLibraryStore {
     private(set) var episodeRecordsDecoded = 0
     /// Refreshes that were identical to their feed's last applied one and wrote only its header, for tests.
     var unchangedRefreshes = 0
-    /// Whether the routine readers that have a keyed path (automatic download, file owners, the bulk Inbox and
-    /// history clears, sync action matching, notification counts) take it once the derived keys are complete. Tests turn it
-    /// off for the canonical reference.
-    var keyedReadsEnabled = true
-    var keyedReads: Bool { derived.isReady && keyedReadsEnabled }
     /// Whether refreshes read and keep the refresh memo (`FeedRefreshMemo`). Tests turn it off for the differential
     /// reference.
     var refreshMemoEnabled = true
-    /// Whether this library's server tables have the triggers that retire a feed's refresh memo (`ServerExchangeTables`).
-    var refreshMemoGuarded: Bool?
     /// What the store's connection has done so far (tests compare two readings).
     var work: StoreWork {
         .init(recordsDecoded: recordsDecoded, statements: database.statementsRun, steps: database.statementSteps,
-              pages: database.pagesTouched, commits: database.writeCommits)
+              pages: database.pagesFetched, commits: database.writeCommits)
     }
     /// The connection's current `PRAGMA synchronous` (2 = FULL), for tests.
     func synchronousMode() throws -> Int64 { try database.scalar("PRAGMA synchronous") }
-    /// The server library's identity (`ntp_library`), nil in a standalone library (PROTOCOL §15.4).
-    var serverContext: ServerLibraryContext?
-    /// The capture of the `write(intent:)` transaction in progress, in a server library.
-    var activeCapture: ChangeCapture?
     /// Test failure injection: the recorder fails right after its Nth write (PROTOCOL §15.2).
     var recorderFailureInjection: Int?
     /// Test-only: the fact bound in place of the one the server advertised (PROTOCOL §6.13).
@@ -181,35 +180,11 @@ public actor FeedLibraryStore {
     nonisolated let owedReplayTransactions = Mutex(0)
     var owedReplayTrace: [OwedReplayTransaction]?
     var owedTransactionWrites = 0
-    /// Undo offers' recording state, kept with the in-memory receipts (PROTOCOL §15.2): the removed queue key and the
-    /// history removal's cuts.
-    var queueRemovalKeys: [UUID: StoredQueueKey] = [:]
-    var historyRemovalCuts: [UUID: [RecordedFact]] = [:]
-    /// The removal's local cuts of listening kept on this device, each session's earlier cut, for the Undo.
-    var historyRemovalLocalCuts: [UUID: [(session: String, previous: Int64?)]] = [:]
-    /// Wake hints for the server sync scheduler: a local action recorded facts (PROTOCOL §6.4, push 2 s later).
-    var serverOutboxListeners: [UUID: AsyncStream<Void>.Continuation] = [:]
-    /// Sync log lines from the store (PROTOCOL §15.5): writes the recorder refused (an unmapped change, PROTOCOL §15.2) and owed facts
-    /// recorded late, each noted once its transaction committed, logged by the next exchange outside the write lock.
-    var serverDiagnostics: [(kind: String, detail: String)] = []
-    /// Why observations since the last exchange differed from their canonical records, by field name (the first-refresh
-    /// diagnosis).
-    var observationTally = ObservationDifferenceTally()
-    /// Owed queue additions the last successful `replayOwedStep` recorded.
-    var owedStepAdds = 0
-    /// This opening of the library (PROTOCOL §8): a playback session journaled by an earlier one is
-    /// from an earlier process, its saves exported passively.
-    let playbackIncarnation = ContractIdentity.randomUUID()
-    /// The restart export (PROTOCOL §8.2) has not run for this opening yet.
-    var playbackRestartPending = true
-    /// Feeds whose deferred observations a refresh of this process is recording with its parse (PROTOCOL §9.4).
-    var drainingObservationFeeds: Set<Int64> = []
-    /// The connection's log of what local writes touch (`ServerTouches`), once created; a new epoch is a new log.
-    var touchEpoch: UUID?
-    /// Tables the log covers that did not exist when it was created (the recovery holds before
-    /// their first use):
-    /// their triggers are installed when they appear, under a new epoch.
-    var touchTablesMissing: Set<String> = []
+#else
+    /// The app's refreshes share their reads and keep the refresh memo (the switched-off forms are tests' references).
+    var refreshSharesReads: Bool { true }
+    var refreshMemoEnabled: Bool { true }
+#endif
 
     /// `ownedRoot`: the folder holding the library's `media/` when it is not the database's own folder (a converted
     /// library opened before a Keep at logout has published it, PROTOCOL §15.4).
@@ -219,9 +194,8 @@ public actor FeedLibraryStore {
         databaseURL = url
         derived = DerivedReadiness(ready: try LibrarySchema21.isComplete(database))
         self.synchronizationClock = synchronizationClock
-        serverContext = try Self.loadServerContext(database)
-        if serverContext != nil { try ServerExchangeTables.create(database) }
-        isServerLibraryAtOpen = serverContext != nil
+        isServerLibrary = try ServerLibraryContext.stored(database) != nil
+        if isServerLibrary { try ServerExchangeTables.create(database) }
         readOnly = false
         identityAtOpen = try database.libraryIdentity()
         (changes, syncChanges) = try Self.connectChanges(database, library: identityAtOpen?.identity)
@@ -252,9 +226,10 @@ public actor FeedLibraryStore {
     /// first attachment changes a new library's identity afterwards; `libraryIdentity()` reads the current row.
     public nonisolated let identityAtOpen: LibraryIdentity?
 
-    /// Whether the library was a server library when the store opened, for the screens' synchronous reads (a live
-    /// graph's library never changes kind while open; only a new library's provisioning makes one a server library).
-    public nonisolated let isServerLibraryAtOpen: Bool
+    /// Whether the library is a server library (PROTOCOL §15.4): its `ntp_library` row exists. Decided once, when the store
+    /// opens: a store's library never changes kind while it is open (provisioning makes a server library of a library no
+    /// store has open, `initializeServerLibrary(at:)`; Keep converts one while every store of it is closed).
+    public nonisolated let isServerLibrary: Bool
 
     /// A read-only store over a library no graph has open (an inactive or previous library, PROTOCOL §11.5): it neither
     /// migrates nor writes, and any write fails. Only for reading a whole library once (an export's source).
@@ -264,18 +239,22 @@ public actor FeedLibraryStore {
         let current = try database.scalar("PRAGMA user_version") >= 21 ? try LibrarySchema21.isComplete(database) : false
         derived = DerivedReadiness(ready: current)
         synchronizationClock = { Date() }
-        serverContext = try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'ntp_library'") == 1
-            ? try Self.loadServerContext(database) : nil
-        isServerLibraryAtOpen = serverContext != nil
+        isServerLibrary = try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'ntp_library'") == 1
+            ? ServerLibraryContext.stored(database) != nil : false
         readOnly = true
         identityAtOpen = try database.libraryIdentity()
         (changes, syncChanges) = try Self.connectChanges(database, library: identityAtOpen?.identity)
-        if serverContext != nil {
-            // The exchange's tables a library-wide read names; a server library that never ran an exchange has none,
-            // which reads as nothing hidden. Empty TEMP tables of this connection only; the library's data never changes.
+        // The hidden-row tables the visibility rule reads (`LibraryVisibility`) came with schema 21; a library from before
+        // it has none, which reads as nothing hidden. Empty TEMP tables of this connection only; the library's data never
+        // changes.
+        var missing: [String] = []
+        for table in ["ntp_hidden_feeds", "ntp_hidden_episodes"]
+        where try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", [.text(table)]) == 0 {
+            missing.append(table)
+        }
+        if !missing.isEmpty {
             try database.execute("PRAGMA query_only = OFF")
-            for table in ["ntp_hidden_feeds", "ntp_hidden_episodes"]
-            where try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", [.text(table)]) == 0 {
+            for table in missing {
                 try database.execute(table == "ntp_hidden_feeds"
                     ? "CREATE TEMP TABLE ntp_hidden_feeds (feed_id INTEGER PRIMARY KEY, podcast_id TEXT, state TEXT, seq INTEGER)"
                     : "CREATE TEMP TABLE ntp_hidden_episodes (episode_id INTEGER PRIMARY KEY, feed_id INTEGER, seq INTEGER)")
@@ -299,7 +278,6 @@ public actor FeedLibraryStore {
     public func close() throws {
         openReaders?.shutdown()
         readersClosed = true
-        derived.close()
         try database.close()
         changes.finish()
     }
@@ -315,7 +293,7 @@ public actor FeedLibraryStore {
 
     /// The feeds of `loadFeeds`, in its order, as headers only (no episode is read).
     func loadFeedHeaders(skippingPinnedRemovals: Bool = false) throws -> [LibraryFeed] {
-        let shown = skippingPinnedRemovals ? hiddenFeedsCondition("id").map { " WHERE " + $0 } ?? "" : ""
+        let shown = skippingPinnedRemovals ? " WHERE " + LibraryVisibility.feedShown("feeds.id") : ""
         return try database.rows("SELECT id, record FROM feeds\(shown) ORDER BY title COLLATE NOCASE ASC, id").map { row in
             let feed: LibraryFeed = try decode(row[1])
             guard feed.id == row[0].integer, feed.episodes.isEmpty, feed.metadata.episodes.isEmpty else { throw FeedLibraryError.corruptRecord }
@@ -324,8 +302,25 @@ public actor FeedLibraryStore {
     }
 
     public func snapshot() throws -> FeedLibrarySnapshot {
+#if NTP_TEST_SEAMS
         snapshotReads += 1
+#endif
         return try database.transaction(write: false) { try loadSnapshot() }
+    }
+
+    /// A podcast preview's read (`FeedPreviewController`): that podcast as `snapshot()` reads it (its episodes whole, its
+    /// deletion targets and statistics units), and the visible queue as lists show it (for the rows' queue state);
+    /// nothing of the other podcasts. Empty when the podcast is not shown (removed or hidden meanwhile).
+    public func previewSnapshot(feedID: Int64) throws -> FeedLibrarySnapshot {
+        try database.transaction(write: false) {
+            let queue = try loadVisibleQueue().map(\.listProjection)
+            guard !(try isHiddenFeed(feedID)), let feed = try loadFeed(feedID) else { return FeedLibrarySnapshot(feeds: [], queue: queue) }
+            let link = feed.source.isLocalFeedSource ? try localFolder(feedID: feed.id) : nil
+            var targets: [Int64: EpisodeMediaDeletionTarget] = [:]
+            for episode in feed.episodes { targets[episode.id] = Self.mediaDeletionTarget(episode: episode, feed: feed, localFolder: link) }
+            return try FeedLibrarySnapshot(feeds: [feed], queue: queue, deletionTargets: targets,
+                                           statisticsUnits: loadStatisticsUnits(of: [feed]))
+        }
     }
 
     /// `snapshot()` inside the caller's read transaction. `projection`: every episode as lists show it
@@ -392,22 +387,13 @@ public actor FeedLibraryStore {
     /// Every feed, title order. `skippingPinnedRemovals`: library-wide reads leave out a podcast the server removed
     /// while the player still holds one of its episodes (PROTOCOL §6.8); only the player reads it then.
     func loadFeeds(skippingPinnedRemovals: Bool = false, projection: Bool = false) throws -> [LibraryFeed] {
-        let pinned = skippingPinnedRemovals ? hiddenFeedsCondition("f.id").map { " WHERE " + $0 } ?? "" : ""
+        let pinned = skippingPinnedRemovals ? " WHERE " + LibraryVisibility.feedShown("f.id") : ""
         let rows = try database.rows("SELECT f.id FROM feeds f\(pinned) ORDER BY f.title COLLATE NOCASE ASC, f.id")
         let feeds = try rows.map { row in
             guard let id = row[0].integer, let feed = try loadFeed(id, projection: projection) else { throw FeedLibraryError.corruptRecord }
             return feed
         }
         return feeds
-    }
-
-    /// The condition leaving out feeds no library-wide read shows: a pinned removal (PROTOCOL §6.8), in a server library
-    /// also a podcast whose rows change in bounded transactions (staging or removing). A library
-    /// kept at logout keeps its pinned removal in `pinned_feed_removals` (schema 20, PROTOCOL §15.4), which every library reads.
-    func hiddenFeedsCondition(_ column: String) -> String? {
-        let pinned = "\(column) NOT IN (SELECT feed_id FROM pinned_feed_removals)"
-        guard serverContext != nil else { return pinned }
-        return "\(column) NOT IN (SELECT feed_id FROM ntp_hidden_feeds) AND \(column) NOT IN (SELECT feed_id FROM ntp_podcasts WHERE pinned_removal = 1 AND feed_id IS NOT NULL) AND " + pinned
     }
 
     /// A podcast as the screens show it: a hidden one (a removal whose rows are going, or a podcast staged for a unit)
@@ -433,24 +419,16 @@ public actor FeedLibraryStore {
         try database.transaction(write: false) { try loadFeed(id) }
     }
 
-    /// A feed no library-wide read shows: a pinned removal (`pinned_feed_removals`, every library), and in a server
-    /// library a hidden podcast or the server's pinned removal.
+    /// A feed no library-wide read shows (`LibraryVisibility`).
     func isHiddenFeed(_ id: Int64) throws -> Bool {
-        let pinned = try database.scalar("SELECT count(*) FROM pinned_feed_removals WHERE feed_id = ?", [.integer(id)]) > 0
-        guard serverContext != nil else { return pinned }
-        return try pinned || database.scalar("SELECT (SELECT count(*) FROM ntp_hidden_feeds WHERE feed_id = ?) + (SELECT count(*) FROM ntp_podcasts WHERE pinned_removal = 1 AND feed_id = ?)",
-                                             [.integer(id), .integer(id)]) > 0
+        try database.scalar("SELECT NOT (\(LibraryVisibility.feedShown("?1")))", [.integer(id)]) == 1
     }
 
-    /// The episodes of `ids` the screens do not show: of a pinned removal, and in a server library also of a hidden
-    /// feed, or staged and not yet revealed.
+    /// The episodes of `ids` the screens do not show (`LibraryVisibility`): of a podcast no library-wide read shows, or
+    /// staged and not yet revealed.
     func hiddenEpisodeIDs(_ ids: [Int64]) throws -> Set<Int64> {
-        guard !ids.isEmpty else { return [] }
-        let server = serverContext != nil
-        guard try server || database.scalar("SELECT count(*) FROM pinned_feed_removals") > 0 else { return [] }
-        let condition = server
-            ? "e.feed_id IN (SELECT feed_id FROM ntp_hidden_feeds) OR e.feed_id IN (SELECT feed_id FROM ntp_podcasts WHERE pinned_removal = 1 AND feed_id IS NOT NULL) OR e.id IN (SELECT episode_id FROM ntp_hidden_episodes) OR e.feed_id IN (SELECT feed_id FROM pinned_feed_removals)"
-            : "e.feed_id IN (SELECT feed_id FROM pinned_feed_removals)"
+        guard !ids.isEmpty, try database.scalar(LibraryVisibility.anythingHidden) == 1 else { return [] }
+        let condition = "NOT (\(LibraryVisibility.feedShown("e.feed_id")) AND \(LibraryVisibility.episodeShown("e.id")))"
         var hidden: Set<Int64> = []
         for start in stride(from: 0, to: ids.count, by: 500) {
             let chunk = ContractJSON.array(ids[start..<min(ids.count, start + 500)].map(ContractJSON.integer)).canonicalText
@@ -500,7 +478,7 @@ public actor FeedLibraryStore {
                                                   now: Date = Date()) throws -> LibraryFeed {
         try Task.checkCancellation()
         // An OPML import would bring a library into the account from the phone (PROTOCOL §11.5).
-        guard serverContext == nil else { throw ServerRecordingError.refusedInServerLibrary("OPML import") }
+        guard !isServerLibrary else { throw ServerRecordingError.refusedInServerLibrary("OPML import") }
         return try database.transaction {
             // responseURL is transport-only metadata, unused by insertRecord.
             let fetched = FetchedFeed(feed: ParsedFeed(format: .rss, title: entry.title),
@@ -519,11 +497,11 @@ public actor FeedLibraryStore {
                               subscriptionState: FeedSubscriptionState) throws -> LibraryFeed {
         let candidate = LibraryFeed(id: 0, source: fetched.source, metadata: fetched.feed, episodes: [])
         // A server library matches only by normalized URL (PROTOCOL §3.3: different feeds are different podcasts, PROTOCOL §15.2).
-        let serverMatch = try serverContext == nil ? nil : serverLibraryFeed(matching: fetched.source)
+        let serverMatch = try isServerLibrary ? serverLibraryFeed(matching: fetched.source) : nil
         for row in try database.rows("SELECT record FROM feeds ORDER BY title COLLATE NOCASE ASC, id") {
             let existing: LibraryFeed = try decode(row[0])
             let matches: Bool
-            if serverContext != nil {
+            if isServerLibrary {
                 matches = existing.id == serverMatch
             } else if let left = candidate.identifyingValue, let right = existing.identifyingValue {
                 matches = left.utf16.elementsEqual(right.utf16)
@@ -542,8 +520,8 @@ public actor FeedLibraryStore {
         settings.validator = fetched.validator
         let id = try database.allocateID("feed")
         // A server library keeps the first item per derived episode, as the server does (PROTOCOL §9).
-        let server = serverContext != nil && !options.isLocalFeed && !fetched.source.isLocalFeedSource
-        let (population, keys) = server ? serverFirstPopulation(fetched) : (fetched, [])
+        let server = isServerLibrary && !options.isLocalFeed && !fetched.source.isLocalFeedSource
+        let (population, keys) = try server ? serverFirstPopulation(fetched) : (fetched, [])
         var feed = try FeedRefreshMerger.insert(population.feed, feedID: id, source: fetched.source, options: settings) {
             try database.allocateID("episode")
         }
@@ -603,7 +581,7 @@ public actor FeedLibraryStore {
             if !feed.source.isLocalFeedSource {
                 try appendEffect(.init(feedID: feed.id, date: now, kind: .feedAdded(source: feed.source)))
                 for episode in FeedEpisodeSortOrder.dateNewest.sorted(feed.episodes) where episode.userState.playState == .played {
-                    if let action = EpisodeStateSyncAction(episode: episode, feed: feed, played: true, providerConnected: true) {
+                    if let action = EpisodeStateSyncAction(episode: episode, feed: feed, played: true) {
                         try appendEffect(.init(feedID: feed.id, date: now, kind: .episodeStateChanged(action)))
                     }
                 }
@@ -672,8 +650,8 @@ public actor FeedLibraryStore {
         var settings = options
         settings.validator = fetched.validator
         // A server library identifies and files by the record-level parse (PROTOCOL §9.7); local folders never sync (PROTOCOL §7.6).
-        let catalog = serverContext != nil && !current.source.isLocalFeedSource ? fetched.catalog ?? ServerCatalogRecords.interim(fetched.feed) : nil
-        var result = try mergeSnapshot(fetched.feed, into: current, options: settings, catalog: catalog)
+        let catalog = try isServerLibrary && !current.source.isLocalFeedSource ? fetched.serverCatalog() : nil
+        var result = try mergeSnapshot(fetched.feed, into: current, options: settings, catalog: catalog, eligible: fetched.titleEligible)
         if logRecovery { try recordRefreshRecovery(fetched, feedID: feedID, options: options, feed: &result.feed) }
         return result
     }
@@ -697,15 +675,31 @@ public actor FeedLibraryStore {
         }
     }
 
+    /// `eligible`: each incoming item's title evidence (`FetchedFeed.titleEligible`), for a feed that reconciles.
     func mergeSnapshot(_ incoming: ParsedFeed, into current: LibraryFeed,
-                               options: FeedRefreshOptions, catalog: ServerCatalogParse? = nil) throws -> FeedRefreshResult {
+                               options: FeedRefreshOptions, catalog: ServerCatalogParse? = nil, eligible: [Bool] = []) throws -> FeedRefreshResult {
         let feedID = current.id
         let server = try catalog.map { try serverMerge(incoming, catalog: $0, into: current, options: options) }
-        let result = try server?.0 ?? FeedRefreshMerger.merge(incoming, into: current, options: options) { try database.allocateID("episode") }
+        // A standalone remote feed with flagged or keyed rows reconciles; any other merges by Android's rule.
+        let reconciliation = server == nil && !options.isLocalFeed && !current.source.isLocalFeedSource
+            ? try reconciliationState(feedID: feedID) : nil
+        let result: FeedRefreshResult
+        if let server {
+            result = server.0
+        } else if let reconciliation, reconciliation.isActive {
+            result = try FeedRefreshMerger.reconcile(incoming, into: current, options: options, eligible: eligible, state: reconciliation) {
+                try database.allocateID("episode")
+            }
+        } else {
+            result = try FeedRefreshMerger.merge(incoming, into: current, options: options) { try database.allocateID("episode") }
+        }
         let cleanup = result.removedEpisodes.isEmpty ? nil : try captureEpisodeRemoval(
             result.removedEpisodes, feed: current, now: options.now)
         // `current` was read in this transaction and nothing wrote its episodes since: the capture takes their before from it.
         try save(result.feed, previous: current, previousIsStored: refreshSharesReads)
+        if let before = reconciliation, let after = result.reconciliation {
+            try saveReconciliation(feedID: feedID, before: before, after: after)
+        }
         for item in server?.1 ?? [] { try saveServerLocalItem(item, feedID: feedID) }
         for episode in result.removedEpisodes {
             try captureEpisodeDeletion(episode, feedID: feedID)
@@ -753,12 +747,15 @@ public actor FeedLibraryStore {
     /// `projection`: each episode as lists show it (`LibraryEpisode.listProjection`), its show notes and chapters left out
     /// by SQLite, never decoded. A projection is only ever read: no writer takes one (`EpisodeWriteScope`).
     func loadFeed(_ id: Int64, projection: Bool = false) throws -> LibraryFeed? {
-        guard let row = try database.rows("SELECT record FROM feeds WHERE id = ?", [.integer(id)]).first else { return nil }
+        guard let row = try database.rows("SELECT record, \(LibraryVisibility.anyEpisodeStaged) FROM feeds WHERE id = ?", [.integer(id)]).first else { return nil }
         var feed: LibraryFeed = try decode(row[0])
         guard feed.id == id, feed.episodes.isEmpty, feed.metadata.episodes.isEmpty else { throw FeedLibraryError.corruptRecord }
+#if NTP_TEST_SEAMS
         feedEpisodeReads += 1
-        // A server library leaves out new episodes staged for a unit that has not revealed them.
-        let hidden = serverContext != nil ? " AND id NOT IN (SELECT episode_id FROM ntp_hidden_episodes)" : ""
+#endif
+        // New episodes staged for a unit that has not revealed them are left out (`LibraryVisibility`); while none is staged
+        // (always in a standalone library, and between a server library's exchanges) every row is shown.
+        let hidden = row[1].integer == 1 ? " AND " + LibraryVisibility.episodeShown("episodes.id") : ""
         let record = projection ? LibraryEpisode.listProjectionSQL("record") : "record"
         feed.episodes = try database.rows("SELECT id, \(record) FROM episodes WHERE feed_id = ?\(hidden) ORDER BY pubdate DESC, id", [.integer(id)])
             .map { row in
@@ -772,8 +769,10 @@ public actor FeedLibraryStore {
     /// An episode projection (`LibraryEpisode.listProjectionSQL`): JSON text.
     func decodeProjection(_ value: LibrarySQLValue) throws -> LibraryEpisode {
         guard case .text = value, let data = value.recordData else { throw FeedLibraryError.corruptRecord }
+#if NTP_TEST_SEAMS
         recordsDecoded += 1
         episodeRecordsDecoded += 1
+#endif
         return try JSONDecoder.libraryRecord(LibraryEpisode.self, from: data)
     }
 
@@ -920,7 +919,7 @@ public actor FeedLibraryStore {
 
     /// Feed header and episode records: sorted keys make equal values encode to equal bytes (plain
     /// `JSONEncoder` key order varies), so unchanged records are recognised and not rewritten.
-    private static func encodeRecord<T: Encodable>(_ value: T) throws -> Data {
+    static func encodeRecord<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         return try encoder.encode(value)
@@ -939,12 +938,16 @@ public actor FeedLibraryStore {
 
     func decode<T: Decodable>(_ value: LibrarySQLValue) throws -> T {
         guard let data = value.data else { throw FeedLibraryError.corruptRecord }
+#if NTP_TEST_SEAMS
         recordsDecoded += 1
         if T.self == LibraryEpisode.self { episodeRecordsDecoded += 1 }
+#endif
         return try JSONDecoder.libraryRecord(T.self, from: data)
     }
 
-    func milliseconds(_ date: Date) throws -> Int64 {
+    func milliseconds(_ date: Date) throws -> Int64 { try Self.milliseconds(date) }
+
+    static func milliseconds(_ date: Date) throws -> Int64 {
         let value = date.timeIntervalSince1970 * 1_000
         guard value.isFinite, value >= Double(Int64.min), value < Double(Int64.max) else {
             throw FeedLibraryError.invalidMutation
@@ -953,6 +956,7 @@ public actor FeedLibraryStore {
     }
 }
 
+#if NTP_TEST_SEAMS
 /// Work a store's connection did (`FeedLibraryStore.work`); the difference of two readings is what happened between them.
 struct StoreWork: Equatable, Sendable, CustomStringConvertible {
     var recordsDecoded: Int, statements: Int, steps: Int64, pages: Int64, commits: Int
@@ -964,3 +968,4 @@ struct StoreWork: Equatable, Sendable, CustomStringConvertible {
         "\(recordsDecoded) records decoded, \(statements) statements, \(steps) VM steps, \(pages) pages, \(commits) commits"
     }
 }
+#endif

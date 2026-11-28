@@ -14,25 +14,12 @@ public struct NavigationCounters: Equatable, Sendable {
     /// whatever the Subscriptions filter hides.
     public var subscriptions: Int
 
-    public init(feeds: [LibraryFeed], queueLength: Int, counter: FeedCounter) {
-        self.init(feeds: feeds, queueLength: queueLength, feedCounters: SubscriptionListQueries.counters(feeds, counter))
-    }
-    /// With the per-feed counters already read for the same setting (the drawer's subscription list).
-    public init(feeds: [LibraryFeed], queueLength: Int, feedCounters: [Int64: Int]) {
-        queue = queueLength
-        inbox = Self.inbox(feeds)
-        subscriptions = feedCounters.values.reduce(0, +)
-    }
-    /// With the Inbox count and per-feed counters already known (the screens keep them as counts).
+    /// From the counts the screens keep: the queue's length, the Inbox count (`LibraryScreenMirror.inboxCount`) and the
+    /// per-feed counters of the drawer's subscription list.
     public init(queueLength: Int, inbox: Int, feedCounters: [Int64: Int]) {
         queue = queueLength
         self.inbox = inbox
         subscriptions = feedCounters.values.reduce(0, +)
-    }
-    public static func inbox(_ feeds: [LibraryFeed]) -> Int {
-        feeds.reduce(0) { total, feed in
-            feed.subscriptionState == .subscribed ? total + feed.episodes.count { $0.userState.playState == .new } : total
-        }
     }
 
     /// The badge number: Material `BadgeDrawable` shows the count up to `maxNumber` 999

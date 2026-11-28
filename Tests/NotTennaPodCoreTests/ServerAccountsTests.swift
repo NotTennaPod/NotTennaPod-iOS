@@ -11,7 +11,7 @@ import Testing
     /// The app graph around the account service: a registry root, the library the graph opened, a real library
     /// switcher whose restart opens what the registry names, and an activation rule driven by `playing`.
     @MainActor final class World {
-        let server: NTPServerProcess
+        let server: ExchangeServer
         let admin: AdminSession
         let root: URL
         let secrets = MemoryServerSecrets()
@@ -30,7 +30,7 @@ import Testing
         var pauseSync: @MainActor (ServerPauseReason) async -> Void = { _ in }
         var address: ServerAddress { ServerAddress(entered: server.base.absoluteString)! }
 
-        init(server: NTPServerProcess, admin: AdminSession, applier: (any ServerAttachSnapshotApplier)? = nil,
+        init(server: ExchangeServer, admin: AdminSession, applier: (any ServerAttachSnapshotApplier)? = nil,
              bulkNetwork: (any ServerSyncNetworkGate)? = nil, disk: ServerBulkDiskPolicy? = nil) throws {
             self.server = server; self.admin = admin
             root = FileManager.default.temporaryDirectory.appendingPathComponent("ServerAccounts-\(UUID())")
@@ -97,13 +97,13 @@ import Testing
     final class AdminSession: @unchecked Sendable {
         let base: URL
         private var cookie: String?
-        init(server: NTPServerProcess) async throws {
+        init(server: ExchangeServer) async throws {
             base = server.base
             _ = try await send("POST", "v1/setup", ["username": "owner", "password": "owner-password-1", "setup_code": .string(server.setupCode)])
         }
         /// A person's own web session, with the browser registered as its web installation (as the web app does; the
         /// library import needs one).
-        init(user username: String, password: String, server: NTPServerProcess) async throws {
+        init(user username: String, password: String, server: ExchangeServer) async throws {
             base = server.base
             _ = try await send("POST", "v1/auth/web", ["username": .string(username), "password": .string(password)])
             _ = try await send("POST", "v1/installations", ["install_id": .string(ContractIdentity.randomUUID()),
@@ -163,7 +163,7 @@ import Testing
 
     private func world(applier: (any ServerAttachSnapshotApplier)? = nil, bulkNetwork: (any ServerSyncNetworkGate)? = nil,
                        disk: ServerBulkDiskPolicy? = nil, _ body: (World) async throws -> Void) async throws {
-        let server = try await NTPServerProcess.start()
+        let server = try await ExchangeServer.start()
         let world: World
         do {
             world = try World(server: server, admin: try await AdminSession(server: server), applier: applier, bulkNetwork: bulkNetwork,
@@ -334,14 +334,14 @@ import Testing
         }
     }
 
-    /// Another phone of the account subscribes to a podcast and pushes it.
+    /// Another phone of the account subscribes to a podcast and pushes it, through the engine.
     private func subscribeElsewhere(_ world: World, username: String, password: String) async throws {
-        let other = try await NTPInstallation.signIn(world.server, username: username, password: password)
-        let fixture = try await ServerLibraryFixture(accountID: other.accountID, namespace: other.namespace, installID: other.installID)
-        let phone = AgreementPhone(fixture: fixture, installation: other, cursor: try await other.attachSnapshot().head, vault: MemoryCredentialVault())
-        _ = try await fixture.store.insert(ServerLibraryFixture.fetched("http://127.0.0.1:1/feed.xml", title: "Elsewhere"))
-        try await phone.push()
-        await fixture.close()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ServerAccounts-elsewhere-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let phone = try await ExchangePhone.attach(server: world.server, root: root, name: "elsewhere", username: username, password: password)
+        _ = try await phone.store.insert(ServerLibraryFixture.fetched("http://127.0.0.1:1/feed.xml", title: "Elsewhere").cataloged)
+        await phone.run([.push])
+        await phone.close()
     }
 
     @Test func anAccountWithPodcastsAttachesWithoutAskingAndShowsThem() async throws {
@@ -840,7 +840,7 @@ import Testing
             #expect(held.paths == sent, "nothing was sent after the stop")
             for task in world.accounts.signOuts { await task.value }
             // The server applied it: another installation of the account sees the podcast.
-            let other = try await NTPInstallation.signIn(world.server, username: "noa", password: "noa-password-1")
+            let other = try await world.server.signIn(username: "noa", password: "noa-password-1")
             #expect(try await other.attachSnapshot().records.keys.contains { $0.hasPrefix("podcast/") })
             await engine.close()
             try await store.close()

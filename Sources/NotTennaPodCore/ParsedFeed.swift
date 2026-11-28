@@ -117,3 +117,30 @@ public struct ParsedChapter: Equatable, Codable, Sendable {
         self.chapterID = chapterID
     }
 }
+
+extension ParsedFeed {
+    /// The feed parse as the rows store it, index for index with its items. An alternate link without `href` is an
+    /// alternate feed without a URL.
+    public init(parity feed: ParityFeed) {
+        self.init(format: feed.type == "atom" ? .atom : .rss)
+        identifier = feed.identifier; title = feed.title; description = feed.description; author = feed.author
+        language = feed.language; link = feed.link; imageURL = feed.imageURL
+        funding = feed.funding.compactMap { entry in entry.content.map { FeedFunding(url: entry.url, content: $0) } }
+        isPaged = feed.paged; nextPageURL = feed.nextPageURL; redirectURL = feed.redirectURL
+        alternateFeeds = feed.alternateURLs.map { AlternateFeed(title: $0.title, url: $0.url) }
+        if feed.hasAlternateNull { alternateFeeds.append(AlternateFeed(title: feed.alternateNull, url: nil)) }
+        episodes = feed.items.map { item in
+            var episode = ParsedEpisode(identifier: item.guid, title: item.title, description: item.description, link: item.link,
+                                        publicationDate: item.pubDate.map { Date(timeIntervalSince1970: Double($0) / 1_000) },
+                                        imageURL: item.imageURL, paymentLink: item.paymentLink)
+            episode.media = item.media.map { ParsedMedia(url: $0.url, size: $0.size, mimeType: $0.mimeType, durationMilliseconds: $0.duration) }
+            episode.chapters = item.chapters?.map { ParsedChapter(startMilliseconds: $0.start, title: $0.title, link: $0.link, imageURL: $0.imageURL) }
+            episode.chapterURL = item.chapterURL
+            if let url = item.transcriptURL, let type = item.transcriptType, let format = FeedTranscript.Format(rawValue: type) {
+                episode.transcript = FeedTranscript(format: format, url: url)
+            }
+            episode.socialInteractionURL = item.socialInteractURL
+            return episode
+        }
+    }
+}

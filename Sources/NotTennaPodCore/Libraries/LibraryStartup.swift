@@ -149,8 +149,10 @@ import Synchronization
         }
     }
 
-    /// Commands admitted and not yet running (host tests).
+#if DEBUG || NTP_TEST_SEAMS
+    /// Commands admitted and not yet running (host and view tests).
     var admittedCommands: Int { admitted.count }
+#endif
 
     /// Ends a command that is still waiting, once: a later expiry, cancellation or dispatch finds nothing.
     private func withdraw(_ command: Command, _ result: Result<Void, any Error>) {

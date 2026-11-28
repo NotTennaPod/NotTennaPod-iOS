@@ -43,12 +43,71 @@ enum NativeMP4SourceTimeline {
         let sampleRate: Int
         let channels: Int
     }
+    /// How the single audio track's samples are timed against what they decode to. Media3 times every sample by
+    /// the media timescale (`mdhd`); the native path times decoded frames. They agree when one AAC packet spans as
+    /// many media ticks as it decodes to frames (`decoded`). Otherwise only container timestamps keep Android's
+    /// positions and seek map (`container`). `empty`: the track has no samples, so there is no audio to play.
+    enum AudioClock: Equatable, Sendable { case decoded, container, empty }
     /// Edit values use the media timescale. iTunSMPB values are decoded frames.
     /// Keep the units explicit until the processing format has been selected.
     struct AudioTrim: Equatable, Sendable {
         let delay: Int64
         let padding: Int64
         let unitsPerSecond: Int64?
+    }
+
+    /// One AAC packet's frames and the core sampling rate, from the AudioSpecificConfig (ISO/IEC 14496-3
+    /// 1.6.2.1) inside an `esds` payload; nil for anything else. SBR doubles both, so their ratio holds.
+    static func aacPacket(esds: Data) -> (frames: Int64, rate: Int64)? {
+        let bytes = [UInt8](esds)
+        var index = 4 // Full-box version and flags.
+        func descriptor(_ tag: UInt8) -> Int? {
+            guard index < bytes.count, bytes[index] == tag else { return nil }
+            index += 1
+            var length = 0
+            for _ in 0..<4 {
+                guard index < bytes.count else { return nil }
+                let byte = bytes[index]; index += 1
+                length = length << 7 | Int(byte & 0x7f)
+                if byte & 0x80 == 0 { return index + length <= bytes.count ? index + length : nil }
+            }
+            return nil
+        }
+        guard descriptor(0x03) != nil, index + 3 <= bytes.count else { return nil }
+        let flags = bytes[index + 2]; index += 3
+        if flags & 0x80 != 0 { index += 2 }
+        if flags & 0x40 != 0 { guard index < bytes.count else { return nil }; index += 1 + Int(bytes[index]) }
+        if flags & 0x20 != 0 { index += 2 }
+        // MPEG-4 audio, or MPEG-2 AAC Main, LC or SSR.
+        guard descriptor(0x04) != nil, index + 13 <= bytes.count, [0x40, 0x66, 0x67, 0x68].contains(bytes[index]) else { return nil }
+        index += 13
+        guard let end = descriptor(0x05) else { return nil }
+        var bit = index * 8
+        func read(_ count: Int) -> Int? {
+            guard bit + count <= end * 8 else { return nil }
+            var value = 0
+            for _ in 0..<count { value = value << 1 | Int((bytes[bit >> 3] >> (7 - (bit & 7))) & 1); bit += 1 }
+            return value
+        }
+        func objectType() -> Int? {
+            guard let type = read(5) else { return nil }
+            return type == 31 ? read(6).map { 32 + $0 } : type
+        }
+        let rates: [Int64] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+        func rate() -> Int64? {
+            guard let index = read(4) else { return nil }
+            if index == 15 { return read(24).map(Int64.init) }
+            return index < rates.count ? rates[index] : nil
+        }
+        guard var type = objectType(), let core = rate(), core > 0, read(4) != nil else { return nil }
+        // Explicit SBR or parametric stereo: the extension rate, then the core object type.
+        if type == 5 || type == 29 {
+            guard rate() != nil, let inner = objectType() else { return nil }
+            type = inner
+        }
+        // GASpecificConfig's frameLengthFlag.
+        guard (1...4).contains(type), let short = read(1) else { return nil }
+        return (short == 1 ? 960 : 1024, core)
     }
 
     private struct Box { let type: String; let payload: Int64; let end: Int64 }
@@ -89,6 +148,7 @@ enum NativeMP4SourceTimeline {
             let trim = edits?.emptyFormat == nil ? edits?.trim ?? taggedTrim : nil
             let untrimmed = try trim != nil && edits?.segments.isEmpty != false && edits?.sequence != true
                 ? untrimmedAudio(audioTracks[0]) : nil
+            let clock = try audioTracks.count == 1 ? audioClock(audioTracks[0]) : nil
             let tracks = children.filter { $0.type == "trak" }
             var duration: Int64?
             for track in tracks {
@@ -103,7 +163,39 @@ enum NativeMP4SourceTimeline {
                 mp4AudioEdit: edits?.sequence == false ? edits?.segments.first : nil,
                 mp4AudioSequence: edits?.sequence == true && edits?.emptyFormat == nil ? edits?.segments : nil,
                 mp4EmptyAudioFormat: tracks.count == 1 ? edits?.emptyFormat : nil,
-                mp4AudioTrim: trim, mp4UntrimmedAudio: untrimmed)
+                mp4AudioTrim: trim, mp4UntrimmedAudio: untrimmed, mp4AudioClock: clock)
+        }
+
+        /// nil when the track is not AAC this can judge; its route is then unchanged.
+        private func audioClock(_ track: Box) throws -> AudioClock? {
+            let mdia = try children(required("mdia", children(track)))
+            let stbl = try children(required("stbl", children(required("minf", mdia))))
+            guard let sizes = stbl.first(where: { $0.type == "stsz" || $0.type == "stz2" }) else { return nil }
+            if try uint(sizes, offset: 8, count: 4) == 0 { return .empty }
+            guard let timing = stbl.first(where: { $0.type == "stts" }), try tableCount(timing, entrySize: 8) > 0,
+                  let description = stbl.first(where: { $0.type == "stsd" }) else { return nil }
+            let delta = try uint(timing, offset: 12, count: 4), scale = try timescale(required("mdhd", mdia))
+            guard delta > 0, let packet = try aacPacket(description) else { return nil }
+            return Int128(delta) * Int128(packet.rate) == Int128(packet.frames) * Int128(scale) ? .decoded : .container
+        }
+
+        /// The sample entry's elementary stream descriptor (`esds`), as Media3's `AtomParsers` finds it.
+        private func aacPacket(_ description: Box) throws -> (frames: Int64, rate: Int64)? {
+            guard try uint(description, offset: 4, count: 4) == 1,
+                  let entry = try? box(at: description.payload + 8, end: description.end), entry.type == "mp4a",
+                  entry.end - entry.payload >= 10 else { return nil }
+            // AudioSampleEntry: 28 bytes, 44 for QuickTime version 1 and 64 for version 2, before its boxes.
+            let version = try uint(entry, offset: 8, count: 2)
+            guard version <= 2 else { return nil }
+            let boxes: [Int64] = [28, 44, 64]
+            var offset = entry.payload + boxes[Int(version)]
+            while offset < entry.end, let child = try? box(at: offset, end: entry.end) {
+                if child.type == "esds" {
+                    return try NativeMP4SourceTimeline.aacPacket(esds: bytes(child, offset: 0, count: Int(min(child.end - child.payload, 4096))))
+                }
+                offset = child.end
+            }
+            return nil
         }
 
         /// Complete physical AAC access units, including a shortened final stts

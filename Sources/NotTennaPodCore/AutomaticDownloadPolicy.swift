@@ -7,10 +7,6 @@ public struct AutomaticDownloadFilter: Codable, Equatable, Sendable {
     public init(include: String = "", exclude: String = "", minimumDurationSeconds: Int = -1) {
         self.include = include; self.exclude = exclude; self.minimumDurationSeconds = minimumDurationSeconds
     }
-    public func includes(_ episode: LibraryEpisode, locale: Locale = .current) -> Bool {
-        Matcher(self, locale: locale).includes(episode)
-    }
-
     /// The filter's terms parsed and normalized once, for checking many episodes of one feed.
     struct Matcher: Sendable {
         private let filter: AutomaticDownloadFilter
@@ -25,12 +21,14 @@ public struct AutomaticDownloadFilter: Codable, Equatable, Sendable {
             included = AutomaticDownloadFilter.terms(filter.include).map(normalized)
             excluded = AutomaticDownloadFilter.terms(filter.exclude).map(normalized)
         }
-        func includes(_ episode: LibraryEpisode) -> Bool {
+        /// Whether an episode passes the filter, from what it reads of it: its title, and its media's duration (nil
+        /// without media).
+        func includes(title: String?, durationMilliseconds: Int32?) -> Bool {
             let minimumDurationSeconds = filter.minimumDurationSeconds
             if included.isEmpty && excluded.isEmpty && minimumDurationSeconds < 0 { return true }
-            if minimumDurationSeconds >= 0, let media = episode.details.media,
-               media.durationMilliseconds > 0, Int(media.durationMilliseconds / 1000) < minimumDurationSeconds { return false }
-            let title = (episode.details.title ?? "").lowercased(with: locale)
+            if minimumDurationSeconds >= 0, let duration = durationMilliseconds,
+               duration > 0, Int(duration / 1000) < minimumDurationSeconds { return false }
+            let title = (title ?? "").lowercased(with: locale)
             // Literal matching avoids treating canonically equivalent spellings as the same text.
             func matches(_ term: String) -> Bool {
                 term.isEmpty || (title as NSString).range(of: term, options: .literal).location != NSNotFound
@@ -39,22 +37,6 @@ public struct AutomaticDownloadFilter: Codable, Equatable, Sendable {
             if included.contains(where: matches) { return true }
             if filter.include.isEmpty && !filter.exclude.isEmpty { return true }
             // Source permits a duration-qualified item even without an include match.
-            return minimumDurationSeconds >= 0
-        }
-
-        /// `includes(_:)` over what it reads of an episode: its title, and its media's duration (nil without media).
-        func includes(title: String?, durationMilliseconds: Int32?) -> Bool {
-            let minimumDurationSeconds = filter.minimumDurationSeconds
-            if included.isEmpty && excluded.isEmpty && minimumDurationSeconds < 0 { return true }
-            if minimumDurationSeconds >= 0, let duration = durationMilliseconds,
-               duration > 0, Int(duration / 1000) < minimumDurationSeconds { return false }
-            let title = (title ?? "").lowercased(with: locale)
-            func matches(_ term: String) -> Bool {
-                term.isEmpty || (title as NSString).range(of: term, options: .literal).location != NSNotFound
-            }
-            if excluded.contains(where: matches) { return false }
-            if included.contains(where: matches) { return true }
-            if filter.include.isEmpty && !filter.exclude.isEmpty { return true }
             return minimumDurationSeconds >= 0
         }
     }
@@ -87,19 +69,18 @@ public struct AutomaticDownloadPreferences: Codable, Equatable, Sendable {
 }
 
 public enum AutomaticDownloadPolicy {
-    public enum Connection: Equatable, Sendable { case unavailable, wifi(metered: Bool), ethernet, other(restricted: Bool) }
+    public enum Connection: Equatable, Sendable { case unavailable, wifi(metered: Bool), ethernet(restricted: Bool), other(restricted: Bool) }
     public static func permitted(connection: Connection, allowMobile: Bool, charging: Bool,
                                  preferences: AutomaticDownloadPreferences) -> Bool {
         let network: Bool = switch connection {
         case .unavailable: false
         case .wifi(let metered): !metered
-        case .ethernet: true
+        case .ethernet(let restricted): !restricted
         case .other(let restricted): allowMobile || !restricted
         }
         return network && (charging || preferences.onBattery)
     }
-    /// What the selection reads of an episode: from a stored episode, or from its derived keys
-    /// (`EpisodeListKeys`), so a pass reads no episode record.
+    /// What the selection reads of an episode: its derived keys (`EpisodeListKeys`), so a pass reads no episode record.
     public struct Item: Equatable, Sendable {
         public var id: Int64
         public var feedID: Int64
@@ -113,18 +94,6 @@ public enum AutomaticDownloadPolicy {
         public var autoDownloadEnabled: Bool
         public var lastPlayedHistoryMilliseconds: Int64?
         public var hasMedia: Bool { durationMilliseconds != nil }
-
-        public init(_ episode: LibraryEpisode, feedID: Int64) {
-            id = episode.id; self.feedID = feedID
-            publicationDate = episode.details.publicationDate
-            durationMilliseconds = episode.details.media?.durationMilliseconds
-            title = episode.details.title
-            playState = episode.userState.playState
-            isDownloaded = episode.userState.isDownloaded
-            isFavorite = episode.userState.isFavorite
-            autoDownloadEnabled = episode.userState.autoDownloadEnabled
-            lastPlayedHistoryMilliseconds = episode.userState.lastPlayedHistoryMilliseconds
-        }
 
         init(_ keys: EpisodeListKeys) {
             id = keys.id; feedID = keys.feedID
@@ -146,26 +115,10 @@ public enum AutomaticDownloadPolicy {
         public var episodes: [Item]
         public var queue: [Int64]
         public init(feeds: [LibraryFeed], episodes: [Item], queue: [Int64]) { self.feeds = feeds; self.episodes = episodes; self.queue = queue }
-
-        /// A whole library's (every visible episode, decoded): the reference and the fallback before the derived keys
-        /// are complete.
-        public init(_ snapshot: FeedLibrarySnapshot) {
-            feeds = snapshot.feeds.map { var header = $0; header.episodes = []; return header }
-            episodes = snapshot.feeds.flatMap { feed in feed.episodes.map { Item($0, feedID: feed.id) } }
-            queue = snapshot.queue.map(\.id)
-        }
     }
 
     /// `releases`: in a server library, the discovery ledger's pending releases take the place of NEW episodes
     /// (PROTOCOL §9.9, §9.10: automatic download no longer needs the Inbox); nil in a standalone library.
-    public static func candidates(feeds: [LibraryFeed], queue: [LibraryEpisode], preferences: AutomaticDownloadPreferences,
-                                  locale: Locale = .current, releases: Set<Int64>? = nil) -> [LibraryEpisode] {
-        let library = Library(FeedLibrarySnapshot(feeds: feeds, queue: queue))
-        var episodes: [Int64: LibraryEpisode] = [:]
-        for episode in feeds.flatMap(\.episodes) + queue { episodes[episode.id] = episode }
-        return candidates(library, preferences: preferences, locale: locale, releases: releases).compactMap { episodes[$0.id] }
-    }
-
     public static func candidates(_ library: Library, preferences: AutomaticDownloadPreferences,
                                   locale: Locale = .current, releases: Set<Int64>? = nil) -> [Item] {
         var feedsByID: [Int64: LibraryFeed] = [:]
@@ -198,10 +151,6 @@ public enum AutomaticDownloadPolicy {
     /// The releases no automatic download will take (PROTOCOL §9.9): gone, played, without media, downloaded, excluded from
     /// automatic download, or of a local folder. One a podcast's setting or filter, the network, storage or power
     /// leaves out now stays pending, as an Inbox episode does.
-    public static func settledReleases(feeds: [LibraryFeed], releases: Set<Int64>) -> Set<Int64> {
-        settledReleases(Library(FeedLibrarySnapshot(feeds: feeds, queue: [])), releases: releases)
-    }
-
     public static func settledReleases(_ library: Library, releases: Set<Int64>) -> Set<Int64> {
         let remote = Set(library.feeds.filter { !$0.source.isLocalFeedSource }.map(\.id))
         var open = Set<Int64>()
@@ -210,13 +159,6 @@ public enum AutomaticDownloadPolicy {
             open.insert(item.id)
         }
         return releases.subtracting(open)
-    }
-
-    public static func cleanupCandidates(feeds: [LibraryFeed], queuedIDs: Set<Int64>, policy: Int, now: Date) -> [LibraryEpisode] {
-        var episodes: [Int64: LibraryEpisode] = [:]
-        for episode in feeds.flatMap(\.episodes) { episodes[episode.id] = episode }
-        return cleanupCandidates(Library(FeedLibrarySnapshot(feeds: feeds, queue: [])), queuedIDs: queuedIDs, policy: policy, now: now)
-            .compactMap { episodes[$0.id] }
     }
 
     public static func cleanupCandidates(_ library: Library, queuedIDs: Set<Int64>, policy: Int, now: Date) -> [Item] {

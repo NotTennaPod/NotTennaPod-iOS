@@ -66,86 +66,91 @@ struct FeedSortViewTests {
     }
 
     @Test func menuSortAndInboxConfirmationUpdateRealListAndPreserveQueue() async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("FeedSortUI-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
-        let preferencesFile = root.appendingPathComponent("navigation.json")
-        let preferences = try NavigationPreferenceStore(file: preferencesFile)
-        let feed = try await store.insert(.init(feed: .init(format: .rss, title: "Menu podcast", link: "https://example.org/site",
-            episodes: ["Zulu", "Alpha", "Beta"].enumerated().map { index, title in
-                .init(identifier: title, title: title, publicationDate: Date(timeIntervalSince1970: Double(index + 1)))
-            }), source: "https://example.org/feed", responseURL: URL(string: "https://example.org/feed")!, validator: nil, permanentRedirectURL: nil))
-        let newID = feed.episodes[0].id
-        try await store.updateEpisode(id: newID) { $0.userState.playState = .new }
-        _ = try await store.enqueue([feed.episodes[1].id])
-        let queued = try await store.queue()
-        let controller = LibraryViewController(library: store, startupError: nil, downloads: nil, playback: nil,
-            timeDisplayPreferences: nil, navigationPreferences: preferences, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil,
-            feedDeletion: .init(store: store, retirePlayback: { _ in }, retireDownloads: { _ in }),
-            manualRefresh: .init(store: store, execute: { _ in }))
-        try await withViewTestWindow { host, _ in
-            host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
-            defer { controller.dismiss(animated: false); controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
-            controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 800)
-            controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
-            await controller.openNotification(.feed(feed.id)); controller.view.layoutIfNeeded()
-            try tap("feedListMore", controller)
-            let ids = ["sortFeed", "refreshFeed", "feedListWebsite", "feedListShare", "removeFeedInbox", "removeArchiveFeed"]
-            let positions = try ids.map { id -> CGFloat in
-                let button: UIButton = try #require(element(id, in: controller.view)); return button.frame.minY
-            }
-            #expect(positions == positions.sorted())
-            try tap("sortFeed", controller)
-            try await wait { controller.presentedViewController is FeedSortController && controller.presentedViewController?.isBeingPresented == false }
-            let sheet = try #require(controller.presentedViewController as? FeedSortController)
-            try tap("feedSort-title", sheet)
-            try await wait { try await store.feed(id: feed.id)?.episodeSortOrderCode == 3 }
-            try await wait {
-                let alpha = self.element("episode-\(feed.episodes.first { $0.details.title == "Alpha" }!.id)", in: controller.view, as: UIView.self)
-                let zulu = self.element("episode-\(feed.episodes.first { $0.details.title == "Zulu" }!.id)", in: controller.view, as: UIView.self)
-                return alpha != nil && zulu != nil && alpha!.convert(alpha!.bounds, to: controller.view).minY < zulu!.convert(zulu!.bounds, to: controller.view).minY
-            }
-            #expect(controller.presentedViewController === sheet)
-            _ = sheet.accessibilityPerformEscape()
-            try await wait { controller.presentedViewController == nil }
-            try tap("feedListMore", controller); try tap("removeFeedInbox", controller)
-            try await wait { controller.presentedViewController is SourceMessageController && controller.presentedViewController?.isBeingPresented == false }
-            try tap("removeFeedInboxCancel", try #require(controller.presentedViewController))
-            try await wait { controller.presentedViewController == nil }
-            #expect(try await store.episode(id: newID)?.userState.playState == .new)
-            try tap("feedListMore", controller); try tap("removeFeedInbox", controller)
-            try await wait { controller.presentedViewController is SourceMessageController && controller.presentedViewController?.isBeingPresented == false }
-            try tap("removeFeedInboxConfirm", try #require(controller.presentedViewController))
-            try await wait { try await store.episode(id: newID)?.userState.playState == .unplayed }
-            #expect(try await store.queue() == queued)
-            try await wait { controller.presentedViewController == nil }
-            try tap("feedListMore", controller); try tap("sortFeed", controller)
-            try await wait { controller.presentedViewController is FeedSortController && controller.presentedViewController?.isBeingPresented == false }
-            let feedSheet = try #require(controller.presentedViewController as? FeedSortController)
-            try tap("feedSort-global", feedSheet)
-            try await wait { try await store.feed(id: feed.id)?.episodeSortOrderCode == 11 }
-            _ = feedSheet.accessibilityPerformEscape()
-            try await wait { controller.presentedViewController == nil }
-            try tap("navigationMore", controller); try tap("Settings", controller)
-            try tap("prefScreenInterface", controller); try tap("prefGlobalDefaultSortedOrder", controller)
-            try await wait { controller.presentedViewController is FeedSortController && controller.presentedViewController?.isBeingPresented == false }
-            let globalSheet = try #require(controller.presentedViewController as? FeedSortController)
-            #expect(element("feedSort-global", in: globalSheet.view, as: UIButton.self) == nil)
-            #expect(element("feedSort-filename", in: globalSheet.view, as: UIButton.self) == nil)
-            try tap("feedSort-title", globalSheet); try tap("feedSort-title", globalSheet)
-            try await wait { preferences.value.defaultFeedSortOrder == .titleDescending }
-            #expect(try NavigationPreferenceStore(file: preferencesFile).value.defaultFeedSortOrder == .titleDescending)
-            _ = globalSheet.accessibilityPerformEscape()
-            try await wait { controller.presentedViewController == nil }
-            try tap("toolbarBack", controller); try tap("toolbarBack", controller)
-            try await wait {
-                let alpha = self.element("episode-\(feed.episodes.first { $0.details.title == "Alpha" }!.id)", in: controller.view, as: UIView.self)
-                let zulu = self.element("episode-\(feed.episodes.first { $0.details.title == "Zulu" }!.id)", in: controller.view, as: UIView.self)
-                return alpha != nil && zulu != nil && zulu!.convert(zulu!.bounds, to: controller.view).minY < alpha!.convert(alpha!.bounds, to: controller.view).minY
-            }
+        // Closed as the app closes a library (`ViewTestLibrary`), on success and on every throw, before `root` goes.
+        do {
+            let preferencesFile = root.appendingPathComponent("navigation.json")
+            let preferences = try NavigationPreferenceStore(file: preferencesFile)
+            let feed = try await store.insert(.init(feed: .init(format: .rss, title: "Menu podcast", link: "https://example.org/site",
+                episodes: ["Zulu", "Alpha", "Beta"].enumerated().map { index, title in
+                    .init(identifier: title, title: title, publicationDate: Date(timeIntervalSince1970: Double(index + 1)))
+                }), source: "https://example.org/feed", responseURL: URL(string: "https://example.org/feed")!, validator: nil, permanentRedirectURL: nil))
+            let newID = feed.episodes[0].id
+            try await store.updateEpisode(id: newID) { $0.userState.playState = .new }
+            _ = try await store.enqueue([feed.episodes[1].id])
+            let queued = try await store.queue()
+            let controller = LibraryViewController(library: store, startupError: nil, downloads: nil, playback: nil,
+                timeDisplayPreferences: nil, navigationPreferences: preferences, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil,
+                feedDeletion: .init(store: store, retirePlayback: { _ in }, retireDownloads: { _ in }),
+                manualRefresh: .init(store: store, execute: { _ in }))
+            try await withViewTestWindow { host, _ in
+                host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
+                defer { controller.dismiss(animated: false); controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
+                controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 800)
+                controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
+                await controller.openNotification(.feed(feed.id)); controller.view.layoutIfNeeded()
+                try tap("feedListMore", controller)
+                let ids = ["sortFeed", "refreshFeed", "feedListWebsite", "feedListShare", "removeFeedInbox", "removeArchiveFeed"]
+                let positions = try ids.map { id -> CGFloat in
+                    let button: UIButton = try #require(element(id, in: controller.view)); return button.frame.minY
+                }
+                #expect(positions == positions.sorted())
+                try tap("sortFeed", controller)
+                try await wait { controller.presentedViewController is FeedSortController && controller.presentedViewController?.isBeingPresented == false }
+                let sheet = try #require(controller.presentedViewController as? FeedSortController)
+                try tap("feedSort-title", sheet)
+                try await wait { try await store.feed(id: feed.id)?.episodeSortOrderCode == 3 }
+                try await wait {
+                    let alpha = self.element("episode-\(feed.episodes.first { $0.details.title == "Alpha" }!.id)", in: controller.view, as: UIView.self)
+                    let zulu = self.element("episode-\(feed.episodes.first { $0.details.title == "Zulu" }!.id)", in: controller.view, as: UIView.self)
+                    return alpha != nil && zulu != nil && alpha!.convert(alpha!.bounds, to: controller.view).minY < zulu!.convert(zulu!.bounds, to: controller.view).minY
+                }
+                #expect(controller.presentedViewController === sheet)
+                _ = sheet.accessibilityPerformEscape()
+                try await wait { controller.presentedViewController == nil }
+                pacing.firstRoundTripEnded()
+                try tap("feedListMore", controller); try tap("removeFeedInbox", controller)
+                try await wait { controller.presentedViewController is SourceMessageController && controller.presentedViewController?.isBeingPresented == false }
+                try tap("removeFeedInboxCancel", try #require(controller.presentedViewController))
+                try await wait { controller.presentedViewController == nil }
+                #expect(try await store.episode(id: newID)?.userState.playState == .new)
+                try tap("feedListMore", controller); try tap("removeFeedInbox", controller)
+                try await wait { controller.presentedViewController is SourceMessageController && controller.presentedViewController?.isBeingPresented == false }
+                try tap("removeFeedInboxConfirm", try #require(controller.presentedViewController))
+                try await wait { try await store.episode(id: newID)?.userState.playState == .unplayed }
+                #expect(try await store.queue() == queued)
+                try await wait { controller.presentedViewController == nil }
+                try tap("feedListMore", controller); try tap("sortFeed", controller)
+                try await wait { controller.presentedViewController is FeedSortController && controller.presentedViewController?.isBeingPresented == false }
+                let feedSheet = try #require(controller.presentedViewController as? FeedSortController)
+                try tap("feedSort-global", feedSheet)
+                try await wait { try await store.feed(id: feed.id)?.episodeSortOrderCode == 11 }
+                _ = feedSheet.accessibilityPerformEscape()
+                try await wait { controller.presentedViewController == nil }
+                try tap("navigationMore", controller); try tap("Settings", controller)
+                try tap("prefScreenInterface", controller); try tap("prefGlobalDefaultSortedOrder", controller)
+                try await wait { controller.presentedViewController is FeedSortController && controller.presentedViewController?.isBeingPresented == false }
+                let globalSheet = try #require(controller.presentedViewController as? FeedSortController)
+                #expect(element("feedSort-global", in: globalSheet.view, as: UIButton.self) == nil)
+                #expect(element("feedSort-filename", in: globalSheet.view, as: UIButton.self) == nil)
+                try tap("feedSort-title", globalSheet); try tap("feedSort-title", globalSheet)
+                try await wait { preferences.value.defaultFeedSortOrder == .titleDescending }
+                #expect(try NavigationPreferenceStore(file: preferencesFile).value.defaultFeedSortOrder == .titleDescending)
+                _ = globalSheet.accessibilityPerformEscape()
+                try await wait { controller.presentedViewController == nil }
+                try tap("toolbarBack", controller); try tap("toolbarBack", controller)
+                try await wait {
+                    let alpha = self.element("episode-\(feed.episodes.first { $0.details.title == "Alpha" }!.id)", in: controller.view, as: UIView.self)
+                    let zulu = self.element("episode-\(feed.episodes.first { $0.details.title == "Zulu" }!.id)", in: controller.view, as: UIView.self)
+                    return alpha != nil && zulu != nil && zulu!.convert(zulu!.bounds, to: controller.view).minY < alpha!.convert(alpha!.bounds, to: controller.view).minY
+                }
 
-        }
-        try await store.close()
+            }
+        } catch { await ViewTestLibrary.close(store); throw error }
+        await ViewTestLibrary.close(store)
     }
 }

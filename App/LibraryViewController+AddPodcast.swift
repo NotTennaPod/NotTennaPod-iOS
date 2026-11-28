@@ -312,7 +312,7 @@ extension LibraryViewController {
             let result = try await FeedFetcher(transport: proxyTransport, userAgent: HTTPUserAgent.current).fetch(
                 // A server library's subscription parses with the parity parse, as its refreshes do.
                 FeedFetchRequest(source: source, credentials: credentials, force: true, generateMissingArtwork: false,
-                                 classifiesDocuments: true, parity: library?.isServerLibraryAtOpen ?? false),
+                                 classifiesDocuments: true, parity: library?.isServerLibrary ?? false),
                 failureDiagnostic: { message in diagnostic.withLock { $0 = message } })
             try Task.checkCancellation()
             guard case .updated(let fetched) = result, let library else { return }
@@ -416,14 +416,9 @@ extension LibraryViewController {
     }
 
     func showPreview(_ feedID: Int64, recoveredBySearch: Bool, container: FeedPreviewController? = nil) {
-        let child = LibraryViewController(library: library, startupError: nil, downloads: downloads, playback: playback,
-            timeDisplayPreferences: timeDisplayPreferences, navigationPreferences: navigationPreferences,
-            speedPreferences: speedPreferences, mobileNetworkPreferences: mobileNetworkPreferences, usage: usage, loadSnapshot: loadSnapshot,
-            manualRefresh: manualRefresh, podcastSearch: podcastSearch,
-            previewFeedID: feedID, feedAuthentication: feedAuthentication,
-            automaticDownloadPreferences: automaticDownloadPreferences, downloadPreferences: downloadPreferences, proxyPreferences: proxyPreferences, proxyTransport: proxyTransport,
-            // A preview's video player offers Transcript and Chapters: the same admitted loaders as the app's.
-            transcriptLoader: transcriptLoader, chapterAccess: chapterAccess, shownotesNetwork: shownotesNetwork, playbackHardwarePreferences: playbackHardwarePreferences, statisticsPreferences: statisticsPreferences, refreshNetwork: refreshNetwork)
+        // The preview is this screen's library with this screen's owners: its player, queue additions, settings and
+        // pages follow the person's settings as here; it reads only its podcast.
+        let child = LibraryViewController(owners: owners, previewFeedID: feedID)
         let preview = container ?? FeedPreviewController(content: child, recoveredBySearch: recoveredBySearch)
         if container != nil { preview.replaceContent(child); preview.showRecoveryNoticeIfNeeded(recoveredBySearch) }
         preview.onClose = nil

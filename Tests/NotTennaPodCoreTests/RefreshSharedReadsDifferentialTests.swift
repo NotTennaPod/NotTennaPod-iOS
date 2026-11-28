@@ -198,7 +198,7 @@ struct RefreshSharedReadsDifferentialTests {
         }
         var fetched = FetchedFeed(feed: ParsedFeed(format: .rss, title: "Show", episodes: episodes), source: "https://example.test/feed.xml",
                                   responseURL: URL(string: "https://example.test/feed.xml")!, validator: nil, permanentRedirectURL: nil)
-        fetched.catalog = ServerCatalogRecords.interim(fetched.feed)
+        fetched.catalog = HandBuiltFetch.catalog(for: fetched.feed)
         return fetched
     }
 

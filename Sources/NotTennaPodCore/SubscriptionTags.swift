@@ -17,7 +17,7 @@ public enum SubscriptionTagChips {
     public static func chips(_ all: [LibraryFeed], state: FeedSubscriptionState) -> [Chip] {
         let feeds = SubscriptionListQueries.preOrder(all).filter { $0.subscriptionState == state }
         var untagged: [Int64] = []
-        var tags = FeedTagOrder.Builder(capacity: 16)
+        var tags = JavaHashOrder(capacity: 16)
         var members: [[UInt16]: [Int64]] = [:]
         for feed in feeds {
             let feedTags = FeedTagOrder.preferences(feed.tags).values
@@ -97,9 +97,9 @@ public enum FeedTagEdit {
     }
 
     /// Java `HashSet.remove` keeps the table and the other entries' order.
-    static func rebuilt(_ tags: [String], keeping: (String) -> Bool) -> FeedTagOrder.Builder {
+    static func rebuilt(_ tags: [String], keeping: (String) -> Bool) -> JavaHashOrder {
         let current = FeedTagOrder.preferences(tags)
-        var result = FeedTagOrder.Builder(capacity: current.capacity)
+        var result = JavaHashOrder(capacity: current.capacity)
         for name in current.values where keeping(name) { result.insert(name) }
         return result
     }

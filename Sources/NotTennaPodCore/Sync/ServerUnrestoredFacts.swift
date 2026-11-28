@@ -135,7 +135,7 @@ extension FeedLibraryStore {
     }
 
     /// The frontier and the authors (`leave`, in the plan): the blocked nodes leave the frontier (marked 2, "out while
-    /// blocked": `rejoinServerFrontier` brings back those that join), which is repaired from the surviving causal graph
+    /// blocked": `ServerBlockingSteps.rejoin` brings back those that join), which is repaired from the surviving causal graph
     ///: walking back from each blocked node through what it names, past other blocked, waiting,
     /// parked or quarantined nodes, every known node reached joins the frontier again. A later cut (Clear history, Reset
     /// statistics) depends on the frontier, so it still observes everything the blocked nodes covered, and never names a
@@ -208,7 +208,6 @@ extension FeedLibraryStore {
     /// Parks these outbox facts (out of the slot order, unchanged, still shown). Returns how many were parked now.
     @discardableResult
     func parkServerFacts(_ batch: [BlockedCandidate], now: Date = Date()) throws -> Int {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         let mark = ContractJSON.object([Self.parkedMark: "dependency_missing", "at": .integer(try milliseconds(now))])
         let list = ContractJSON.array(batch.filter { $0.kind == .outbox }.map { .string($0.opID) }).canonicalText
         return try database.transaction {
@@ -223,7 +222,6 @@ extension FeedLibraryStore {
     /// (an interruption right after never loses it). Returns how many were quarantined now.
     @discardableResult
     func quarantineServerFacts(_ batch: [BlockedCandidate], reason: String, now: Date = Date()) throws -> Int {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         let mark = try ContractJSON.object([Self.unrestoredMark: .string(reason), "at": .integer(try milliseconds(now))]).canonicalData()
         func list(_ kind: BlockedCandidate.Kind) -> String {
             ContractJSON.array(batch.filter { $0.kind == kind }.map { .string($0.opID) }).canonicalText
@@ -262,9 +260,8 @@ extension FeedLibraryStore {
     /// further pass moves them.
     @discardableResult
     func prepareServerBlocking(_ plan: ServerBlockingPlan, now: Date = Date()) throws -> Int {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         let time = try milliseconds(now)
-        let (extended, rotated) = try database.transaction { () throws -> (Int, Bool) in
+        let (extended, _) = try database.transaction { () throws -> (Int, Bool) in
             var tips = plan.tips, giveBack = Set(plan.giveBack), rotateMain = plan.rotateMain
             var rotateRegistrations = plan.rotateRegistrations
             var extended = 0
@@ -310,14 +307,13 @@ extension FeedLibraryStore {
             }
             return (extended, rotateMain || !rotateRegistrations.isEmpty)
         }
-        if rotated { serverContext = try Self.loadServerContext(database) }
         return extended
     }
 
     /// Marks these blocked nodes below the frontier out (2), so they come back once they join; nodes in the frontier
     /// are never touched here (`prepareServerBlocking` moves those).
     func takeOutOfServerFrontier(_ batch: [String]) throws {
-        guard serverContext != nil, !batch.isEmpty else { return }
+        guard !batch.isEmpty else { return }
         try database.transaction {
             try database.execute("UPDATE ntp_nodes SET frontier = 2 WHERE frontier = 0 AND node_id IN (SELECT value FROM json_each(?))",
                                  [.text(ContractJSON.array(batch.map(ContractJSON.string)).canonicalText)])
@@ -328,7 +324,6 @@ extension FeedLibraryStore {
     /// covers what it names again. Returns the op IDs released now.
     @discardableResult
     func unparkServerFacts(_ batch: [String]) throws -> [String] {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         let list = ContractJSON.array(batch.map(ContractJSON.string)).canonicalText
         return try database.transaction { () throws -> [String] in
             var rows: [String: (fact: ContractJSON, secrets: String?)] = [:]
@@ -367,7 +362,6 @@ extension FeedLibraryStore {
     /// first, so nothing is sent with a gap.
     @discardableResult
     func renumberServerOutbox(limit: Int = releaseBatch) throws -> Bool {
-        guard serverContext != nil else { return false }
         return try database.transaction { try Self.renumberStep(database, limit: limit) }
     }
 
@@ -396,48 +390,7 @@ extension FeedLibraryStore {
         return false
     }
 
-    // MARK: - In one call (a small library, tests): the steps above, one after another on the store
-
-    /// Parks every unsent outbox fact chained behind `waiting` (`parkingPlan`), renumbering after. Returns the op IDs
-    /// parked now. Idempotent. `onlyNew`: a pass before a push, after a full one ran for these nodes: nothing more is
-    /// done when nothing new is chained behind them.
-    @discardableResult
-    func parkWaitingFacts(behind waiting: Set<String>, archived: [String: Set<String>] = [:], onlyNew: Bool = false,
-                          now: Date = Date()) throws -> [String] {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
-        let plan = try database.transaction(write: false) { try Self.parkingPlan(database, behind: waiting, archived: archived) }
-        if onlyNew, plan.chosen.isEmpty { return [] }
-        try prepareServerBlocking(plan, now: now)
-        for batch in Self.chunks(plan.chosen, size: Self.blockedBatch) { try parkServerFacts(batch, now: now) }
-        for batch in Self.chunks(plan.interior, size: Self.blockedBatch) { try takeOutOfServerFrontier(batch) }
-        while try renumberServerOutbox() {}
-        return plan.chosen.map(\.opID)
-    }
-
-    /// Quarantines (`quarantinePlan`), renumbering after. Returns the op IDs quarantined now. Idempotent.
-    @discardableResult
-    func quarantineUnrestoredFacts(_ unrestored: Set<String>, reason: String, archived: [String: Set<String>] = [:],
-                                   waiting: Set<String> = [], now: Date = Date()) throws -> [String] {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
-        let plan = try database.transaction(write: false) {
-            try Self.quarantinePlan(database, unrestored: unrestored, waiting: waiting, archived: archived)
-        }
-        try prepareServerBlocking(plan, now: now)
-        for batch in Self.chunks(plan.chosen, size: Self.blockedBatch) { try quarantineServerFacts(batch, reason: reason, now: now) }
-        for batch in Self.chunks(plan.interior, size: Self.blockedBatch) { try takeOutOfServerFrontier(batch) }
-        while try renumberServerOutbox() {}
-        return plan.chosen.map(\.opID)
-    }
-
-    /// Releases the parked facts whose waiting is over (`releasePlan`). Returns the op IDs released.
-    @discardableResult
-    func unparkFacts(stillWaiting waiting: Set<String>) throws -> [String] {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
-        let order = try database.transaction(write: false) { try Self.releasePlan(database, stillWaiting: waiting) }
-        var released: [String] = []
-        for batch in Self.chunks(order, size: Self.releaseBatch) { released += try unparkServerFacts(batch) }
-        return released
-    }
+    // MARK: - What is parked or quarantined
 
     /// The parked facts, in their order.
     func parkedFacts() throws -> [ServerRetainedEntry] {
@@ -446,16 +399,10 @@ extension FeedLibraryStore {
 
     /// Whether this library quarantined anything (a quarantine to resume may be left).
     func hasUnrestoredServerFacts() throws -> Bool {
-        guard serverContext != nil else { return false }
         return try database.scalar("SELECT EXISTS(SELECT 1 FROM ntp_retained WHERE json_extract(CAST(lineage AS TEXT), '$.unrestored') IS NOT NULL)") == 1
     }
 
     /// Nodes taken out of the frontier while they were blocked that are not parked or quarantined (those stay out).
-    func blockedOutServerNodes() throws -> [String] {
-        guard serverContext != nil else { return [] }
-        return try Self.blockedOutNodes(database)
-    }
-
     static func blockedOutNodes(_ db: LibrarySQLite) throws -> [String] {
         try db.rows("SELECT n.node_id FROM ntp_nodes n WHERE n.frontier = 2 AND NOT EXISTS (SELECT 1 FROM ntp_retained r WHERE r.op_id = n.node_id AND (json_extract(CAST(r.lineage AS TEXT), '$.parked') IS NOT NULL OR json_extract(CAST(r.lineage AS TEXT), '$.unrestored') IS NOT NULL)) ORDER BY n.node_id")
             .compactMap { $0[0].text }
@@ -483,21 +430,11 @@ extension FeedLibraryStore {
     /// Sets these nodes, out while blocked, back: in the frontier (1) or covered (0). Each step only adds to the
     /// frontier, so any committed state keeps the known past covered.
     func setServerFrontier(_ batch: [String], to flag: Int64) throws {
-        guard serverContext != nil, !batch.isEmpty else { return }
+        guard !batch.isEmpty else { return }
         try database.transaction {
             try database.execute("UPDATE ntp_nodes SET frontier = ? WHERE frontier = 2 AND node_id IN (SELECT value FROM json_each(?))",
                                  [.integer(flag), .text(ContractJSON.array(batch.map(ContractJSON.string)).canonicalText)])
         }
-    }
-
-    /// `rejoinPlan` and its steps in one call (a small library, tests). Returns how many joined the frontier.
-    @discardableResult
-    func rejoinServerFrontier(_ nodes: [String], stillWaiting waiting: Set<String>, archived: [String: Set<String>]) throws -> Int {
-        guard serverContext != nil else { return 0 }
-        let plan = try database.transaction(write: false) { try Self.rejoinPlan(database, nodes, stillWaiting: waiting, archived: archived) }
-        for batch in Self.chunks(plan.covered, size: Self.blockedBatch) { try setServerFrontier(batch, to: 0) }
-        for batch in Self.chunks(plan.tips, size: Self.blockedBatch) { try setServerFrontier(batch, to: 1) }
-        return plan.tips.count
     }
 
     /// What the facts and drafts this library holds among `ops` name (the archive's are the engine's to give).
@@ -537,7 +474,6 @@ extension FeedLibraryStore {
     /// Unrestored retained entries whose overlays have not been withdrawn yet (a crash between the quarantine and its
     /// unit leaves some): the engine withdraws them. Parked facts keep theirs.
     func unrestoredWithOverlays() throws -> [String] {
-        guard serverContext != nil else { return [] }
         return try database.rows("SELECT r.op_id, r.lineage FROM ntp_retained r WHERE EXISTS (SELECT 1 FROM ntp_overlays o WHERE o.op_id = r.op_id)").compactMap {
             Self.isUnrestored($0[1].data) ? $0[0].text : nil
         }
@@ -554,7 +490,9 @@ enum ServerBlockingSteps {
         return try connection.transaction(write: false) { try body(connection) }
     }
 
-    /// `FeedLibraryStore.parkWaitingFacts`, in steps.
+    /// Parks every unsent outbox fact chained behind `waiting` (`parkingPlan`), in steps, renumbering after; then what was
+    /// recorded meanwhile and is blocked too, in another pass. Returns the op IDs parked now. Idempotent. `onlyNew`: a pass
+    /// after a full one ran for these nodes: nothing more is done when nothing new is chained behind them.
     @discardableResult
     static func park(_ store: FeedLibraryStore, database url: URL, behind waiting: Set<String>, archived: [String: Set<String>],
                      onlyNew: Bool = false, now: Date, between: (@Sendable (String) async throws -> Void)? = nil) async throws -> [String] {
@@ -574,8 +512,9 @@ enum ServerBlockingSteps {
         return plan.chosen.map(\.opID) + more
     }
 
-    /// `FeedLibraryStore.quarantineUnrestoredFacts`, in steps. `onlyNeeded`: nothing is done when the plan finds nothing
-    /// left (a pass resuming an interrupted quarantine).
+    /// Quarantines the unrestored facts and what depends on them (`quarantinePlan`), in steps, renumbering after. Returns
+    /// the op IDs quarantined now. Idempotent. `onlyNeeded`: nothing is done when the plan finds nothing left (a pass
+    /// resuming an interrupted quarantine).
     @discardableResult
     static func quarantine(_ store: FeedLibraryStore, database url: URL, _ unrestored: Set<String>, reason: String,
                            archived: [String: Set<String>], waiting: Set<String>, now: Date, onlyNeeded: Bool = false,
@@ -596,13 +535,26 @@ enum ServerBlockingSteps {
         return plan.chosen.map(\.opID) + more
     }
 
-    /// `FeedLibraryStore.unparkFacts`, in steps.
+    /// Releases the parked facts whose waiting is over (`releasePlan`), in steps. Returns the op IDs released.
     @discardableResult
     static func unpark(_ store: FeedLibraryStore, database url: URL, stillWaiting waiting: Set<String>) async throws -> [String] {
         let order = try read(url) { try FeedLibraryStore.releasePlan($0, stillWaiting: waiting) }
         var released: [String] = []
         for batch in FeedLibraryStore.chunks(order, size: FeedLibraryStore.releaseBatch) { released += try await store.unparkServerFacts(batch) }
         return released
+    }
+
+    /// Brings back into the frontier the nodes taken out while blocked (`blockedOutNodes`) that nothing keeps out any
+    /// more (`rejoinPlan`), in steps: the covered first, then the tips, so any committed state keeps the known past covered.
+    /// `archived` gives what the archive's among them name. Returns how many joined the frontier.
+    @discardableResult
+    static func rejoin(_ store: FeedLibraryStore, database url: URL, _ nodes: Set<String>, stillWaiting waiting: Set<String>,
+                       archived: [String: Set<String>]) async throws -> Int {
+        guard !nodes.isEmpty else { return 0 }
+        let plan = try read(url) { try FeedLibraryStore.rejoinPlan($0, Array(nodes), stillWaiting: waiting, archived: archived) }
+        for batch in FeedLibraryStore.chunks(plan.covered, size: FeedLibraryStore.blockedBatch) { try await store.setServerFrontier(batch, to: 0) }
+        for batch in FeedLibraryStore.chunks(plan.tips, size: FeedLibraryStore.blockedBatch) { try await store.setServerFrontier(batch, to: 1) }
+        return plan.tips.count
     }
 
     /// Renumbers until the unacknowledged slots are contiguous.

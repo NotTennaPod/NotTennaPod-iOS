@@ -3,14 +3,14 @@ import Testing
 @testable import NotTennaPodCore
 
 @Suite(.serialized) @MainActor struct PCMPreparationTests {
-    typealias Gate = PCMPlaybackEngineTests.DurationGate
+    typealias Gate = PCMPlaybackEngineTests.PreparationGate
     typealias Events = PCMSystemSessionTests.SystemEvents
 
     private func withPreparing(activationGranted: Bool = true, _ body: (FeedLibraryStore, PlaybackCoordinator, PCMPlaybackEngine,
         PCMPlaybackEngineTests.Outputs, PCMPlaybackEngineTests.Driver, Gate, Events) async throws -> Void) async throws {
         let gate = Gate(); let events = Events()
         do {
-            try await PCMPlaybackEngineTests().withPlayer(events: events.subscribe, duration: { _ in await gate.duration() }) {
+            try await PCMPlaybackEngineTests().withPlayer(events: events.subscribe, gate: gate) {
                 store, player, engine, outputs, _, driver in
                 driver.activationGranted = activationGranted
                 try await player.select(episodeID: 1)
@@ -42,7 +42,7 @@ import Testing
 
     @Test func preReadySeekPreservesKnownMetadataAndPauseIntent() async throws {
         try await withPreparing { _, player, engine, _, _, gate, _ in
-            #expect(engine.reading?.sample.durationMilliseconds == -1 && player.sample?.durationMilliseconds == 600)
+            #expect(player.sample?.durationMilliseconds == 600)
             try await player.seek(to: 300)
             try await gate.waitForCount(2)
             #expect(player.sample?.positionMilliseconds == 300 && engine.reading?.sample.positionMilliseconds == 300)
@@ -57,7 +57,7 @@ import Testing
 
     @Test func preReadyForwardIntervalBeyondKnownEndCompletesInsteadOfPreparingAgain() async throws {
         try await withPreparing { store, player, engine, outputs, _, _, _ in
-            #expect(engine.reading?.sample.durationMilliseconds == -1 && player.sample?.durationMilliseconds == 600)
+            #expect(player.sample?.durationMilliseconds == 600)
             try await player.skipInterval(seconds: 10)
             #expect(player.phase == .idle && player.episode == nil && !player.wantsPlayback)
             #expect(engine.reading == nil)

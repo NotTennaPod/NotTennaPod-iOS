@@ -173,27 +173,11 @@ enum FeedStatisticsDialog {
             try await store.statisticsSnapshot(feedID: id, now: now, timeZone: zone)
         }, formatter: formatter, openPodcast: openPodcast)
     }
-    static func make(snapshot: FeedStatisticsSnapshot, formatter: StatisticsTextFormatter,
-                     openPodcast: @escaping () -> Void) -> SourceMessageController {
-        make(title: snapshot.title, contents: FeedStatisticsCardsView.contents(snapshot: snapshot, formatter: formatter),
-             openPodcast: openPodcast)
-    }
-    static func make(title: String?, contents: [FeedStatisticsCardsView.Card: FeedStatisticsCardsView.Content],
-                     openPodcast: @escaping () -> Void) -> SourceMessageController {
-        SourceMessageController(title: title, message: "",
-            positive: .init(title: Appearance.text("ok"), identifier: "statisticsOK"),
-            neutral: .init(title: Appearance.text("open_podcast"), identifier: "statisticsOpenPodcast",
-                           perform: openPodcast, performAfterDismiss: true),
-            customBody: StatisticsDialogBody(contents: contents))
-    }
 }
 
 @MainActor
 private final class StatisticsDialogBody: UIView {
     let cards: UIView
-    convenience init(contents: [FeedStatisticsCardsView.Card: FeedStatisticsCardsView.Content]) {
-        self.init(content: FeedStatisticsCardsView(detailed: true, contents: contents))
-    }
     init(content: UIView) {
         cards = content
         super.init(frame: .zero)

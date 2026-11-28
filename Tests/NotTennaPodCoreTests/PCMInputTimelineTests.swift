@@ -126,11 +126,13 @@ struct PCMDiscontinuityTests {
         #expect(try #require(after.first).segment.mediaStartMicroseconds == 90_001)
     }
 
+    /// The shown position jumps with the source's timestamps when the jump is heard, and the audio on both sides
+    /// of it is presented exactly, nothing lost or repeated.
     @Test @MainActor func shownPositionFollowsTimestampJumpWhenItIsHeard() async throws {
         let decoder = TimestampPCMDecoder([
             .init(samples: [Int16](repeating: 6000, count: 4800), sampleRate: 48_000, channels: 1,
                   presentationTime: CMTime(value: 1, timescale: 1_000_000)),
-            .init(samples: [Int16](repeating: 6000, count: 4800), sampleRate: 48_000, channels: 1,
+            .init(samples: [Int16](repeating: -6000, count: 4800), sampleRate: 48_000, channels: 1,
                   presentationTime: CMTime(value: 1_000_001, timescale: 1_000_000))
         ])
         let stream = try LocalPCMPlaybackStream(decoder: decoder, skipSilence: false, maximumOutputFrames: 65_536)
@@ -148,30 +150,12 @@ struct PCMDiscontinuityTests {
         transport.advance(9600)
         #expect(try near(1_100_001))
         #expect(session.state == .ended)
-    }
-
-    @Test @MainActor func nativeOutputPositionFollowsTimestampJumpWithoutLosingAudio() async throws {
-        let decoder = TimestampPCMDecoder([
-            .init(samples: [Int16](repeating: 6000, count: 4800), sampleRate: 48_000, channels: 1,
-                  presentationTime: CMTime(value: 1, timescale: 1_000_000)),
-            .init(samples: [Int16](repeating: -6000, count: 4800), sampleRate: 48_000, channels: 1,
-                  presentationTime: CMTime(value: 1_000_001, timescale: 1_000_000))
-        ])
-        let stream = try LocalPCMPlaybackStream(decoder: decoder, skipSilence: false, maximumOutputFrames: 65_536)
-        let session = try NativePCMPlaybackSession(stream: stream, mode: .offline, maximumQueuedBuffers: 4)
-        defer { session.close() }
-        func near(_ expected: Int64) throws -> Bool { abs(try #require(try session.renderedMediaMicroseconds) - expected) <= 1_000 }
-        try await session.prepare()
-        #expect(try near(1))
-        try session.play()
-        let old = try session.renderOffline(frames: 4799)
-        #expect(old == [Float](repeating: 6000.0 / 32768, count: 4799))
-        #expect(try near(99_980))
-        _ = try session.renderOffline(frames: 1)
-        #expect(try near(1_000_001))
-        let new = try session.renderOffline(frames: 4800)
-        #expect(new == [Float](repeating: -6000.0 / 32768, count: 4800))
-        #expect(try near(1_100_001))
+        var presented: [Int16] = []
+        for buffer in transport.buffers {
+            let bytes = try #require(buffer.content.withContiguousStorageIfAvailable { Data($0) })
+            presented += bytes.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        }
+        #expect(presented == [Int16](repeating: 6000, count: 4800) + [Int16](repeating: -6000, count: 4800))
     }
 
     @Test func invalidPacketAfterBufferedAudioMakesStreamTerminal() async throws {

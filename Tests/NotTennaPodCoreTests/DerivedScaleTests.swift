@@ -91,9 +91,9 @@ struct DerivedScaleTests {
             let store = try FeedLibraryStore(url: url)
             let id = Int64(episodes / 2)
             try await store.updateEpisode(id: id) { $0.userState.positionMilliseconds = 1 }
-            let before = try await store.withDatabaseForTesting { ($0.statementSteps, $0.pageLookups) }
+            let before = try await store.withDatabaseForTesting { ($0.statementSteps, $0.pagesFetched) }
             try await store.updateEpisode(id: id) { $0.userState.positionMilliseconds = 2 }
-            let after = try await store.withDatabaseForTesting { ($0.statementSteps, $0.pageLookups) }
+            let after = try await store.withDatabaseForTesting { ($0.statementSteps, $0.pagesFetched) }
             steps.append(after.0 - before.0); pages.append(after.1 - before.1)
             try await store.close()
         }
@@ -102,13 +102,13 @@ struct DerivedScaleTests {
         #expect(Double(pages.max()!) <= 1.1 * Double(pages[0]) + 16, "\(pages)")
     }
 
-    /// A restore at 26k and 54k writes one key row per episode and one counts row per feed.
+    /// A restore at 26k and 54k writes one key row per episode.
     @Test(arguments: [(26_271, 70), (54_000, 300)])
-    func aRestoreWritesOneDerivedRowPerEpisodeAndFeed(episodes: Int, feeds: Int) async throws {
+    func aRestoreWritesOneDerivedRowPerEpisode(episodes: Int, feeds: Int) async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let log = try await DerivedWriteBudgetTests.restore(in: directory, episodes: episodes, feeds: feeds)
         print("DERIVED scale restore \(episodes): \(log)")
-        #expect(DerivedWriteBudgetTests.writesOnce(log, episodes: episodes, feeds: feeds), "each key row and each feed's counts written once: \(log)")
+        #expect(DerivedWriteBudgetTests.writesOnce(log, episodes: episodes), "each key row written once: \(log)")
     }
     /// One fill step's work: the episodes it keyed (those its cursor passed), their record bytes, the VM steps it ran
     /// on the store's connection, and its process CPU (the test runs alone).
@@ -137,11 +137,11 @@ struct DerivedScaleTests {
         }
     }
 
-    /// A fill step's work allowance in VM steps: per episode keyed (its record read, its key row and index entries, its
-    /// counts contribution), per feed (each step's eligibility of every feed, computed once) and per step. Measured at
-    /// most: 243,358 for 606 episodes of a 70-feed library, 270,003 for 607 of a 500-feed one, 245,537 for 607 of 99,000
-    /// in one feed, 86,003 for 186 with 17 KB of notes; the allowance leaves room (12 to 30%). A step doing work that
-    /// grows with the library or a feed (a scan of the keys or the records) breaks it.
+    /// A fill step's work allowance in VM steps: per episode keyed (its record read, its key row and index entries), per
+    /// feed and per step. Measured at schema 22, whose steps also counted and computed every feed's eligibility: at most
+    /// 243,358 for 606 episodes of a 70-feed library, 270,003 for 607 of a 500-feed one, 245,537 for 607 of 99,000 in one
+    /// feed, 86,003 for 186 with 17 KB of notes; the allowance leaves room (12 to 30%). A step doing work that grows with
+    /// the library or a feed (a scan of the keys or the records) breaks it.
     static let vmStepsPerEpisode: Int64 = 500, vmStepsPerFeed: Int64 = 100, vmStepsPerStep: Int64 = 5_000
 
     /// The primary gate of a fill step: at most `batch` episodes, whose modeled cost (per episode and per record byte)

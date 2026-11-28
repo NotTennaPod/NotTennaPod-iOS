@@ -364,7 +364,7 @@ actor NativeMP3SourceDecoder: PCMDecoding {
 
     func next() async throws -> NativePCMDecoder.Packet? {
         guard !cancelled else { throw NativePCMDecoder.Failure.cancelled }
-        guard !reading else { throw NativeMP3ProcessingInput.Failure.concurrentRead }
+        guard !reading else { throw NativePCMDecoder.Failure.concurrentRead }
         reading = true
         defer { reading = false }
         return try await withTaskCancellationHandler {

@@ -3,56 +3,34 @@ import Foundation
 import SQLite3
 @testable import NotTennaPodCore
 
-/// The whole-table oracle of the derived list keys and counts (schema 21): every episode record decoded in Swift and
-/// mapped by the reference (`EpisodeListKeys.init(episode:…)`, `FeedListCounts.init(feedID:episodes:)`), with
-/// visibility from the decoded headers and the visibility tables, compared with what SQLite stored. Read through its
-/// own read-only connection, so it sees only committed data.
+/// The whole-table oracle of the derived list keys (schema 21, narrowed by schema 23): every episode record decoded in
+/// Swift and mapped by the reference (`EpisodeListKeys.init(episode:…)`), with visibility from the visibility tables,
+/// compared with what SQLite stored. Read through its own read-only connection, so it sees only committed data.
 enum DerivedDataOracle {
-    struct Expected {
-        var keys: [Int64: EpisodeListKeys] = [:]
-        var counts: [Int64: FeedListCounts] = [:]
-    }
-
     static func connection(_ url: URL) throws -> LibrarySQLite { try LibrarySQLite(readingOnly: url) }
 
     static func ids(_ database: LibrarySQLite, _ sql: String) throws -> Set<Int64> {
         Set(try database.rows(sql).compactMap { $0[0].integer })
     }
 
-    /// The reference keys of every episode, from the records, and the visible counts of those in `keyed` (every episode
-    /// when nil): the counts always cover exactly the key rows that exist.
-    static func expected(_ url: URL, keyed: Set<Int64>? = nil) throws -> Expected {
+    /// The reference keys of every episode, from the records.
+    static func expected(_ url: URL) throws -> [Int64: EpisodeListKeys] {
         let database = try connection(url)
         defer { try? database.close() }
         return try database.transaction(write: false) {
             let hiddenEpisodes = try ids(database, "SELECT episode_id FROM ntp_hidden_episodes")
-            // Eligibility: subscribed and not a pinned removal (a hidden podcast is left out when read, not here).
-            let hiddenFeeds = try ids(database, "SELECT feed_id FROM pinned_feed_removals UNION SELECT feed_id FROM ntp_podcasts WHERE pinned_removal = 1 AND feed_id IS NOT NULL")
-            var subscribed: Set<Int64> = []
-            for row in try database.rows("SELECT id, record FROM feeds") {
-                guard let id = row[0].integer, let data = row[1].data else { continue }
-                if let feed = try? JSONDecoder().decode(LibraryFeed.self, from: data), feed.subscriptionState == .subscribed { subscribed.insert(id) }
-            }
-            var expected = Expected()
-            var visible: [Int64: [LibraryEpisode]] = [:]
+            var expected: [Int64: EpisodeListKeys] = [:]
             for row in try database.rows("SELECT id, feed_id, record FROM episodes ORDER BY id") {
                 guard let id = row[0].integer, let feed = row[1].integer, let data = row[2].data else { continue }
-                let hidden = hiddenEpisodes.contains(id), eligible = subscribed.contains(feed) && !hiddenFeeds.contains(feed)
-                let counted = keyed.map { $0.contains(id) } ?? true
+                let hidden = hiddenEpisodes.contains(id)
                 if let episode = try? JSONDecoder().decode(LibraryEpisode.self, from: data) {
-                    expected.keys[id] = EpisodeListKeys(episode: episode, feedID: feed, hidden: hidden, feedEligible: eligible)
-                    if !hidden && counted { visible[feed, default: []].append(episode) }
-                    if counted { visible[feed, default: []] += [] }
+                    expected[id] = EpisodeListKeys(episode: episode, feedID: feed, hidden: hidden)
                 } else {
                     // Only a record that is not valid JSON is keyed with defaults; anything else here is a test error.
                     precondition((try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) == nil, "an undecodable JSON record in the oracle")
-                    var keys = EpisodeListKeys.malformed(id: id, feedID: feed, hidden: hidden, feedEligible: eligible)
-                    keys.id = id
-                    expected.keys[id] = keys
-                    if !hidden && counted { visible[feed, default: []].append(LibraryEpisode(id: id, details: ParsedEpisode())) }
+                    expected[id] = EpisodeListKeys.malformed(id: id, feedID: feed, hidden: hidden)
                 }
             }
-            for (feed, episodes) in visible { expected.counts[feed] = FeedListCounts(feedID: feed, episodes: episodes) }
             return expected
         }
     }
@@ -68,49 +46,31 @@ enum DerivedDataOracle {
         return keys
     }
 
-    static func storedCounts(_ url: URL) throws -> [Int64: FeedListCounts] {
-        let database = try connection(url)
-        defer { try? database.close() }
-        var counts: [Int64: FeedListCounts] = [:]
-        for row in try database.rows("SELECT feed_id, \(LibrarySchema21.countColumns.joined(separator: ", ")) FROM feed_list_counts") {
-            let value = try FeedListCounts(row: row)
-            counts[value.feedID] = value
-        }
-        return counts
-    }
-
     static func isComplete(_ url: URL) throws -> Bool {
         let database = try connection(url)
         defer { try? database.close() }
         return try LibrarySchema21.isComplete(database)
     }
 
-    /// Every difference between the stored derived data and the reference (empty when exact). Before the fill is
-    /// complete, only the key rows that exist are compared, and the counts against those rows.
+    /// Every difference between the stored derived keys and the reference (empty when exact). Before the fill is
+    /// complete, only the key rows that exist are compared.
     static func mismatches(_ url: URL, limit: Int = 8) throws -> [String] {
         let stored = try storedKeys(url), complete = try isComplete(url)
-        let expected = try expected(url, keyed: complete ? nil : Set(stored.keys))
+        let expected = try expected(url)
         var found: [String] = []
         for (id, keys) in stored.sorted(by: { $0.key < $1.key }) {
-            guard let reference = expected.keys[id] else { found.append("orphan key row \(id)"); continue }
+            guard let reference = expected[id] else { found.append("orphan key row \(id)"); continue }
             if reference != keys { found.append("episode \(id): stored \(keys) reference \(reference)") }
         }
         if complete {
-            for id in Set(expected.keys.keys).subtracting(stored.keys).sorted() { found.append("missing key row \(id)") }
-        }
-        do {
-            let counts = try storedCounts(url)
-            for feed in Set(counts.keys).union(expected.counts.keys).sorted() {
-                let have = counts[feed] ?? FeedListCounts(feedID: feed), want = expected.counts[feed] ?? FeedListCounts(feedID: feed)
-                if have != want { found.append("feed \(feed): counts \(have) reference \(want)") }
-            }
+            for id in Set(expected.keys).subtracting(stored.keys).sorted() { found.append("missing key row \(id)") }
         }
         return Array(found.prefix(limit))
     }
 
     // MARK: - Byte preservation
 
-    /// Tables the oracle leaves out: derived ones (recomputed, not preserved).
+    /// Tables the oracle leaves out: derived ones (recomputed, not preserved; `feed_list_counts` until schema 23).
     static let derivedTables: Set<String> = ["episode_list_keys", "feed_list_counts", "library_change_sequence", "feed_refresh_memo", "derived_fill"]
     /// Derived columns of canonical tables, left out of their rows.
     static let derivedColumns: [String: Set<String>] = ["feed_changes": ["details_generation"]]
@@ -173,16 +133,45 @@ enum DerivedDataOracle {
 
     // MARK: - Schema 20
 
-    /// Takes a schema-21 library back to schema 20, as the previous build left it: the schema-21 objects go, and in a
-    /// standalone library the hidden-row tables too (a server library had them since its first exchange).
+    /// Takes a library of schema 21 or later back to schema 20, as the previous build left it: the objects of schema 21
+    /// and later go, and in a standalone library the hidden-row tables too (a server library had them since its first
+    /// exchange).
     static func downgradeTo20(_ url: URL, server: Bool = false) throws {
-        var statements = (LibrarySchema21.keyTriggers + LibrarySchema21.visibilityTriggers + LibrarySchema21.countTriggers).map { "DROP TRIGGER IF EXISTS \($0.name);" }
+        var statements = (LibrarySchema21.schema21KeyTriggers + LibrarySchema21.schema21VisibilityTriggers + LibrarySchema21.schema21CountTriggers
+                          + LibrarySchema21.keyTriggers + LibrarySchema21.visibilityTriggers).map { "DROP TRIGGER IF EXISTS \($0.name);" }
         statements += LibrarySchema21.ledgerIndexes.map { "DROP INDEX IF EXISTS \($0.name);" }
+        // A server library's refresh memo triggers came with schema 21's memo table.
+        statements += ServerExchangeTables.refreshMemoTriggers.map { "DROP TRIGGER IF EXISTS \($0.name);" }
         statements += LibrarySchema21.createdTables.map { "DROP TABLE IF EXISTS \($0);" }
         statements.append("ALTER TABLE feed_changes DROP COLUMN details_generation;")
         if !server { statements += ["DROP TABLE IF EXISTS ntp_hidden_feeds;", "DROP TABLE IF EXISTS ntp_hidden_episodes;"] }
         statements.append("PRAGMA user_version = 20;")
         try RawLibrary.execute(url, statements.joined(separator: " "))
+    }
+
+    // MARK: - Schema 22
+
+    /// Takes a library of schema 23 back to schema 22, as that build left it: schema 21's counts (their table, rows and
+    /// triggers), eligibility, the screens' indexes and the episode triggers of every derived value, with every retired
+    /// value written as they wrote it. `unfilledAfter`: the fill had not passed that episode (its marker set, the later
+    /// key rows and their counts not made yet).
+    static func makeSchema22(_ url: URL, unfilledAfter cursor: Int64? = nil) throws {
+        var statements = (LibrarySchema21.keyTriggers + LibrarySchema21.visibilityTriggers).map { "DROP TRIGGER IF EXISTS \($0.name);" }
+        statements += LibrarySchema21.tables.map { $0 + ";" } + LibrarySchema21.indexes.map { $0 + ";" } + LibrarySchema21.schema22.map { $0 + ";" }
+        let retired = LibrarySchema21.schema21Columns.filter { LibrarySchema21.retiredColumns.contains($0.name) }
+        statements.append("UPDATE episode_list_keys SET feed_eligible = \(LibrarySchema21.eligibleSQL("episode_list_keys.feed_id")), "
+            + retired.map { "\($0.name) = d.\($0.name)" }.joined(separator: ", ")
+            + " FROM (SELECT e.id AS id, " + retired.map { "\($0.sql) AS \($0.name)" }.joined(separator: ", ")
+            + " FROM (SELECT id, \(LibrarySchema21.recordText("record")) AS r FROM episodes) AS e) AS d WHERE d.id = episode_list_keys.id;")
+        if let cursor {
+            statements.append("DELETE FROM episode_list_keys WHERE id > \(cursor);")
+            statements.append("INSERT INTO derived_fill(id, next_id, end_id) VALUES (1, \(cursor), (SELECT max(id) FROM episodes));")
+        }
+        try RawLibrary.execute(url, statements.joined(separator: " "))
+        // The counts of the key rows that exist, then the triggers that keep them.
+        try write(url, [("DELETE FROM feed_list_counts", []), (LibrarySchema21.countStatement, [.integer(.min), .integer(.max)])])
+        try RawLibrary.execute(url, (LibrarySchema21.schema21KeyTriggers + LibrarySchema21.schema21VisibilityTriggers + LibrarySchema21.schema21CountTriggers)
+            .map { $0.sql + ";" }.joined(separator: " ") + " PRAGMA user_version = 22;")
     }
 
     // MARK: - Raw writes

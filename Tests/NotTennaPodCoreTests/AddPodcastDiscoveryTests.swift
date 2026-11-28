@@ -113,13 +113,22 @@ import Testing
             // Apple URLs first, then Podcast Index URLs: the insertion order of the source.
             let apple = ((input["Apple"] as! [String: Any])["results"] as! [[String: Any]]).compactMap { $0["feedUrl"] as? String }
             let index = ((input["Podcast Index"] as! [String: Any])["feeds"] as! [[String: Any]]).compactMap { $0["url"] as? String }
-            var map = JavaHashMapOrder()
-            (apple + index).forEach { map.put($0) }
+            var map = JavaHashOrder(capacity: 16)
+            (apple + index).forEach { map.insert($0) }
             let oracle = try #require(expected[name])
-            #expect(map.keys == oracle["hashmap_iteration"] as! [String], "\(name)")
+            #expect(map.values == oracle["hashmap_iteration"] as! [String], "\(name)")
             #expect(oracle["first_encounter_order_differs"] as? Bool == true)
         }
         #expect(PodcastSearchProvider.combined.name == (try Self.expected["search"] as? [String: Any])?["combined_name"] as? String)
+    }
+
+    /// Equal scores keep AntennaPod's HashMap order through its tree bins: `weightSearchResults` replayed on a JDK
+    /// (`JavaCompatibilityTests.HashOrderOracle`) with one single-result provider per put, so a URL put twice scores 2 and
+    /// leads, and every other URL ties.
+    @Test func combinedTieOrderFollowsTheHashMapThroughTreeBins() throws {
+        let oracle = try JavaCompatibilityTests.HashOrderOracle.load()
+        let providers = oracle.puts.map { [PodcastSearchResult(title: $0, feedURL: $0)] }
+        #expect(PodcastSearchClient.combine(providers).map(\.feedURL) == oracle.combined)
     }
 
     @Test(arguments: ["apple_only", "pi_only", "fyyd_only"])
@@ -191,7 +200,7 @@ import Testing
         return Data(text.replacingOccurrences(of: "{BASE}", with: base).utf8)
     }
 
-    @Test func documentsClassifyAndWebsitesOfferTheirFeedLinksInAndroidOrder() throws {
+    @Test func documentsClassifyAndWebsitesOfferTheirFeedLinksInAndroidOrder() async throws {
         let expected = try Self.expected
         let base = try #require(expected["base"] as? String)
         let pages = try #require(expected["pages"] as? [[String: Any]])
@@ -200,13 +209,18 @@ import Testing
             let name = scenario["page"] as! String, requested = scenario["requested_url"] as! String
             let body = try page(name, base: base)
             let classification = scenario["classification"] as! [String: Any]
-            let kind = FeedDocumentClassifier.classify(body)
+            // The online feed page's fetch: a document that is not a feed is its refusal, with the body.
+            var refusal: FeedDocumentError?
+            do {
+                _ = try await FeedFetcher(transport: StaticTransport(body: body))
+                    .fetch(FeedFetchRequest(source: requested, force: true, classifiesDocuments: true))
+            } catch let error as FeedDocumentError { refusal = error }
             if classification["kind"] as? String == "feed" {
-                #expect(kind == .feed, "\(name)")
+                if case .unsupported? = refusal { Issue.record("\(name): \(String(describing: refusal))") }
                 continue
             }
             let root = classification["root"] as? String
-            #expect(kind == .unsupported(root: root, message: classification["message"] as! String), "\(name)")
+            #expect(refusal == .unsupported(root: root, message: classification["message"] as! String, body: body), "\(name)")
             // Relative links follow RFC 3986; every other page follows the Android outcome.
             let outcome = (scenario["recommended_rfc3986"] ?? scenario["android"]) as! [String: Any]
             let links = root == "html" ? FeedDiscoverer.findLinks(in: String(decoding: body, as: UTF8.self), base: requested) : []
@@ -254,6 +268,50 @@ import Testing
         await #expect(throws: FeedDocumentError.self) {
             _ = try await broken.fetch(FeedFetchRequest(source: "http://127.0.0.1:18820/pages/feed-broken.xml", force: true, classifiesDocuments: true))
         }
+    }
+
+    // MARK: Refusals through the online feed page
+
+    /// A document the online feed page cannot subscribe to, in each of the device's refusal labels and in both kinds of
+    /// library: a website gives its body for the feed-link search with the device's website wording, an unsupported type
+    /// its wording, a broken feed "Feed has no title" or where it stops being well-formed XML. The labels and details are
+    /// the device's (the shared corpus's rows, inputs bound by `SHA256SUMS`).
+    @Test(arguments: [false, true])
+    func theOnlineFeedPageWordsEachRefusalAsTheDevice(serverLibrary: Bool) async throws {
+        func fetch(_ body: Data) async -> Error? {
+            do {
+                _ = try await FeedFetcher(transport: StaticTransport(body: body))
+                    .fetch(FeedFetchRequest(source: "https://feeds.example.invalid/feed.xml", force: true, classifiesDocuments: true,
+                                            parity: serverLibrary))
+                return nil
+            } catch { return error }
+        }
+        // A website, with its title (`unsupported_type_html`).
+        let (website, websiteRow) = try FeedFetchCharacterizationTests.corpus("hostile-html-with-title.xml")
+        #expect(websiteRow["error"]?.stringValue == "unsupported_type_html")
+        let websiteDetail = try #require(websiteRow["detail"]?.stringValue)
+        let websiteError = await fetch(website)
+        #expect(websiteError as? FeedDocumentError == .unsupported(root: "html", message: websiteDetail, body: website), "\(String(describing: websiteError))")
+        // An unsupported type (`unsupported_type`): no root for the feed-link search.
+        let (unsupported, unsupportedRow) = try FeedFetchCharacterizationTests.corpus("ios-reject-rss-3.0.xml")
+        #expect(unsupportedRow["error"]?.stringValue == "unsupported_type")
+        let unsupportedDetail = try #require(unsupportedRow["detail"]?.stringValue)
+        let unsupportedError = await fetch(unsupported)
+        #expect(unsupportedError as? FeedDocumentError == .unsupported(root: nil, message: unsupportedDetail, body: unsupported),
+                "\(String(describing: unsupportedError))")
+        // A broken feed with the device's detail ("Feed has no title").
+        let (untitled, untitledRow) = try FeedFetchCharacterizationTests.corpus("ios-rss-version-2.0.xml")
+        #expect(untitledRow["error"]?.stringValue == "parser_exception")
+        let untitledDetail = try #require(untitledRow["detail"]?.stringValue)
+        let untitledError = await fetch(untitled)
+        #expect(untitledError as? FeedDocumentError == .broken(message: untitledDetail), "\(String(describing: untitledError))")
+        // A broken feed without a detail: where the document stops being well-formed XML.
+        let (mismatched, mismatchedRow) = try FeedFetchCharacterizationTests.corpus("ios-reject-mismatched.xml")
+        #expect(mismatchedRow["error"]?.stringValue == "parser_exception" && mismatchedRow["detail"]?.isNull == true)
+        let mismatchedError = await fetch(mismatched)
+        guard case .broken(let message) = mismatchedError as? FeedDocumentError else { Issue.record("\(String(describing: mismatchedError))"); return }
+        let located = message.wholeMatch(of: /Malformed XML at line [0-9]+, column [0-9]+\./) != nil
+        #expect(located, "\(message)")
     }
 
     // MARK: Error dialogs

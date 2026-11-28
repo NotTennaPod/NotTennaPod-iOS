@@ -195,7 +195,7 @@ struct LocalFolderCoordinatorTests {
         let expected = try db.rows("SELECT id FROM FeedItems ORDER BY FeedItems.title ASC").compactMap { $0[0].integer }
         var feed = LibraryFeed(id: 1, source: "antennapod_local:folder", metadata: .init(format: .rss), episodes: episodes)
         feed.episodeSortOrderCode = 3
-        #expect(feed.displayEpisodes.map(\.id) == expected)
+        #expect(FullReloadReference.sortedEpisodes(feed).map(\.id) == expected)
         #expect(feed.episodes == episodes)
         var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(feed)) as! [String: Any]
         legacy.removeValue(forKey: "episodeSortOrderCode")
@@ -205,7 +205,7 @@ struct LocalFolderCoordinatorTests {
         // just as the source query does, including NULL dates and ties.
         let defaultIDs = try db.rows("SELECT id FROM FeedItems ORDER BY FeedItems.pubDate DESC").compactMap { $0[0].integer }
         #expect(old.episodeSortOrderCode == nil)
-        #expect(old.displayEpisodes.map(\.id) == defaultIDs)
+        #expect(FullReloadReference.sortedEpisodes(old).map(\.id) == defaultIDs)
         #expect(old.episodes == episodes)
     }
 }

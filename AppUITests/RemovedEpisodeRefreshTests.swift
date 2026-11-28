@@ -13,7 +13,7 @@ final class RemovedEpisodeRefreshTests: XCTestCase {
     @MainActor private func awaitProgressThenPause(_ app: XCUIApplication) {
         app.buttons["miniPlayerOpen"].tap()
         let position = app.staticTexts["playerPosition"]
-        XCTAssertTrue(position.waitForExistence(timeout: 5))
+        XCTAssertTrue(position.waitUntilExists(timeout: 5))
         let initial = position.label
         // The Pause label reflects requested playback, even while loading.
         // Advancing media time establishes that real playback actually began.
@@ -31,7 +31,7 @@ final class RemovedEpisodeRefreshTests: XCTestCase {
         XCTAssertTrue(app.buttons["QueueFragment"].waitForExistence(timeout: 10))
         app.buttons["QueueFragment"].tap()
         let removed = row("Removal target", in: app), survivor = row("Removal survivor", in: app)
-        XCTAssertTrue(removed.waitForExistence(timeout: 20))
+        XCTAssertTrue(removed.waitUntilExists(timeout: 20))
         XCTAssertTrue(survivor.waitForExistence(timeout: 5))
         XCTAssertLessThan(removed.frame.minY, survivor.frame.minY)
         removed.tap()
@@ -46,7 +46,7 @@ final class RemovedEpisodeRefreshTests: XCTestCase {
         app.buttons["subscriptionFeed-1"].tap()
         XCTAssertTrue(removed.waitForExistence(timeout: 5))
         app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
-        XCTAssertTrue(removed.waitForNonExistence(timeout: 20))
+        XCTAssertTrue(removed.waitUntilGone(timeout: 20))
         XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForNonExistence(timeout: 10))
         XCTAssertTrue(survivor.exists)
         app.buttons["QueueFragment"].tap()
@@ -63,6 +63,6 @@ final class RemovedEpisodeRefreshTests: XCTestCase {
         label(app.buttons["miniPlayerOpen"], "Removal survivor. Removal refresh folder")
         label(app.buttons["miniPlayerPlay"], "Play")
         app.buttons["SubscriptionFragment"].tap(); app.buttons["subscriptionFeed-1"].tap()
-        XCTAssertTrue(survivor.waitForExistence(timeout: 5)); XCTAssertFalse(removed.exists)
+        XCTAssertTrue(survivor.waitUntilExists(timeout: 5)); XCTAssertFalse(removed.exists)
     }
 }

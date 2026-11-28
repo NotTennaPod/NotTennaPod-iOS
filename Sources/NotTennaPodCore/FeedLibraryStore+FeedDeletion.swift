@@ -183,28 +183,15 @@ extension FeedLibraryStore {
             // Paths owned by other jobs and by other episodes, collected once (not per file).
             let jobPaths = Set(try downloadJobs(activeOnly: false).filter { !cleanup.downloadJobIDs.contains($0.id) }
                 .map { $0.destination.standardizedFileURL.path })
-            var episodePaths: Set<String> = []
-            if keyedReads {
-                // Only the episodes whose stored file has one of these files' names are read.
-                var localFeeds: [Int64: Bool] = [:]
-                for owner in try fileOwners(of: cleanup.files) where !cleanup.episodeIDs.contains(owner.id) {
-                    if !owner.downloaded {
-                        if localFeeds[owner.feedID] == nil { localFeeds[owner.feedID] = try loadFeedHeader(owner.feedID)?.source.isLocalFeedSource == true }
-                        guard localFeeds[owner.feedID] == true else { continue }
-                    }
-                    episodePaths.insert(owner.path)
+            // Paths owned by other episodes (downloaded, or of a local folder): only the episodes whose stored file has
+            // one of these files' names are read.
+            var episodePaths: Set<String> = [], localFeeds: [Int64: Bool] = [:]
+            for owner in try fileOwners(of: cleanup.files) where !cleanup.episodeIDs.contains(owner.id) {
+                if !owner.downloaded {
+                    if localFeeds[owner.feedID] == nil { localFeeds[owner.feedID] = try loadFeedHeader(owner.feedID)?.source.isLocalFeedSource == true }
+                    guard localFeeds[owner.feedID] == true else { continue }
                 }
-            } else if serverContext != nil {
-                // A server library reads only the episodes that name a file, by index: a removal's
-                // bounded transactions never decode the whole library.
-                episodePaths = try serverFileOwnerPaths(excluding: cleanup.episodeIDs)
-            } else {
-                for feed in try loadFeeds() {
-                    for episode in feed.episodes where !cleanup.episodeIDs.contains(episode.id)
-                        && (episode.userState.isDownloaded || feed.source.isLocalFeedSource) {
-                        if let path = episode.userState.localFileURL { episodePaths.insert(URL(fileURLWithPath: path).standardizedFileURL.path) }
-                    }
-                }
+                episodePaths.insert(owner.path)
             }
             for file in cleanup.files {
                 try Task.checkCancellation()
@@ -222,8 +209,8 @@ extension FeedLibraryStore {
     /// The episodes whose stored file may be one of `files` or its transcript, each with that file's standardized path:
     /// the derived file-name index (`episode_list_keys.local_file_name`, the text after the stored path's last "/") narrows
     /// them by name, and the standardized paths are compared exactly by the caller. A stored path whose last component is
-    /// not its file's name once standardized (it ends in "/", "/." or "/..") is always a candidate. Needs the derived data
-    /// complete (`derived.isReady`).
+    /// not its file's name once standardized (it ends in "/", "/." or "/..") is always a candidate. Also while the
+    /// background fill runs (`LibrarySchema21.keys`).
     func fileOwners(of files: [URL]) throws -> [(id: Int64, feedID: Int64, hidden: Bool, downloaded: Bool, path: String)] {
         var names: Set<String> = ["", ".", ".."]
         var wanted: Set<String> = []
@@ -236,35 +223,14 @@ extension FeedLibraryStore {
         }
         let list = ContractJSON.array(names.sorted().map(ContractJSON.string)).canonicalText
         var owners: [(id: Int64, feedID: Int64, hidden: Bool, downloaded: Bool, path: String)] = []
-        for row in try database.rows("SELECT k.id, k.feed_id, k.hidden, k.downloaded, json_extract(CAST(e.record AS TEXT), '$.userState.localFileURL') FROM episode_list_keys k JOIN episodes e ON e.id = k.id WHERE k.local_file_name IN (SELECT value FROM json_each(?)) ORDER BY k.id", [.text(list)]) {
+        let named = LibrarySchema21.keys { "SELECT k.id, k.feed_id, k.hidden, k.downloaded, json_extract(CAST(e.record AS TEXT), '$.userState.localFileURL') FROM \($0) k JOIN episodes e ON e.id = k.id WHERE k.local_file_name IN (SELECT value FROM json_each(?1))" }
+        for row in try database.rows(named + " ORDER BY 1", [.text(list)]) {
             guard let id = row[0].integer, let feed = row[1].integer, let stored = row[4].text else { continue }
             let path = URL(fileURLWithPath: stored).standardizedFileURL.path
             guard wanted.contains(path) else { continue }
             owners.append((id, feed, row[2].integer == 1, row[3].integer == 1, path))
         }
         return owners
-    }
-
-    /// The files episodes other than `excluded` own, as the standalone check counts them (downloaded, or of a local
-    /// folder), read through `ntp_episodes_by_file`: only the episodes that name a file are read.
-    private func serverFileOwnerPaths(excluding excluded: Set<Int64>) throws -> Set<String> {
-        var localFeeds: Set<Int64>?
-        var paths: Set<String> = []
-        let file = "json_extract(CAST(record AS TEXT), '$.userState.localFileURL')"
-        for row in try database.rows("SELECT id, feed_id, \(file), json_extract(CAST(record AS TEXT), '$.userState.isDownloaded') FROM episodes WHERE \(file) > ''") {
-            guard let id = row[0].integer, !excluded.contains(id), let feed = row[1].integer, let path = row[2].text else { continue }
-            if row[3].integer != 1 {
-                if localFeeds == nil {
-                    localFeeds = Set(try database.rows("SELECT id, record FROM feeds").compactMap { row -> Int64? in
-                        let header: LibraryFeed = try decode(row[1])
-                        return header.source.isLocalFeedSource ? row[0].integer : nil
-                    })
-                }
-                guard localFeeds?.contains(feed) == true else { continue }
-            }
-            paths.insert(URL(fileURLWithPath: path).standardizedFileURL.path)
-        }
-        return paths
     }
 
     /// DELETE actions and acknowledgement share one commit. Replaying an unlink

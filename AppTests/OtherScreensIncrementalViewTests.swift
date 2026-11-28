@@ -133,17 +133,19 @@ struct OtherScreensIncrementalViewTests {
 
     func run(_ opened: Opened, rtl: Bool = false, steps: Int, seed: UInt64) async throws {
         var fixture = try await base.fixture(start: .home)
-        if opened == .archive {
-            try await fixture.store.updatePreferences(feedIDs: [fixture.feeds[1], fixture.feeds[2]]) { _, preferences in preferences.subscriptionState = .archived }
-        }
-        weak var patchedScreen: LibraryViewController?, freshScreen: LibraryViewController?
         do {
-            let patched = base.controller(fixture, full: false), fresh = base.controller(fixture, full: true)
-            patchedScreen = patched; freshScreen = fresh
-            try await compare(patched, fresh, &fixture, opened: opened, rtl: rtl, steps: steps, seed: seed)
+            if opened == .archive {
+                try await fixture.store.updatePreferences(feedIDs: [fixture.feeds[1], fixture.feeds[2]]) { _, preferences in preferences.subscriptionState = .archived }
+            }
+            weak var patchedScreen: LibraryViewController?, freshScreen: LibraryViewController?
+            do { // The screens' scope: they are freed when it ends.
+                let patched = base.controller(fixture, full: false), fresh = base.controller(fixture, full: true)
+                patchedScreen = patched; freshScreen = fresh
+                try await compare(patched, fresh, &fixture, opened: opened, rtl: rtl, steps: steps, seed: seed)
+            }
+            try await base.wait("the screens are freed") { patchedScreen == nil && freshScreen == nil }
         } catch { await base.close(fixture); throw error }
         await base.close(fixture)
-        try await base.wait("the screens are freed") { patchedScreen == nil && freshScreen == nil }
     }
 
     func compare(_ patched: LibraryViewController, _ fresh: LibraryViewController, _ fixture: inout IncrementalScreenViewTests.Fixture,
@@ -256,7 +258,8 @@ struct OtherScreensIncrementalViewTests {
 
     /// The mutations of the other screens, each caught by the comparison: Home's Inbox not patched, the search not
     /// patched.
-    @Test func otherScreenMutationsAreCaught() async {
+    // An oracle witness: in the full set only (`TestSeeds.full`, FULL), as the host suites' witnesses are.
+    @Test(.enabled(if: TestSeeds.full)) func otherScreenMutationsAreCaught() async {
         for (fault, opened) in [(OtherScreenFault.homeInboxNotPatched, Opened.home), (.searchNotPatched, .search("Show"))] {
             otherScreenFaults = [fault]
             await withKnownIssue("\(fault) is caught") { try await run(opened, steps: 40, seed: 0xD2B8) }
@@ -359,21 +362,21 @@ struct OtherScreensIncrementalViewTests {
     @Test(arguments: [false, true])
     func aDuplicateHomeEpisodeShowsTheQueueInBothSections(downloadsFirst: Bool) async throws {
         let fixture = try await base.fixture(start: .home)
-        let controller = base.controller(fixture, full: false)
-        if downloadsFirst {
-            let preferences = try HomeSectionPreferenceStore(file: fixture.folder.appendingPathComponent("home.json"))
-            try preferences.update(.init(order: "DownloadsSection,InboxSection,QueueSection,EpisodesSurpriseSection,SubscriptionsSection"))
-            controller.homePreferences = preferences
-        }
-        // The newest episode, NEW and the only download, not queued.
-        let target = try #require(try await fixture.store.feed(id: fixture.feeds[0])?.episodes.first { $0.details.media != nil }).id
-        try await fixture.store.updateEpisode(id: target) { stored in
-            stored.userState.playState = .new; stored.userState.isDownloaded = true; stored.userState.downloadDate = IncrementalScreenViewTests.now
-            stored.details.publicationDate = IncrementalScreenViewTests.now.addingTimeInterval(86_400 * 3_650)
-        }
-        _ = try await fixture.store.enqueue([target])
-        try await fixture.store.updateEpisode(id: target) { $0.userState.playState = .new }
         do {
+            let controller = base.controller(fixture, full: false)
+            if downloadsFirst {
+                let preferences = try HomeSectionPreferenceStore(file: fixture.folder.appendingPathComponent("home.json"))
+                try preferences.update(.init(order: "DownloadsSection,InboxSection,QueueSection,EpisodesSurpriseSection,SubscriptionsSection"))
+                controller.homePreferences = preferences
+            }
+            // The newest episode, NEW and the only download, not queued.
+            let target = try #require(try await fixture.store.feed(id: fixture.feeds[0])?.episodes.first { $0.details.media != nil }).id
+            try await fixture.store.updateEpisode(id: target) { stored in
+                stored.userState.playState = .new; stored.userState.isDownloaded = true; stored.userState.downloadDate = IncrementalScreenViewTests.now
+                stored.details.publicationDate = IncrementalScreenViewTests.now.addingTimeInterval(86_400 * 3_650)
+            }
+            _ = try await fixture.store.enqueue([target])
+            try await fixture.store.updateEpisode(id: target) { $0.userState.playState = .new }
             try await mounted([controller]) { _ in
                 @MainActor func spoken(_ section: HomeSection) -> String? {
                     guard let state = controller.homeSections.first(where: { $0.section == section }) else { return nil }
@@ -423,11 +426,11 @@ struct OtherScreensIncrementalViewTests {
     /// A Statistics page selected again loads against the library now.
     @Test func aStatisticsTabSelectedAgainShowsTheNewTotals() async throws {
         let fixture = try await base.fixture(start: .home)
-        let preferences = try StatisticsPreferenceStore(file: fixture.folder.appendingPathComponent("statistics.json"))
-        let controller = LibraryViewController(library: fixture.store, startupError: nil, downloads: fixture.downloads, playback: fixture.playback,
-            timeDisplayPreferences: nil, navigationPreferences: fixture.navigation, speedPreferences: nil,
-            mobileNetworkPreferences: nil, usage: nil, statisticsPreferences: preferences)
         do {
+            let preferences = try StatisticsPreferenceStore(file: fixture.folder.appendingPathComponent("statistics.json"))
+            let controller = LibraryViewController(library: fixture.store, startupError: nil, downloads: fixture.downloads, playback: fixture.playback,
+                timeDisplayPreferences: nil, navigationPreferences: fixture.navigation, speedPreferences: nil,
+                mobileNetworkPreferences: nil, usage: nil, statisticsPreferences: preferences)
             try await mounted([controller]) { _ in
                 controller.select(.statistics)
                 controller.view.layoutIfNeeded()
@@ -544,9 +547,11 @@ struct OtherScreensIncrementalViewTests {
     func queuedFixture(extra: Int) async throws -> IncrementalScreenViewTests.Fixture {
         var fixture = try await base.fixture(start: .home)
         guard extra > 0 else { return fixture }
-        let feed = try await fixture.store.insert(IncrementalScreenViewTests.fetched(7, count: extra), options: .init(now: IncrementalScreenViewTests.now))
-        fixture.feeds.append(feed.id)
-        _ = try await fixture.store.enqueue(feed.episodes.map(\.id))
+        do {
+            let feed = try await fixture.store.insert(IncrementalScreenViewTests.fetched(7, count: extra), options: .init(now: IncrementalScreenViewTests.now))
+            fixture.feeds.append(feed.id)
+            _ = try await fixture.store.enqueue(feed.episodes.map(\.id))
+        } catch { await base.close(fixture); throw error }
         return fixture
     }
 
@@ -644,11 +649,11 @@ struct OtherScreensIncrementalViewTests {
     @Test(arguments: [false, true])
     func aClassicsStripKeepsItsPlace(rtl: Bool) async throws {
         var fixture = try await base.fixture(start: .home)
-        for number in 3..<9 {
-            fixture.feeds.append(try await fixture.store.insert(IncrementalScreenViewTests.fetched(number, count: 3), options: .init(now: IncrementalScreenViewTests.now)).id)
-        }
-        let controller = base.controller(fixture, full: false)
         do {
+            for number in 3..<9 {
+                fixture.feeds.append(try await fixture.store.insert(IncrementalScreenViewTests.fetched(number, count: 3), options: .init(now: IncrementalScreenViewTests.now)).id)
+            }
+            let controller = base.controller(fixture, full: false)
             try await mounted([controller], rtl: rtl) { _ in
                 @MainActor func strip() throws -> (HomeStrip, [Int64]) {
                     let state = try #require(controller.homeSections.first { $0.section == .classics })
@@ -705,11 +710,11 @@ struct OtherScreensIncrementalViewTests {
     /// fragments do not listen to them); after an event they equal a fresh read.
     @Test func statisticsFollowTheirEventsNotTheLibrary() async throws {
         var fixture = try await base.fixture(start: .home)
-        let preferences = try StatisticsPreferenceStore(file: fixture.folder.appendingPathComponent("statistics.json"))
-        let controller = LibraryViewController(library: fixture.store, startupError: nil, downloads: fixture.downloads, playback: fixture.playback,
-            timeDisplayPreferences: nil, navigationPreferences: fixture.navigation, speedPreferences: nil,
-            mobileNetworkPreferences: nil, usage: nil, statisticsPreferences: preferences)
         do {
+            let preferences = try StatisticsPreferenceStore(file: fixture.folder.appendingPathComponent("statistics.json"))
+            let controller = LibraryViewController(library: fixture.store, startupError: nil, downloads: fixture.downloads, playback: fixture.playback,
+                timeDisplayPreferences: nil, navigationPreferences: fixture.navigation, speedPreferences: nil,
+                mobileNetworkPreferences: nil, usage: nil, statisticsPreferences: preferences)
             try await withViewTestWindow { host, _ in
                 host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
                 defer { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
@@ -747,10 +752,10 @@ struct OtherScreensIncrementalViewTests {
     /// every list, and the player keeps its title through the player's own read.
     @Test func thePlayerKeepsAPinnedRemovalsMetadata() async throws {
         let fixture = try await base.fixture(start: .inbox)
-        let controller = LibraryViewController(library: fixture.store, startupError: nil, downloads: fixture.downloads, playback: fixture.playback,
-            timeDisplayPreferences: try TimeDisplayPreferenceStore(file: fixture.folder.appendingPathComponent("time.json")),
-            navigationPreferences: fixture.navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
         do {
+            let controller = LibraryViewController(library: fixture.store, startupError: nil, downloads: fixture.downloads, playback: fixture.playback,
+                timeDisplayPreferences: try TimeDisplayPreferenceStore(file: fixture.folder.appendingPathComponent("time.json")),
+                navigationPreferences: fixture.navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
             try await withViewTestWindow { host, _ in
                 host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
                 defer { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
@@ -783,16 +788,15 @@ struct OtherScreensIncrementalViewTests {
 
     /// The drawer's order (every order, Most played and Most recent episode included) after a favourite, a played mark, a
     /// queue change and a position save at 50,000 episodes: computed from the kept counts and newest dates through the
-    /// whole controller path, never from a scan of the episodes, and equal to the full read.
+    /// whole controller path, never from a scan of the episodes, and equal to the frozen full read (`ScreenReference`).
+    /// The newest dates are the drawer's only walk over episodes: read from the library once, then each routine change
+    /// looks at the episodes it changed, never at a podcast's or the library's episodes again.
     @Test func theDrawerNeverScansTheLibrary() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("DrawerBudget-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let backup = root.appendingPathComponent("Antennapod.db")
-        _ = try LargeAndroidLibrary.write(to: backup)
-        let restored = try AndroidDatabaseRestore.read(backup, staging: root.appendingPathComponent("staging"))
-        let store = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
-        try await store.installRestoredLibrary(restored, carrying: try await store.restoreCarryOver())
+        // Its own copy of the run's restored 50,000-episode library (`LargeLibrarySeed`).
+        let (store, _) = try await LargeLibrarySeed.open(in: root)
         let navigation = try NavigationPreferenceStore(file: root.appendingPathComponent("navigation.json"))
         var value = navigation.value; value.bottomNavigation = false; value.defaultPage = NavigationDestination.queue.rawValue
         try navigation.update(value)
@@ -807,6 +811,8 @@ struct OtherScreensIncrementalViewTests {
                 controller.view.layoutIfNeeded()
                 #expect(controller.mirror.episodeCount >= 45_000)
                 let ids = controller.mirror.feeds.flatMap { $0.episodes.prefix(3).map(\.id) }
+                // The newest dates, read from the library once, as the drawer's Most recent episode order first needs them.
+                _ = controller.latestDates
                 var random = ViewTestRandom(state: 0xD2BA)
                 for order in FeedOrder.allCases {
                     controller.subscriptionFallback.feedOrder = order.stored
@@ -820,19 +826,20 @@ struct OtherScreensIncrementalViewTests {
                         case "queue": _ = try await store.enqueue([target])
                         default: try await store.updateEpisode(id: target) { $0.userState.positionMilliseconds += 5_000 }
                         }
-                        SubscriptionListQueries.episodesScanned = 0
+                        FeedLatestDates.episodesVisited = 0
                         await controller.reloadLibrary()?.value
-                        #expect(SubscriptionListQueries.episodesScanned == 0, "\(order) \(step): no episode scanned by the drawer")
-                        let expected = SubscriptionListQueries.load(controller.feeds, preferences: controller.subscriptionDisplay,
-                                                                    state: .subscribed, globalAutoDownload: false)
                         let mine = controller.subscriptionList(controller.subscriptionDisplay, state: .subscribed)
+                        #expect(FeedLatestDates.episodesVisited <= 4,
+                                "\(order) \(step): the drawer looked at the changed episode only, never at a podcast's or the library's (\(FeedLatestDates.episodesVisited))")
+                        let expected = ScreenReference.load(controller.feeds, preferences: controller.subscriptionDisplay,
+                                                            state: .subscribed, globalAutoDownload: false)
                         #expect(mine.feeds.map(\.id) == expected.feeds.map(\.id), "\(order) \(step): the drawer's order")
                         #expect(mine.counters == expected.counters)
                     }
                 }
             }
-        } catch { try? await store.close(); throw error }
-        try await store.close()
+        } catch { await ViewTestLibrary.close(store); throw error }
+        await ViewTestLibrary.close(store)
     }
 
     // MARK: - The drawer on the subscription screens
@@ -845,11 +852,11 @@ struct OtherScreensIncrementalViewTests {
     @Test(arguments: [(SubscriptionRoute.subscriptions, false), (.archive, false), (.subscriptionList, false), (.subscriptions, true)])
     func aQueueOnlyChangeUpdatesTheDrawerOnSubscriptionScreens(route: SubscriptionRoute, rtl: Bool) async throws {
         let fixture = try await base.fixture(start: .home)
-        var value = fixture.navigation.value; value.bottomNavigation = false
-        try fixture.navigation.update(value)
-        try await fixture.store.updatePreferences(feedIDs: [fixture.feeds[2]]) { _, preferences in preferences.subscriptionState = .archived }
-        let controller = base.controller(fixture, full: false)
         do {
+            var value = fixture.navigation.value; value.bottomNavigation = false
+            try fixture.navigation.update(value)
+            try await fixture.store.updatePreferences(feedIDs: [fixture.feeds[2]]) { _, preferences in preferences.subscriptionState = .archived }
+            let controller = base.controller(fixture, full: false)
             try await mounted([controller], rtl: rtl) { _ in
                 switch route {
                 case .subscriptions: controller.select(.subscriptions)

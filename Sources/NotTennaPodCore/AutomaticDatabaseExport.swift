@@ -12,7 +12,6 @@ public enum AutomaticDatabaseExport {
 
     public enum Failure: Error, Equatable, Sendable, LocalizedError {
         case openFolder, createFile, deleteSome
-        case incompleteWrite(expected: Int64, actual: Int64)
         case other(String)
         /// A rename found a file of that name: the next free name is tried (never shown).
         case nameTaken
@@ -23,20 +22,10 @@ public enum AutomaticDatabaseExport {
             case .openFolder: "Unable to open export folder"
             case .createFile: "Unable to create export file"
             case .deleteSome: "Unable to delete some database backup files"
-            case .incompleteWrite(let expected, let actual):
-                "Unable to write entire database. Expected to write \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)), but wrote \(ByteCountFormatter.string(fromByteCount: max(0, actual), countStyle: .file))."
             case .other(let message): message
             case .nameTaken: "Unable to create export file"
             }
         }
-    }
-
-    /// `String.format("NotTennaPodBackup-%s.db", SimpleDateFormat("yyyy-MM-dd", Locale.US))` at run time.
-    public static func filename(at date: Date, timeZone: TimeZone) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = timeZone; formatter.dateFormat = "yyyy-MM-dd"
-        return "NotTennaPodBackup-\(formatter.string(from: date)).db"
     }
 
     /// Worker `:84–90` pattern, whole name, case-sensitive, ASCII digits only.
@@ -90,7 +79,7 @@ public enum AutomaticDatabaseExport {
         try await coordinated(folder) { try folder.create(staged, data: data) }
         let name: String
         do {
-            name = try await publish(staged, folder: folder, preferred: filename(at: now, timeZone: timeZone),
+            name = try await publish(staged, folder: folder, preferred: ExportFileName.database(at: now, timeZone: timeZone),
                                      existing: Set(existing.map(\.name)))
         } catch {
             // Never published: the incomplete file goes now, or with the next run.
@@ -336,7 +325,7 @@ public final class SecurityScopedBackupFolder: AutomaticBackupFolder {
     private func verify(_ file: URL, _ data: Data) throws {
         let written = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? -1
         guard written == Int64(data.count) else {
-            throw AutomaticDatabaseExport.Failure.incompleteWrite(expected: Int64(data.count), actual: written)
+            throw IncompleteDatabaseWrite(expected: Int64(data.count), actual: written)
         }
         let reader = try FileHandle(forReadingFrom: file)
         defer { try? reader.close() }
@@ -420,18 +409,5 @@ public struct AutomaticDatabaseExportPreferences: Codable, Equatable, Sendable {
         guard next != value else { return }
         try JSONEncoder().encode(next).write(to: file, options: .atomic)
         value = next
-    }
-}
-
-extension AndroidDatabaseBackup {
-    /// The manual and automatic export payload: one consistent library read, then the download log,
-    /// stored credentials and speed preferences; a unique temporary file, never a shared path.
-    public static func data(library: FeedLibraryStore, speeds: PlaybackSpeedPreferences,
-                            credentials: @Sendable (Int64) async throws -> FeedCredentials?) async throws -> Data {
-        // One read transaction: feeds, queue, download log and statistics units (PROTOCOL §11.5).
-        let contents = try await library.exportContents()
-        var stored: [Int64: FeedCredentials] = [:]
-        for feed in contents.feeds { if let value = try await credentials(feed.id) { stored[feed.id] = value } }
-        return try data(for: LibraryExportSource(contents: contents, speeds: speeds, credentials: stored).backup)
     }
 }

@@ -34,6 +34,11 @@ import XCTest
         XCTAssertTrue(confirm.waitForExistence(timeout: 20), app.debugDescription)
         app.openLocalFilesRoot()
         let name = app.textFields["DOCPicker.filenameTextField"]
+        // The Save picker can open with its "Save as" bar hidden (the iOS 27.2 iPhone Simulator, the Duo); it appears
+        // once the file list is pulled down, as a person would do (as in the OPML and database export journeys).
+        for _ in 0..<3 where !name.waitForExistence(timeout: 5) && app.collectionViews["File View"].exists {
+            app.collectionViews["File View"].swipeDown(velocity: .slow)
+        }
         XCTAssertTrue(name.waitForExistence(timeout: 5), app.debugDescription)
         let suggested = (name.value as? String) ?? ""
         XCTAssertNotNil(suggested.range(of: "^" + prefix + #"-\d{4}-\d{2}-\d{2}(\.html)?$"#, options: .regularExpression), "Suggested: \(suggested)")
@@ -48,7 +53,7 @@ import XCTest
         try checkSavedPage(suggested: suggested, prefix: prefix, shows: texts)
         share.tap()
         let sheet = app.otherElements["ActivityListView"]
-        XCTAssertTrue(sheet.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(sheet.waitUntilExists(timeout: 10), app.debugDescription)
         XCTAssertTrue(sheet.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).firstMatch.waitForExistence(timeout: 5))
         let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Cancel"])).firstMatch
         let region = app.otherElements["PopoverDismissRegion"]

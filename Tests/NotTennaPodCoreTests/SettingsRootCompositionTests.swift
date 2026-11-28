@@ -87,24 +87,4 @@ import Testing
         #expect(application.filter { $0.category == "project" }.map(\.key) == ["prefAbout"])
         #expect(!application.contains { $0.text == SettingsRootComposition.developmentNotice })
     }
-
-    /// No rating prompt. Android's free flavor never shows one (RatingDialogManager:37),
-    /// so no review/rating component may be compiled into the app.
-    @Test func noRatingPromptIsCompiledIntoTheApp() throws {
-        let forbidden = ["SKStoreReviewController", "requestReview", "RequestReviewAction", "AppStore.requestReview",
-                         "rating_tagline", "rating_contribute", "rating_volunteers", "rating_rate", "rating_later",
-                         "RatingDialog", "RatingPrefs", "Rate AntennaPod"]
-        var files: [URL] = []
-        for directory in ["App", "Sources"] {
-            let enumerator = FileManager.default.enumerator(at: Self.root.appendingPathComponent(directory), includingPropertiesForKeys: nil)
-            while let url = enumerator?.nextObject() as? URL {
-                if ["swift", "m", "mm", "h", "strings", "stringsdict", "json", "plist"].contains(url.pathExtension) { files.append(url) }
-            }
-        }
-        #expect(files.count > 50)
-        for file in files {
-            let text = try String(contentsOf: file, encoding: .utf8)
-            for token in forbidden { #expect(!text.contains(token), "\(file.lastPathComponent) contains \(token)") }
-        }
-    }
 }

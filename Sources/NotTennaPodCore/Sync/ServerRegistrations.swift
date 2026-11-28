@@ -17,7 +17,7 @@ extension FeedLibraryStore {
     /// and the resolution decision as a dependency; `install_seq` is assigned now. The podcast and the episodes it
     /// names get their `ntp_podcasts` and `ntp_episodes` rows. One live transaction per registration.
     func resolveRegistration(opID: String, _ resolution: ServerRegistrationResolution) throws {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+        let context = try serverLibraryContext()
         guard ContractIdentity.isPodcastID(resolution.podcastID),
               resolution.generationID.map(ContractIdentity.isGenerationID) ?? true else {
             throw ServerRecordingError.corruptState("a resolution without a podcast or generation ID")
@@ -34,7 +34,7 @@ extension FeedLibraryStore {
                 throw ServerRecordingError.unknownRegistration(opID)
             }
             guard state == "pending" else { return }
-            let writer = ServerOutboxWriter(database: database, context: context, failAfter: recorderFailureInjection, factBound: factBoundOverride)
+            let writer = outboxWriter(context)
             let feedID = row[0].integer
             let live = resolution.mode == "stale" ? nil : resolution.generationID
             if let feedID, try storedHeader(feedID) != nil {
@@ -64,41 +64,27 @@ extension FeedLibraryStore {
             try writer.execute("UPDATE ntp_registrations SET state = 'resolved', podcast_id = ?, generation_id = ?, mode = ?, decision_id = ? WHERE op_id = ?",
                                [.text(resolution.podcastID), resolution.generationID.map(LibrarySQLValue.text) ?? .null, .text(resolution.mode),
                                 resolution.decisionID.map(LibrarySQLValue.text) ?? .null, .text(opID)])
+#if NTP_TEST_SEAMS
             recorderWrites = writer.writes
+#endif
         }
     }
 
-    /// "Try again" (and Synchronize now, Force full synchronization) for registrations whose drafts were too large to number
-    /// (PROTOCOL §6.13): each such chain is materialized again from where it stopped, under its registration's stored
-    /// resolution, in author order, each draft with the identity fixed when it was made; the facts redirected behind it
-    /// follow in order. A draft still too large stops its chain there again and stays listed. Returns whether any draft was
-    /// numbered.
-    @discardableResult
-    func resumeRefusedDrafts() throws -> Bool {
-        guard let context = serverContext else { return false }
-        let registrations = try database.rows("SELECT DISTINCT registration_op FROM ntp_drafts WHERE state = 'refused_too_large' ORDER BY registration_op")
-            .compactMap { $0[0].text }
-        guard !registrations.isEmpty else { return false }
+    /// The chains of a resolved registration materialized again from where a draft too large to number stopped them
+    /// (PROTOCOL §6.13), under its stored resolution, in author order, each draft with the identity fixed when it was made;
+    /// the facts redirected behind it follow in order. A draft still too large stops its chain there again and is listed
+    /// again. Run by "Try again" (`retryRefusedWork`) in its transaction. Returns whether any draft was numbered.
+    func materializeChains(_ registration: String, author: String, podcast: String, generation: String, decision: String?,
+                           writer: ServerOutboxWriter) throws -> Bool {
         var numbered = false
-        try database.transaction {
-            let writer = ServerOutboxWriter(database: database, context: context, failAfter: recorderFailureInjection, factBound: factBoundOverride)
-            for op in registrations {
-                guard let row = try database.rows("SELECT author_id, podcast_id, generation_id, decision_id FROM ntp_registrations WHERE op_id = ? AND state = 'resolved'",
-                                                  [.text(op)]).first,
-                      let author = row[0].text, let podcast = row[1].text, let generation = row[2].text else { continue }
-                chains: for chain in try registrationChain(op, current: author) {
-                    let drafts = try database.rows("SELECT op_id, author_seq, previous_op_id, client_time, kind, template, dependencies, created_at FROM ntp_drafts WHERE author_id = ? ORDER BY author_seq", [.text(chain)])
-                    for draft in drafts {
-                        guard try materialize(draft, authorID: chain, registrationOp: op, podcast: podcast, generation: generation,
-                                              decision: row[3].text, writer: writer) else { break chains }
-                        numbered = true
-                    }
-                }
+        chains: for chain in try registrationChain(registration, current: author) {
+            let drafts = try database.rows("SELECT op_id, author_seq, previous_op_id, client_time, kind, template, dependencies, created_at FROM ntp_drafts WHERE author_id = ? ORDER BY author_seq", [.text(chain)])
+            for draft in drafts {
+                guard try materialize(draft, authorID: chain, registrationOp: registration, podcast: podcast, generation: generation,
+                                      decision: decision, writer: writer) else { break chains }
+                numbered = true
             }
-            // An item stays while its chain waits on a refused draft.
-            try writer.execute("DELETE FROM ntp_attention WHERE kind = 'draft_refused' AND id NOT IN (SELECT op_id FROM ntp_drafts WHERE state = 'refused_too_large')")
         }
-        if numbered { noteServerOutboxChanged() }
         return numbered
     }
 
@@ -110,11 +96,11 @@ extension FeedLibraryStore {
     /// subscribed again (its registration has an author of its own). Their Needs attention items go, and the log says so.
     /// Runs in the unit that applies the removal.
     func endRefusedDraftChains(podcast: String) throws {
-        guard let context = serverContext else { return }
-        let registrations = try database.rows("SELECT DISTINCT d.registration_op FROM ntp_drafts d JOIN ntp_registrations r ON r.op_id = d.registration_op WHERE d.state = 'refused_too_large' AND r.state = 'resolved' AND r.podcast_id = ? ORDER BY d.registration_op",
+        let context = try serverLibraryContext()
+        let registrations = try database.rows("SELECT DISTINCT d.registration_op FROM ntp_refused d JOIN ntp_registrations r ON r.op_id = d.registration_op WHERE d.kind = 'draft' AND r.state = 'resolved' AND r.podcast_id = ? ORDER BY d.registration_op",
                                               [.text(podcast)]).compactMap { $0[0].text }
         guard !registrations.isEmpty else { return }
-        let writer = ServerOutboxWriter(database: database, context: context, failAfter: recorderFailureInjection, factBound: factBoundOverride)
+        let writer = outboxWriter(context)
         var ended = 0
         for op in registrations {
             guard let row = try database.rows("SELECT author_id, generation_id, decision_id FROM ntp_registrations WHERE op_id = ?", [.text(op)]).first,
@@ -129,7 +115,7 @@ extension FeedLibraryStore {
                 try writer.execute("DELETE FROM ntp_overlays WHERE op_id IN (SELECT op_id FROM ntp_drafts WHERE author_id = ?)", [.text(chain)])
                 // Each pass ends the refused drafts and numbers what follows; a draft refused in it is ended by the next.
                 for _ in 0...(try database.scalar("SELECT count(*) FROM ntp_drafts WHERE author_id = ?", [.text(chain)])) {
-                    let refused = try database.rows("SELECT op_id, author_seq FROM ntp_drafts WHERE author_id = ? AND state = 'refused_too_large' ORDER BY author_seq",
+                    let refused = try database.rows("SELECT d.op_id, d.author_seq FROM ntp_drafts d JOIN ntp_refused r ON r.kind = 'draft' AND r.subject = d.op_id WHERE d.author_id = ? ORDER BY d.author_seq",
                                                     [.text(chain)])
                     guard let lowest = refused.first?[1].integer else { break }
                     for draft in refused {
@@ -148,7 +134,6 @@ extension FeedLibraryStore {
                 }
             }
         }
-        try writer.execute("DELETE FROM ntp_attention WHERE kind = 'draft_refused' AND id NOT IN (SELECT op_id FROM ntp_drafts WHERE state = 'refused_too_large')")
         if ended > 0 {
             noteServerDiagnostic("too_large", "\(ended) changes too large for the server ended with their removed podcast; the changes after them are sent")
             noteServerOutboxChanged()
@@ -186,8 +171,9 @@ extension FeedLibraryStore {
     }
 
     /// Returns false for a draft larger than the server accepts once materialized (PROTOCOL §6.13): it is not numbered; it
-    /// stays a draft (`refused_too_large`) with its overlays, so the change stays shown here, and the drafts after it wait.
-    /// Needs attention says so; the materialization itself goes on, and other chains are unaffected.
+    /// stays a draft, refused (`ntp_refused`), with its overlays, so the change stays shown here, and the drafts after it
+    /// wait (`ServerOutboxWriter.blockedChain`). Needs attention says so; the materialization itself goes on, and other
+    /// chains are unaffected.
     private func materialize(_ row: [LibrarySQLValue], authorID: String, registrationOp: String, podcast: String, generation: String,
                              decision: String?, writer: ServerOutboxWriter) throws -> Bool {
         guard case .text(let opID) = row[0], let seq = row[1].integer, let clientTime = row[3].integer,
@@ -224,12 +210,7 @@ extension FeedLibraryStore {
                                            type: type, clientTime: clientTime, targets: targets, payload: payload)
         let size = try fact.canonicalBytes().count
         if size > writer.factBound {
-            try writer.execute("UPDATE ntp_drafts SET state = 'refused_too_large' WHERE op_id = ?", [.text(opID)])
-            var record: ContractObject = ["registration": .string(registrationOp)]
-            if let feed = try feedIDOfRegistration(registrationOp), let title = try loadFeedHeader(feed)?.title { record["title"] = .string(title) }
-            try writer.execute("INSERT INTO ntp_attention(id, kind, record, created_at) VALUES (?, 'draft_refused', ?, ?) ON CONFLICT(id) DO NOTHING",
-                               [.text(opID), .blob(try ContractJSON.object(record).canonicalData()), .integer(created)])
-            noteServerDiagnostic("too_large", "\(ServerLogValue.type(type)) \(size) bytes: kept on this device; later changes to its podcast wait")
+            try noteRefused(.draft, subject: opID, registration: registrationOp, type: type, bytes: size, createdAt: created)
             return false
         }
         try writer.insertOutboxEntry(opID: opID, authorID: authorID, authorSeq: seq, type: type, fact: fact, secretIDs: secrets, now: created)
@@ -320,16 +301,15 @@ extension FeedLibraryStore {
 
     // MARK: - Account policies (PROTOCOL §15.4)
 
-    /// The account-level policies of a server library: its account records with this library's pending changes
-    /// (the latest pending value of each property). Nil in a standalone library.
-    public func serverAccountPolicies() throws -> ServerAccountPolicyValues? {
-        guard let context = serverContext else { return nil }
+    /// The account-level policies of the server library: its account records with this library's pending changes
+    /// (the latest pending value of each property).
+    public func serverAccountPolicies() throws -> ServerAccountPolicyValues {
+        let context = try serverLibraryContext()
         return try ServerAccountPolicyValues.read(database, accountID: context.accountID)
     }
 
     /// Records an account policy change (`account.set_discovery_policy` or `account.set_queue_policy`, PROTOCOL §15.2).
     public func setServerAccountPolicy(_ change: ServerAccountPolicyChange, now: Date = Date()) throws {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         try Task.checkCancellation()
         try write(.accountPolicy(change), now: now) {}
     }

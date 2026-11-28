@@ -23,7 +23,7 @@ import NotTennaPodCore
     private var coverEpisode: Int64?
     private var coverName: String?
     private var restored = false
-    /// Widget button commands running now (`runWidgetCommand`); the system reloads the widget after each.
+    /// Widget button commands running now (`applyWidgetCommand`); the system reloads the widget after each.
     private var widgetCommands = 0
     /// The last written snapshot; `.some(nil)` once "No media playing" was written.
     private(set) var written: PlayerWidgetSnapshot??
@@ -44,19 +44,13 @@ import NotTennaPodCore
         if control { ControlCenter.shared.reloadControls(ofKind: PlayerWidget.controlKind) }
     }
 
-    /// Runs the command of a widget button (Play/Pause, Rewind, Fast-forward, Skip episode). The system reloads
-    /// the widget once the command returns, so the result is written first, after a start or a seek still under
-    /// way has settled (at most `settleLimit`), and the app does not reload the widget itself meanwhile. Its own
-    /// reloads would replace the widget again a second or two later (each reload builds the whole timeline), and
-    /// a tap on the widget at that moment is lost: Pause pressed shortly after Rewind did nothing.
-    func runWidgetCommand(settleLimit: Duration = .seconds(2), _ command: @MainActor () async throws -> Void) async throws {
-        let settle = try await applyWidgetCommand(settleLimit: settleLimit, command)
-        await settle()
-    }
-
-    /// `runWidgetCommand` in two steps: the command now, and the returned step (the settle wait, then the write)
-    /// to run after it, outside any queue of commands, so a later command never waits behind a settle wait. The
-    /// app's own reloads stay suppressed from the command until that step ends.
+    /// Runs the command of a widget button (Play/Pause, Rewind, Fast-forward, Skip episode) now, and returns the step
+    /// to run after it, outside any queue of commands, so a later command never waits behind it: the settle wait for a
+    /// start or a seek still under way (at most `settleLimit`), then the write. The system reloads the widget once the
+    /// command's intent returns, so the result is written by then, and the app does not reload the widget itself from
+    /// the command until that step ends: its own reloads would replace the widget again a second or two later (each
+    /// reload builds the whole timeline), and a tap on the widget at that moment would be lost (a Pause shortly after
+    /// Rewind would do nothing).
     func applyWidgetCommand(settleLimit: Duration = .seconds(2),
                             _ command: @MainActor () async throws -> Void) async throws -> @MainActor () async -> Void {
         widgetCommands += 1
@@ -203,26 +197,15 @@ import NotTennaPodCore
 }
 
 extension PlayerWidgetIntentRouter {
-    /// The app's binding: the widget's and the control's commands act on the live player with the live
-    /// "Rewind skip time" / "Fast-forward skip time". The widget's buttons run through `widget`
-    /// (`PlayerWidgetRuntime.runWidgetCommand`); the control's toggle is reloaded by the system as a control, so the
-    /// app still reloads the widget for it.
-    static func bind(playback: @escaping @MainActor () -> PlaybackCoordinator?,
-                     intervals: @escaping @MainActor () -> PlaybackIntervalPreferences,
-                     widget: @escaping @MainActor () -> PlayerWidgetRuntime? = { nil }) {
-        let commands = bound(playback: playback, intervals: intervals, widget: widget)
-        perform = { command, source in
-            let after = try await commands(command, source)
-            await after?()
-        }
-    }
-
     /// A command applied to the live player, returning what follows it for the widget: the settle wait and write,
     /// then the redraw of a refused legacy button. The app applies commands through its ordered dispatcher
     /// (`LibraryStartup.runCommand`) and runs what follows outside it.
     typealias Commands = @MainActor (PlayerWidgetCommand, Source) async throws -> (@MainActor () async -> Void)?
 
-    /// The commands acting on the live player, as `bind` installs them.
+    /// The commands acting on the live player with the live "Rewind skip time" / "Fast-forward skip time"; the
+    /// widget's buttons run through `widget` (`PlayerWidgetRuntime.applyWidgetCommand`), and the control's toggle,
+    /// reloaded by the system as a control, has the app reload the widget. The app installs them behind its ordered
+    /// dispatcher (`AppDelegate.orderedWidgetRouter`).
     static func bound(playback: @escaping @MainActor () -> PlaybackCoordinator?,
                       intervals: @escaping @MainActor () -> PlaybackIntervalPreferences,
                       widget: @escaping @MainActor () -> PlayerWidgetRuntime? = { nil }) -> Commands {

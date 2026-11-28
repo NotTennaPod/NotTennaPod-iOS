@@ -1,7 +1,8 @@
 import Foundation
 
 /// Payload requested by the original manual Mark played/unplayed commands.
-/// Delivery belongs to the synchronization service, not the episode screen.
+/// Delivery belongs to the synchronization service, not the episode screen: the outbox admits it only while an
+/// account is connected (`queueSynchronizationEffect`).
 public struct EpisodeStateSyncAction: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable { case play, new }
     public let kind: Kind
@@ -10,8 +11,8 @@ public struct EpisodeStateSyncAction: Codable, Equatable, Sendable {
     public let guid: String?
     public let started, position, total: Int32
 
-    public init?(episode: LibraryEpisode, feed: LibraryFeed, played: Bool, providerConnected: Bool) {
-        guard providerConnected, !feed.source.isLocalFeedSource,
+    public init?(episode: LibraryEpisode, feed: LibraryFeed, played: Bool) {
+        guard !feed.source.isLocalFeedSource,
               feed.subscriptionState != .notSubscribed, let media = episode.details.media else { return nil }
         kind = played ? .play : .new
         podcast = feed.source

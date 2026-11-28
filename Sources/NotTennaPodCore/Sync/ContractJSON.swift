@@ -135,8 +135,6 @@ public struct ContractObject: Sendable, Equatable {
         }
     }
 
-    public func contains(_ name: String) -> Bool { self[name] != nil }
-
     private func insertionIndex(of name: String) -> Int {
         var low = 0
         var high = members.count
@@ -163,7 +161,9 @@ extension ContractJSON {
     /// escapes, no unescaped control characters, no trailing data, at most 64 levels of nesting.
     public static func decode(_ data: some Sequence<UInt8>) throws -> ContractJSON {
         let bytes = Array(data)
+#if NTP_TEST_SEAMS
         SQLWorkMeter.shared.noteDecoded(bytes: bytes.count)
+#endif
         guard ContractUTF8.isValid(bytes) else { throw ContractError(.invalidJSON, "invalid UTF-8") }
         return try bytes.withUnsafeBufferPointer { buffer in
             var parser = StrictJSONParser(bytes: buffer)

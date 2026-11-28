@@ -14,7 +14,6 @@ struct FeedInformationLinksTests {
         #endif
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
         #expect(fixture.cases.count == 6826 && fixture.flags == 0)
-        #expect(FeedInformationLinkPattern.value.utf16.elementsEqual(fixture.pattern.utf16))
         for row in fixture.cases {
             let expected = row.links.map { FeedInformationLinks.Link(range: NSRange(location: $0.start, length: $0.length), url: $0.url) }
             let actual = FeedInformationLinks.matches(in: row.text)

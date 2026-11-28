@@ -7,7 +7,6 @@ import Foundation
 /// Native presentation ownership remains on MainActor. No session activation.
 @MainActor struct PCMRecoveryFactory {
     private enum Source: Sendable {
-        case native(URL)
         case localNative(NativeLocalAudioSource)
         case capturedNative(NativeAudioPlaybackSource)
         case buffered(FFmpegPlaybackSource)
@@ -15,10 +14,6 @@ import Foundation
         case mp3(NativeMP3PlaybackSource)
     }
     private let source: Source
-    var providesSourceDuration: Bool {
-        if case .native = source { return false }
-        return true
-    }
     private let maximumOutputFrames: Int
     private let maximumQueuedBuffers: Int
     /// Audio kept queued in the renderer, in time, so the queue never depends on the main thread answering
@@ -44,72 +39,22 @@ import Foundation
             maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
     }
 
-    init(url: URL, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
-         makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
-        guard url.isFileURL else { throw NativePCMDecoder.Failure.notLocal }
-        try self.init(source: .native(url), maximumOutputFrames: maximumOutputFrames,
-            maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-    }
-
-    /// Explicit local native source route, including startup metadata. Reached through
-    /// `PCMPlaybackFactory.make`, which only tests call; the app selects `processedIfSupported`.
-    init(nativeSourceURL url: URL, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
-         makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
-        try self.init(source: .localNative(NativeLocalAudioSource(url: url, maximumFrames: maximumOutputFrames)),
-            maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers,
-            makeTransport: makeTransport)
-    }
-
     init(nativeSource: NativeLocalAudioSource, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
          makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
         try self.init(source: .localNative(nativeSource), maximumOutputFrames: maximumOutputFrames,
             maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
     }
 
-    init(localMP3Source: NativeMP3PlaybackSource, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
+    init(mp3Source: NativeMP3PlaybackSource, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
          makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
-        try self.init(source: .mp3(localMP3Source), maximumOutputFrames: maximumOutputFrames,
+        try self.init(source: .mp3(mp3Source), maximumOutputFrames: maximumOutputFrames,
             maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-    }
-
-    /// Explicit codec selection; format/rate routing must select this after inspecting media.
-    /// Do not change offline/direct decoding merely to enable playback buffering.
-    init(bufferedURL url: URL, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
-         makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
-        let source = Source.buffered(try FFmpegPlaybackSource(url: url, maximumFrames: maximumOutputFrames))
-        try self.init(source: source, maximumOutputFrames: maximumOutputFrames,
-            maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-    }
-
-    init(bufferedInput: HTTPCodecByteInput, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
-         makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
-        try self.init(source: .buffered(FFmpegPlaybackSource(input: bufferedInput, maximumFrames: maximumOutputFrames)), maximumOutputFrames: maximumOutputFrames,
-            maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-    }
-
-    /// Sniffing and every replacement decoder share the captured file/document,
-    /// even if its original pathname disappears or is reused for another item.
-    init(bufferedFile: LocalAudioBytes, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
-         makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
-        try self.init(source: .buffered(FFmpegPlaybackSource(file: bufferedFile, maximumFrames: maximumOutputFrames)),
-            maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers,
-            makeTransport: makeTransport)
     }
 
     init(bufferedSource: FFmpegPlaybackSource, maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
          makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
         try self.init(source: .buffered(bufferedSource), maximumOutputFrames: maximumOutputFrames,
             maximumQueuedBuffers: maximumQueuedBuffers, makeTransport: makeTransport)
-    }
-
-    /// Explicit internal MP3 route. Reached through `PCMPlaybackFactory.make`, which only
-    /// tests call; the app selects `processedIfSupported`.
-    init(mp3URL url: URL, proxy: PodcastProxy, credentials: FeedCredentials? = nil, cache: SharedStreamingCache? = nil, retry: PCMSourceRetry? = nil,
-         maximumOutputFrames: Int = 4096, maximumQueuedBuffers: Int = 4,
-         makeTransport: @escaping @MainActor () throws -> any PCMPresentationTransport) throws {
-        try self.init(source: .mp3(NativeMP3PlaybackSource(url: url, proxy: proxy, credentials: credentials, cache: cache, retry: retry)),
-            maximumOutputFrames: maximumOutputFrames, maximumQueuedBuffers: maximumQueuedBuffers,
-            makeTransport: makeTransport)
     }
 
     init(remote: PCMRemoteInput, url: URL, proxy: PodcastProxy, credentials: FeedCredentials?, cache: SharedStreamingCache,
@@ -139,10 +84,6 @@ import Foundation
         self.maximumOutputFrames = maximumOutputFrames
         self.maximumQueuedBuffers = maximumQueuedBuffers
         self.makeTransport = makeTransport
-    }
-
-    init(url: URL, muted: Bool) throws {
-        try self.init(url: url, makeTransport: { NativeSampleBufferTransport(muted: muted) })
     }
 
     func bufferedProducerSnapshot() async -> FFmpegPacketProducer.Snapshot? {
@@ -224,9 +165,6 @@ import Foundation
         let decoder: any PCMDecoding
         switch source {
         case .media: throw PlaybackTrackSelectionError.unsupported // Constructed by the joined session branch.
-        case .native(let url):
-            return try LocalPCMPlaybackStream(url: url, start: start, skipSilence: parameters.skipSilence,
-                speed: parameters.speed, maximumOutputFrames: maximumFrames)
         case .buffered(let source):
             decoder = try await source.makeDecoder(start: start)
         case .mp3(let source):

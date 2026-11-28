@@ -65,7 +65,10 @@ import OSLog
     }
 
     var isEnabled: Bool { preferences.value.isEnabled }
+#if DEBUG
+    /// Tests: a run is under way.
     var isRunning: Bool { current != nil }
+#endif
 
     /// Switch ON with a chosen folder (source `setupAutomaticBackup`, REPLACE): store it and back up now.
     func enable(bookmark: Data) throws {

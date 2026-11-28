@@ -116,8 +116,6 @@ struct ServerProjectionScope: Sendable {
         }
     }
 
-    var isEmpty: Bool { podcasts.isEmpty && episodes.isEmpty && allEpisodes.isEmpty && !queue }
-
     mutating func add(record entity: String, id: String, group: String) {
         switch entity {
         case "podcast": podcasts[id, default: []].formUnion(.of(group: group))

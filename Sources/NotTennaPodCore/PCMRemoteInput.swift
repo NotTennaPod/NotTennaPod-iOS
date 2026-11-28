@@ -292,8 +292,37 @@ final class PCMRemoteInput: Sendable {
                 }
                 start = end
             }
-            var offset = start, checked = 0
+            var offset = start, checked = 0, ended = false, recoveryTried = false
             let limit = start + Int64(maximum)
+            // Exactly `count` bytes at `position`, or nil past the end. A stream is read on in order up to what is
+            // asked, never asked for a later byte before an earlier one; what lies behind comes from what was kept.
+            func peek(_ position: Int64, _ count: Int) throws -> Data? {
+                while !ended, offset < position + Int64(count) {
+                    let chunk = try read(at: offset, maximumCount: 4096)
+                    if chunk.isEmpty { ended = true } else { offset += Int64(chunk.count) }
+                }
+                if position + Int64(count) > offset { return nil }
+                var result = Data(), at = position
+                while result.count < count {
+                    let part = try read(at: at, maximumCount: count - result.count)
+                    if part.isEmpty { return nil }
+                    result.append(part.prefix(count - result.count)); at += Int64(part.count)
+                }
+                return result
+            }
+            // Elementary FLAC, ADTS or MP3 (Media3's order) that AudioFileStream refused or left undecided, found by
+            // Media3's sniffing rules from the end of the ID3 tags read above (or, with none, as Media3's MP3 sniff
+            // looks for one). Consulted once, only after every verdict above. MPEG layers I and II stay refused: the
+            // app has no decoder for them (the bundled FFmpeg has none), so they fail either way.
+            func recovered() throws -> Result? {
+                guard !recoveryTried else { return nil }
+                recoveryTried = true
+                let tags: Int64? = start > 0 ? start : nil
+                if try ElementaryAudioSync.flacMarker(peek, after: start) != nil { return Result(format: .native("org.xiph.flac"), bytes: bytes, probed: probed) }
+                if try ElementaryAudioSync.adts(peek, after: start) != nil { return Result(format: .native("public.aac-audio"), bytes: bytes, probed: probed) }
+                if let mpeg = try ElementaryAudioSync.mpeg(peek, after: tags), mpeg.layer == 3 { return Result(format: .mp3, bytes: bytes, probed: probed) }
+                return nil
+            }
             while offset < limit {
                 let chunk = try read(at: offset, maximumCount: Int(min(4096, limit - offset)))
                 if chunk.isEmpty {
@@ -301,7 +330,11 @@ final class PCMRemoteInput: Sendable {
                     try input.checkFailure()
                     do { return Result(format: classify(try detector.finish()), bytes: bytes, probed: probed) }
                     catch StreamingAudioTypeError.requiresNativePlaylist { throw StreamingAudioTypeError.requiresNativePlaylist }
-                    catch { throw RejectedMedia(underlying: nativeFailure ?? error) }
+                    catch {
+                        ended = true
+                        if let found = try recovered() { return found }
+                        throw RejectedMedia(underlying: nativeFailure ?? error)
+                    }
                 }
                 offset += Int64(chunk.count)
                 if bytes.count > checked {
@@ -311,10 +344,14 @@ final class PCMRemoteInput: Sendable {
                 if nativeFailure == nil {
                     do { try detector.append(chunk) }
                     catch StreamingAudioTypeError.requiresNativePlaylist { throw StreamingAudioTypeError.requiresNativePlaylist }
-                    catch { nativeFailure = error }
+                    catch {
+                        nativeFailure = error
+                        if let found = try recovered() { return found }
+                    }
                 }
                 if let type = detector.typeIdentifier { return Result(format: classify(type), bytes: bytes, probed: probed) }
             }
+            if let found = try recovered() { return found }
             try rejected(nativeFailure ?? Failure.unidentified)
         }
         /// Header, body and optional v2.4 footer of a structurally valid ID3v2

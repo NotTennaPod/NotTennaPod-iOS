@@ -181,7 +181,7 @@ struct EpisodeNotificationRecoveryTests {
             #expect(try await migrated.manualRefreshRequest() == request)
             #expect(try await migrated.pendingEpisodeNotifications(requestID: request.id).isEmpty)
             let check = try LibrarySQLite(url: file)
-            #expect(try check.scalar("PRAGMA user_version") == 22)
+            #expect(try check.scalar("PRAGMA user_version") == 24)
             try check.close(); try await migrated.close()
         }
     }

@@ -97,7 +97,7 @@ extension FeedLibraryStore {
                 guard let feed = row[0].integer, let text = row[1].text, let id = UUID(uuidString: text) else { throw FeedLibraryError.corruptRecord }
                 if included.contains(feed) { credentials[feed] = id }
             }
-            return LibraryExportContents(identity: identity.identity, serverLibrary: serverContext != nil, feeds: feeds, queue: queue,
+            return LibraryExportContents(identity: identity.identity, serverLibrary: isServerLibrary, feeds: feeds, queue: queue,
                                          downloadLog: try loadDownloadLog(), statisticsUnits: try loadStatisticsUnits(of: feeds),
                                          credentialIDs: credentials)
         }
@@ -189,14 +189,12 @@ public enum LibraryExport {
             var value = PlaybackSpeedPreferences()
             switch kind {
             case .root:
-                let file = root.appendingPathComponent("playback-speed-preferences.json")
-                if FileManager.default.fileExists(atPath: file.path) {
-                    value = try JSONDecoder().decode(PlaybackSpeedPreferences.self, from: Data(contentsOf: file))
+                if let saved = try PlaybackSpeedPreferenceStore.value(in: root.appendingPathComponent(PlaybackSpeedPreferenceStore.fileName)) {
+                    value = saved
                 }
             case .server, .previous:
                 let file = database.deletingLastPathComponent().appendingPathComponent(LibraryLocation.playbackLibraryName)
-                if FileManager.default.fileExists(atPath: file.path) {
-                    let data = try JSONDecoder().decode(PlaybackLibraryData.self, from: Data(contentsOf: file))
+                if let data = try PlaybackLibraryFile.value(in: file) {
                     value.feeds = data.speeds.feeds; value.silence.feeds = data.speeds.feedSilence
                 }
             }

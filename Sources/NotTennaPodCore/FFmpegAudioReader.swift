@@ -223,6 +223,9 @@ actor FFmpegAudioReader {
     private func publishProducerBuffer(_ snapshot: PCMBufferState.Snapshot, generation token: UUID) {
         guard generation == token else { return }
         bufferState?.update(snapshot)
+        // A source-retry change wakes the producer's state without changing its snapshot (the mirror would drop an
+        // equal one): forward every wake, so the session re-evaluates a deferred restart or an outstanding error.
+        bufferState?.notifySourceRetryChange()
     }
 
     private func publishProducerFailure(_ error: any Error, generation token: UUID) {

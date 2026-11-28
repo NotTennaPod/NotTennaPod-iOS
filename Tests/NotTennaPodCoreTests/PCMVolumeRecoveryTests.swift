@@ -7,13 +7,13 @@ import Testing
     private typealias Transport = GainRecordingTransport
     private final class Outputs { var values: [Transport] = [] }
     private func factory(_ url: URL, _ outputs: Outputs) throws -> PCMRecoveryFactory {
-        try PCMRecoveryFactory(url: url, maximumOutputFrames: 65536, makeTransport: {
+        try PCMRecoveryFactory(nativeSourceURL: url, maximumOutputFrames: 65536, makeTransport: {
             let output = Transport(); outputs.values.append(output); return output
         })
     }
     private func engine(_ url: URL, _ outputs: Outputs) -> PCMPlaybackEngine {
         PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), makeFactory: { try factory($0, outputs) },
-            source: { _ in url }, duration: { _ in 600 }, positionTicker: PCMPlaybackEngineTests.Ticker())
+            source: { _ in url }, positionTicker: PCMPlaybackEngineTests.Ticker())
     }
     /// The PCM before the volume stage.
     private func input(_ url: URL, position: Int64, speed: Float, skip: Bool) async throws -> [Int16] {

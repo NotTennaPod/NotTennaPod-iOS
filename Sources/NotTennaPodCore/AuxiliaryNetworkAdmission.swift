@@ -11,10 +11,16 @@ public final class AuxiliaryNetworkAdmission: Sendable {
         case smallMetadata
         /// A streamed episode's chapter list, read from its media: "Streaming", or Once consent for that episode.
         case streamedMedia
+        /// Covers and chapter pictures: "Cover images". Admitted on an unrestricted network, a picture runs locked to it
+        /// whatever the option: its budget there is larger than a restricted network's, so a restricted network that
+        /// appears ends it, and it is asked again under that network's rules (`MobileImageAccess`).
+        case pictures
     }
 
-    /// An admitted fetch: its byte budget, whether the network was restricted, and whether it was admitted only because
-    /// the network was unrestricted (then it must stop when a metered or Low Data network appears; `perform`).
+    /// An admitted fetch: its byte budget, whether the network was restricted, and whether it is locked to its network
+    /// (admitted only because the network was unrestricted, or a picture: then it must stop when a metered or Low Data
+    /// network appears; `perform`). A transcript or chapter fetch whose option allows that use on a restricted network is
+    /// not locked: it keeps the budget it was admitted with until it ends.
     public struct Allowance: Equatable, Sendable {
         public let bytes: Int
         public let restricted: Bool
@@ -44,6 +50,8 @@ public final class AuxiliaryNetworkAdmission: Sendable {
     public static let smallMetadataByteLimit = 20 * 1024 * 1024
     /// Unrestricted networks: a streamed chapter list, held in memory when the server ignores Range.
     public static let streamedMediaByteLimit = 16 * 1024 * 1024
+    /// Unrestricted networks: a picture.
+    public static let pictureByteLimit = 50 * 1024 * 1024
 
     /// Without a source every fetch is admitted on an unrestricted budget (tests, and screens built without the app).
     public static let unrestricted = AuxiliaryNetworkAdmission(source: nil)
@@ -55,9 +63,11 @@ public final class AuxiliaryNetworkAdmission: Sendable {
     }
     private let source: Source?
     private let listeners = Mutex<[UUID: AsyncStream<Void>.Continuation]>([:])
-    /// Test-visible: how many times a parked `wait` rechecked and stayed parked.
+#if NTP_TEST_SEAMS
+    /// Host tests: how many times a parked `wait` rechecked and stayed parked.
     private let parkedChecks = Mutex(0)
     var parkedCheckCount: Int { parkedChecks.withLock { $0 } }
+#endif
 
     public convenience init(network: DownloadNetworkMonitor = .shared, preferences: MobileNetworkPreferenceStore,
                             onceAdmittedEpisodeID: @escaping @MainActor @Sendable () -> Int64? = { nil }) {
@@ -104,11 +114,15 @@ public final class AuxiliaryNetworkAdmission: Sendable {
             defer { group.cancelAll() }
             group.addTask { for await _ in networkChanges { signal.yield() } }
             if await holds(condition, source: source) { return }
+#if NTP_TEST_SEAMS
             parkedChecks.withLock { $0 += 1 }
+#endif
             for await _ in signals {
                 try Task.checkCancellation()
                 if await holds(condition, source: source) { return }
+#if NTP_TEST_SEAMS
                 parkedChecks.withLock { $0 += 1 }
+#endif
             }
             throw CancellationError()
         }
@@ -138,22 +152,27 @@ public final class AuxiliaryNetworkAdmission: Sendable {
         let restricted = restricted(state)
         let permitted: Bool = await MainActor.run {
             switch use {
-            case .smallMetadata: return source.preferences.allows(.images)
+            case .smallMetadata, .pictures: return source.preferences.allows(.images)
             case .streamedMedia:
                 return source.preferences.allows(.streaming) || (episodeID != nil && source.onceAdmittedEpisodeID() == episodeID)
             }
         }
         if restricted && !permitted { return nil }
         if restricted { return Allowance(bytes: restrictedByteLimit, restricted: true, pathLocked: false) }
-        return Allowance(bytes: unrestrictedAllowance(use).bytes, restricted: false, pathLocked: !permitted)
+        return Allowance(bytes: unrestrictedAllowance(use).bytes, restricted: false, pathLocked: !permitted || use == .pictures)
     }
 
     private static func unrestrictedAllowance(_ use: Use) -> Allowance {
-        Allowance(bytes: use == .smallMetadata ? smallMetadataByteLimit : streamedMediaByteLimit, restricted: false, pathLocked: false)
+        let bytes = switch use {
+        case .smallMetadata: smallMetadataByteLimit
+        case .streamedMedia: streamedMediaByteLimit
+        case .pictures: pictureByteLimit
+        }
+        return Allowance(bytes: bytes, restricted: false, pathLocked: false)
     }
 
     /// Offline counts as restricted.
-    private static func restricted(_ state: DownloadNetworkState) -> Bool { !state.connected || state.restricted }
+    private static func restricted(_ state: DownloadNetworkState) -> Bool { state.restricted }
 }
 
 /// An auxiliary fetch that may not run now; it is retried when `wake` holds, and is never cached as a result.

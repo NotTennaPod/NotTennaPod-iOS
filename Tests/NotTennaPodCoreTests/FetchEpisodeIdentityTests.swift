@@ -12,7 +12,7 @@ struct FetchEpisodeIdentityTests {
         let xml = atom
             ? "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Show</title>\(items)</feed>"
             : "<rss version=\"2.0\"><channel><title>Show</title>\(items)</channel></rss>"
-        return try FeedParser().parse(Data(xml.utf8), now: Date(timeIntervalSince1970: 1_800_000_000))
+        return try ParsedFeed.parsed(Data(xml.utf8), now: Date(timeIntervalSince1970: 1_800_000_000))
     }
 
     @Test func firstPerEpisodeKeepsTheFirstOfEachIDAndEveryItemWithoutOne() {

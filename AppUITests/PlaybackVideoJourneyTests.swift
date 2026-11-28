@@ -21,11 +21,7 @@ final class PlaybackVideoJourneyTests: XCTestCase {
         app.launch()
         defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled(base + "/feed.xml?run=" + identity)
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: base + "/feed.xml?run=" + identity)
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 10))
         if download {
             let action = app.buttons["episode-action-1"]

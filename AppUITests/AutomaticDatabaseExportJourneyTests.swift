@@ -74,7 +74,7 @@ import XCTest
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).press(forDuration: 0.1,
                 thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98)))
         }
-        XCTAssertTrue(picker.waitForNonExistence(timeout: 10), "Picker dismissed")
+        XCTAssertTrue(picker.waitUntilGone(timeout: 10), "Picker dismissed")
         XCTAssertTrue(toggle.waitForExistence(timeout: 10)); XCTAssertEqual(toggle.value as? String, "Off", "Cancel keeps it off")
 
         toggle.tap()

@@ -184,13 +184,8 @@ extension FeedLibraryStore {
             guard (state.credentialCleanup ?? []).contains(account.credentialID) else { throw SynchronizationCredentialError.corrupt }
             var retired = (state.credentialCleanup ?? []).filter { $0 != account.credentialID }
             if let old = state.account?.credentialID { retired.append(old) }
-            let mobile = state.allowMobile, lastHost = account.host, previousSuccess = state.lastAttemptSuccessful
-            state = SynchronizationState()
-            state.accountID = account.id; state.account = account; state.epoch = UUID()
-            state.allowMobile = mobile; state.lastHost = lastHost; state.credentialCleanup = retired
-            state.lastAttemptSuccessful = previousSuccess
-            if fullSync { state.request = .init(notBefore: synchronizationClock(), allowMobile: mobile) }
-            try database.execute("DELETE FROM synchronization_outbox")
+            state = try replacingSynchronizationAccount(state, accountID: account.id, account: account, lastHost: account.host, cleanup: retired)
+            if fullSync { state.request = .init(notBefore: synchronizationClock(), allowMobile: state.allowMobile) }
             try saveSynchronizationState(state)
             try Task.checkCancellation()
             return state.epoch
@@ -204,12 +199,9 @@ extension FeedLibraryStore {
         let epoch = try database.transaction {
             let previous = try synchronizationState()
             guard previous.epoch == expectedEpoch else { throw CancellationError() }
-            var state = SynchronizationState()
-            state.epoch = UUID(); state.lastHost = host
-            state.allowMobile = previous.allowMobile; state.lastAttemptSuccessful = previous.lastAttemptSuccessful
-            state.credentialCleanup = previous.credentialCleanup ?? []
-            if let id = previous.account?.credentialID { state.credentialCleanup?.append(id) }
-            try database.execute("DELETE FROM synchronization_outbox")
+            var retired = previous.credentialCleanup ?? []
+            if let id = previous.account?.credentialID { retired.append(id) }
+            let state = try replacingSynchronizationAccount(previous, accountID: nil, account: nil, lastHost: host, cleanup: retired)
             try saveSynchronizationState(state)
             try Task.checkCancellation()
             return state.epoch

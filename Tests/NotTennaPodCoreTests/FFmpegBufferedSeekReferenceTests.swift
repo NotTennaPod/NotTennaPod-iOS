@@ -1,4 +1,5 @@
 import CoreMedia
+import CryptoKit
 import Foundation
 import Testing
 @testable import NotTennaPodCore
@@ -66,7 +67,11 @@ struct AudibleAudio {
     /// keeps the reference level (RMS within 10 %).
     static func expectAudible(_ audio: AudibleAudio, target: Int64, reference name: String, _ label: String) throws {
         let android = try Self.reference(name)
-        let pcm = try Data(contentsOf: resource(name + ".s16", directory: "BufferedCodecReference"))
+        // Android decodes the three Opus files (one tone in Ogg, WebM and a late-cue WebM) to the same PCM, which
+        // `reference.json` records by one SHA-256; it is kept once, under the first of them.
+        let decoded = try names.first { try Self.reference($0).sha256 == android.sha256 } ?? name
+        let pcm = try Data(contentsOf: resource(decoded + ".s16", directory: "BufferedCodecReference"))
+        #expect(SHA256.hash(data: pcm).map { String(format: "%02x", $0) }.joined() == android.sha256, "\(name): Android's PCM")
         let referenceRMS = pcm.withUnsafeBytes { raw -> Double in
             let samples = raw.bindMemory(to: Int16.self)
             guard !samples.isEmpty else { return 0 }

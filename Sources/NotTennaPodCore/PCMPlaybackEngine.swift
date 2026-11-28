@@ -4,7 +4,7 @@ import Foundation
 /// Application processing engine. Source preparation and recovery preserve the
 /// existing coordinator's commands, statistics and media-generation identity.
 @MainActor final class PCMPlaybackEngine: PlaybackSilenceControlling, PlaybackVolumeControlling, PlaybackStatisticsConsumer, PlaybackVideoPresenting, PlaybackInterruptionReporting {
-    enum Failure: Error { case unboundStatistics, invalidDuration }
+    enum Failure: Error { case unboundStatistics }
     typealias FactoryBuilder = @MainActor (URL) throws -> PCMRecoveryFactory
     typealias FactoryResolver = @MainActor (LibraryEpisode, URL) async throws -> PCMRecoveryFactory
     typealias EventSourceFactory = @MainActor (@escaping @MainActor (AudioSessionEvent) -> Void) -> AudioSessionEventSource
@@ -34,7 +34,6 @@ import Foundation
     private let source: @MainActor (LibraryEpisode) throws -> URL
     private let resolveFactory: FactoryResolver
     private var factoryTask: Task<PCMRecoveryFactory, any Error>?
-    private let durationResolver: (@Sendable (URL) async throws -> Int64)?
     private let now: @MainActor () -> Int64
     private let activation: AudioSessionActivationController
     private let pauseOnDisconnect: Bool
@@ -45,7 +44,6 @@ import Foundation
     private var generation: UUID?
     private var commandID: UUID?
     private var mediaURL: URL?
-    private var mediaContentType: String?
     private var parameterTask: Task<Void, Never>?
     private var port: PCMRecoverySession?
     private var recovery: PlaybackRecoveryController?
@@ -53,7 +51,6 @@ import Foundation
     private var pendingPosition: Int64?
     private var duration: Int64 = -1
     private var sourceSeekable: Bool?
-    private var sourceProvidesDuration = false
     private var prepared = false
     private var failed = false
     /// A media-services reset closed this item's audio objects; nothing of it plays again (QA1749).
@@ -69,14 +66,13 @@ import Foundation
 
     convenience init(driver: any AudioSessionActivationDriver, makeFactory: @escaping FactoryBuilder,
          source: @escaping @MainActor (LibraryEpisode) throws -> URL = AVPlayerPlaybackEngine.mediaURL,
-         duration: (@Sendable (URL) async throws -> Int64)? = nil,
          events: EventSourceFactory? = nil,
          pauseOnDisconnect: Bool = true,
          pauseOnDisconnectProvider: (@MainActor () -> Bool)? = nil,
          positionTicker: any PlaybackPositionTicking = PlaybackPositionTicker(),
          now: @escaping @MainActor () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
         self.init(driver: driver, resolveFactory: { _, url in try makeFactory(url) },
-            source: source, duration: duration, events: events, pauseOnDisconnect: pauseOnDisconnect,
+            source: source, events: events, pauseOnDisconnect: pauseOnDisconnect,
             pauseOnDisconnectProvider: pauseOnDisconnectProvider,
             positionTicker: positionTicker, now: now)
     }
@@ -84,14 +80,13 @@ import Foundation
     /// An engine with an audio session of its own (`driver`), observing `events` itself.
     convenience init(driver: any AudioSessionActivationDriver, resolveFactory: @escaping FactoryResolver,
          source: @escaping @MainActor (LibraryEpisode) throws -> URL = AVPlayerPlaybackEngine.mediaURL,
-         duration: (@Sendable (URL) async throws -> Int64)? = nil,
          events: EventSourceFactory? = nil,
          pauseOnDisconnect: Bool = true,
          pauseOnDisconnectProvider: (@MainActor () -> Bool)? = nil,
          positionTicker: any PlaybackPositionTicking = PlaybackPositionTicker(),
          now: @escaping @MainActor () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
         self.init(sessionOwner: AudioSessionOwner(driver: driver), resolveFactory: resolveFactory, source: source,
-            duration: duration, events: events, pauseOnDisconnect: pauseOnDisconnect,
+            events: events, pauseOnDisconnect: pauseOnDisconnect,
             pauseOnDisconnectProvider: pauseOnDisconnectProvider, positionTicker: positionTicker, now: now)
     }
 
@@ -99,7 +94,6 @@ import Foundation
     /// owner observes system events and forwards them; pass `events` only for an owner without a source.
     init(sessionOwner: AudioSessionOwner, resolveFactory: @escaping FactoryResolver,
          source: @escaping @MainActor (LibraryEpisode) throws -> URL = AVPlayerPlaybackEngine.mediaURL,
-         duration: (@Sendable (URL) async throws -> Int64)? = nil,
          events: EventSourceFactory? = nil,
          pauseOnDisconnect: Bool = true,
          pauseOnDisconnectProvider: (@MainActor () -> Bool)? = nil,
@@ -110,7 +104,6 @@ import Foundation
         self.pauseOnDisconnectProvider = pauseOnDisconnectProvider
         self.resolveFactory = resolveFactory
         self.source = source
-        durationResolver = duration
         self.positionTicker = positionTicker
         self.now = now
         activation.onSystemEvent = { [weak self] event in self?.recovery?.receiveObserved(event) }
@@ -135,7 +128,6 @@ import Foundation
             // The selected factory validates supported sources. Captured remote factories
             // retain their source across recovery; local factories require file URLs.
             mediaURL = url
-            mediaContentType = AVPlayerPlaybackEngine.assetOptions(for: episode, url: url)[AVURLAssetOverrideMIMETypeKey] as? String
             let resolveFactory = resolveFactory
             let factoryTask = Task { @MainActor in
                 try Task.checkCancellation()
@@ -244,15 +236,14 @@ import Foundation
         recovery?.close(); recovery = nil
         port?.close(); port = nil
         stopTimer()
-        commandID = nil; mediaURL = nil; mediaContentType = nil; pendingPosition = nil
+        commandID = nil; mediaURL = nil; pendingPosition = nil
         prepared = false; failed = false; servicesReset = false; ended = false; wantsPlayback = false
-        lastState = nil; lastResumesAfterInterruption = false; lastPresentationID = nil; duration = -1; sourceSeekable = nil; sourceProvidesDuration = false
+        lastState = nil; lastResumesAfterInterruption = false; lastPresentationID = nil; duration = -1; sourceSeekable = nil
         parameters = .init(speed: 1, skipSilence: false)
     }
 
     private func prepare(at position: Int64, factoryTask: Task<PCMRecoveryFactory, any Error>) throws {
-        guard let generation, let url = mediaURL, let lastPlayed, let synchronize else { return }
-        let durationResolver = durationResolver; let contentType = mediaContentType
+        guard let generation, mediaURL != nil, let lastPlayed, let synchronize else { return }
         pendingPosition = position
         let port = PCMRecoverySession(positionMilliseconds: position, parameters: parameters,
             lastPlayedMilliseconds: { lastPlayed(generation) },
@@ -264,25 +255,14 @@ import Foundation
                     let factory = try await factoryTask.value
                     try Task.checkCancellation()
                     guard self?.generation == generation else { throw CancellationError() }
-                    let providesDuration = factory.providesSourceDuration
-                    self?.sourceProvidesDuration = providesDuration
-                    let knownDuration = self?.duration ?? 0
-                    async let measuredDuration: Int64 = {
-                        if providesDuration { return -1 }
-                        if knownDuration > 0 { return knownDuration }
-                        if let durationResolver { return try await durationResolver(url) }
-                        return try await Self.mediaDuration(url, contentType: contentType)
-                    }()
                     let candidate = try await factory.make(positionMilliseconds: position, parameters: parameters)
                     do {
                         try lease.hold(candidate)
                         let metadata = try await factory.mediaSource?.prepareMediaMetadata()
                         let selectedAudio = await factory.mediaSource?.selectedAudioTrackID()
-                        let measured = try await measuredDuration
                         try Task.checkCancellation()
-                        if !providesDuration, measured <= 0 { throw Failure.invalidDuration }
                         guard self?.generation == generation else { throw CancellationError() }
-                        self?.duration = providesDuration ? (candidate.sourceDurationMilliseconds ?? -1) : measured
+                        self?.duration = candidate.sourceDurationMilliseconds ?? -1
                         self?.sourceSeekable = candidate.sourceSeekable
                         self?.mediaSource = factory.mediaSource
                         self?.mediaTracks = metadata?.tracks.compactMap { track in
@@ -338,7 +318,7 @@ import Foundation
     private func publish() {
         guard !failed, !servicesReset, !handlingOutputRecovery, let generation else { return }
         if let seekable = port?.sourceSeekable { sourceSeekable = seekable }
-        if sourceProvidesDuration, let duration = port?.sourceDurationMilliseconds {
+        if let duration = port?.sourceDurationMilliseconds {
             self.duration = duration
         }
         // Before any output recovery: an output the reset left failed is not rebuilt without the person.
@@ -450,13 +430,4 @@ import Foundation
     }
 
     private func stopTimer() { positionTimerID = nil; positionTicker.stop() }
-
-    @concurrent static func mediaDuration(_ url: URL, contentType: String? = nil) async throws -> Int64 {
-        try Task.checkCancellation()
-        guard url.isFileURL else { throw NativePCMDecoder.Failure.notLocal }
-        guard try url.checkResourceIsReachable() else { throw CocoaError(.fileReadNoSuchFile) }
-        try Task.checkCancellation()
-        let detectedType = try PCMFileContainer.nativeContentType(url: url)
-        return try await PreparedMediaDuration.read(url, contentType: detectedType ?? contentType)
-    }
 }

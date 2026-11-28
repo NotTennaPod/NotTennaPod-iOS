@@ -10,7 +10,7 @@ import Testing
     /// A pending favorite masks a later one pulled from the other phone (PROTOCOL §6.8), and once it is retired the later
     /// one wins (the last explicit write in fact order, PROTOCOL §7); both phones match the reference at every point. Then
     /// one local value is made wrong on a phone: the reference reports it.
-    @Test(arguments: ["favorite", "play state", "downloaded", "transfer"])
+    @Test(arguments: TestSeeds.pick(["favorite", "play state", "downloaded", "transfer"], short: ["favorite"]))
     func theReferenceFollowsPendingWritesAndReportsAWrongLocalValue(field: String) async throws {
         try await ExchangeWorld.run { world in
             let (pa, pb, _, ids, _) = try await ServerExchangeConcurrencyTests.twoPhones(world)

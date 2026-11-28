@@ -75,7 +75,7 @@ extension FeedLibraryStore {
     /// before it reads anything; whatever a local write changes afterwards is in the log after it.
     func serverTouchWatermark() throws -> ServerTouchWatermark {
         try ensureServerTouchLog()
-        guard let epoch = touchEpoch else { throw ServerRecordingError.notAServerLibrary }
+        guard let epoch = serverState.touchEpoch else { throw ServerRecordingError.notAServerLibrary }
         return ServerTouchWatermark(epoch: epoch, id: try touchLogEnd())
     }
 
@@ -87,7 +87,7 @@ extension FeedLibraryStore {
     func serverTouches(since watermark: ServerTouchWatermark, limit: Int = .max) throws -> ServerTouches {
         var touches = ServerTouches()
         try installLateTouchTriggers()
-        guard let epoch = touchEpoch, epoch == watermark.epoch else { touches.unknown = true; return touches }
+        guard let epoch = serverState.touchEpoch, epoch == watermark.epoch else { touches.unknown = true; return touches }
         if limit < .max {
             // Bounded: whether an entry lies past the scan limit, never a count of the whole suffix.
             let past = try database.rows("SELECT 1 FROM temp.ntp_touches WHERE id > ? ORDER BY id LIMIT 1 OFFSET ?",
@@ -117,7 +117,7 @@ extension FeedLibraryStore {
 
     /// Forgets the log up to `id` (nothing staged needs it any more).
     func releaseServerTouches(through id: Int64?) throws {
-        guard touchEpoch != nil else { return }
+        guard serverState.touchEpoch != nil else { return }
         if let id { try database.execute("DELETE FROM temp.ntp_touches WHERE id <= ?", [.integer(id)]) }
         else { try database.execute("DELETE FROM temp.ntp_touches") }
     }
@@ -125,7 +125,7 @@ extension FeedLibraryStore {
     /// Runs `body` (inside the caller's transaction) with its writes kept out of the log: a staging's or a publication's
     /// own rows are not local changes.
     func quietServerTouches<T>(_ body: () throws -> T) throws -> T {
-        guard touchEpoch != nil else { return try body() }
+        guard serverState.touchEpoch != nil else { return try body() }
         try database.execute("INSERT INTO temp.ntp_touch_quiet(one) VALUES (1)")
         let mark = try database.scalar("SELECT last_insert_rowid()")
         // Only its own mark goes: a quiet section inside another leaves the outer one quiet.
@@ -138,23 +138,22 @@ extension FeedLibraryStore {
     }
 
     private func ensureServerTouchLog() throws {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
-        if touchEpoch != nil {
+        if serverState.touchEpoch != nil {
             try installLateTouchTriggers()
             // Bounded: past the limit the log starts over (checked without counting it), and what was built before it is
             // published as a whole when it may run (its touches are unknown).
             if try !database.rows("SELECT 1 FROM temp.ntp_touches ORDER BY id LIMIT 1 OFFSET ?", [.integer(Int64(Self.serverTouchLimit))]).isEmpty {
                 try database.execute("DELETE FROM temp.ntp_touches")
-                touchEpoch = UUID()
+                serverState.touchEpoch = UUID()
             }
             return
         }
         try database.execute("CREATE TEMP TABLE IF NOT EXISTS ntp_touches (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key)")
         try database.execute("CREATE TEMP TABLE IF NOT EXISTS ntp_touch_quiet (one INTEGER)")
         let existing = Set(try database.rows("SELECT name FROM main.sqlite_master WHERE type = 'table'").compactMap { $0[0].text })
-        touchTablesMissing = Set(Self.touchedTables.map(\.table)).subtracting(existing)
+        serverState.touchTablesMissing = Set(Self.touchedTables.map(\.table)).subtracting(existing)
         try installTouchTriggers(Self.touchedTables.filter { existing.contains($0.table) })
-        touchEpoch = UUID()
+        serverState.touchEpoch = UUID()
     }
 
     /// A table the log covers that appeared after the log was created (`ntp_recovery_holds`,
@@ -162,14 +161,14 @@ extension FeedLibraryStore {
     /// new epoch, since its writes before now were not logged (what was built before is published
     /// as a whole when it may run).
     private func installLateTouchTriggers() throws {
-        guard touchEpoch != nil, !touchTablesMissing.isEmpty else { return }
+        guard serverState.touchEpoch != nil, !serverState.touchTablesMissing.isEmpty else { return }
         let existing = Set(try database.rows("SELECT name FROM main.sqlite_master WHERE type = 'table'").compactMap { $0[0].text })
-        let appeared = touchTablesMissing.intersection(existing)
+        let appeared = serverState.touchTablesMissing.intersection(existing)
         guard !appeared.isEmpty else { return }
         try installTouchTriggers(Self.touchedTables.filter { appeared.contains($0.table) })
-        touchTablesMissing.subtract(appeared)
+        serverState.touchTablesMissing.subtract(appeared)
         try database.execute("DELETE FROM temp.ntp_touches")
-        touchEpoch = UUID()
+        serverState.touchEpoch = UUID()
     }
 
     private func installTouchTriggers(_ tables: [(table: String, kind: String, new: String, old: String, changed: String?)]) throws {

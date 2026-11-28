@@ -38,7 +38,7 @@ import Foundation
     typealias PreparedResolution = @MainActor () async throws -> Prepared
     private let resolve: @MainActor (LibraryEpisode) throws -> PreparedResolution
     private var document: LocalPlaybackDocument?
-    private var selected: (any PlaybackEngine)?
+    private(set) var selected: (any PlaybackEngine)?
     private var task: Task<Void, Never>?
     private var selection: UUID?
     private var generation: UUID?
@@ -155,12 +155,17 @@ import Foundation
                 let resolved = try await urlResolver?.resolve(original) ?? original
                 try Task.checkCancellation()
                 let scopedLogin = HTTPOrigin.matches(original, resolved) ? login : nil
-                if let factory = try await factories.processedIfSupported(url: resolved, proxy: client.configuration,
+                switch try await factories.streamRoute(url: resolved, proxy: client.configuration,
                     credentials: scopedLogin, userAgent: userAgent) {
+                case .processed(let factory):
                     return Prepared(engine: makePCMEngine(factory, resolved))
+                case .nativePlaylist:
+                    return Prepared(engine: AVPlayerPlaybackEngine(muted: muted, source: { _ in resolved },
+                        credentials: { _ in scopedLogin }, proxyClient: { client }, userAgent: userAgent, remote: .nativePlaylist))
+                case .avPlayer:
+                    return Prepared(engine: AVPlayerPlaybackEngine(muted: muted, source: { _ in resolved },
+                        credentials: { _ in scopedLogin }, proxyClient: { client }, userAgent: userAgent))
                 }
-                return Prepared(engine: AVPlayerPlaybackEngine(muted: muted, source: { _ in resolved },
-                    credentials: { _ in scopedLogin }, proxyClient: { client }, userAgent: userAgent))
             }
         })
     }

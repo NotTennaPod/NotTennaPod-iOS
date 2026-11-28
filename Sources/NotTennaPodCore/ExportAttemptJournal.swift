@@ -29,8 +29,10 @@ public final class ExportAttemptJournal: Sendable {
     public let folder: URL
     /// Attempts this process began: a graph start later in the same process never takes them for interrupted ones.
     private static let ownedByThisProcess = Mutex<Set<UUID>>([])
+#if DEBUG || NTP_TEST_SEAMS
     /// Tests: the process ended (what it was exporting is now an interrupted export).
     static func simulateProcessEnd() { ownedByThisProcess.withLock { $0 = [] } }
+#endif
 
     private let makeBookmark: @Sendable (URL) throws -> Data
 

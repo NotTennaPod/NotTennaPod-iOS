@@ -4,7 +4,8 @@ import Testing
 
 struct EpisodeStateActionTests {
     @Test func originalSyncAdmissionAndIntegerSecondPayloads() {
-        for connected in [false, true] {
+        // Whether an account is connected is decided where the action is queued (`SynchronizationQueueTests`).
+        do {
             for local in [false, true] {
                 for subscription in FeedSubscriptionState.allCases {
                     for media in [false, true] {
@@ -15,8 +16,8 @@ struct EpisodeStateActionTests {
                                 var feed = LibraryFeed(id: 1, source: local ? "antennapod_local:folder" : "https://example.test/rss",
                                     metadata: ParsedFeed(format: .rss), episodes: [episode])
                                 feed.subscriptionState = subscription
-                                let action = EpisodeStateSyncAction(episode: episode, feed: feed, played: played, providerConnected: connected)
-                                if !connected || local || !media || subscription == .notSubscribed {
+                                let action = EpisodeStateSyncAction(episode: episode, feed: feed, played: played)
+                                if local || !media || subscription == .notSubscribed {
                                     #expect(action == nil)
                                 } else {
                                     #expect(action?.kind == (played ? .play : .new))
@@ -75,7 +76,7 @@ struct EpisodeStateActionTests {
             expected.userState.playState = played ? .played : .unplayed
             if played && media { expected.userState.positionMilliseconds = 0 }
             let count = try await store.synchronizationQueue().count, pending = try await store.pendingEffects()
-            try await store.markEpisodePlayed(episodeID: id, played: played, syncProviderConnected: true, now: now)
+            try await store.markEpisodePlayed(episodeID: id, played: played, now: now)
             #expect(try await store.episode(id: id) == expected)
             #expect(try await store.queue().map(\.id) == queue)
             #expect(try await store.playbackSelectionEpisodeID() == selection)
@@ -98,7 +99,7 @@ struct EpisodeStateActionTests {
         let final = try await store.episode(id: id)
         let effects = try await store.pendingEffects()
         await #expect(throws: FeedLibraryError.missingEpisode(999)) {
-            try await store.markEpisodePlayed(episodeID: 999, played: true, syncProviderConnected: true)
+            try await store.markEpisodePlayed(episodeID: 999, played: true)
         }
         #expect(try await store.pendingEffects() == effects)
         try await store.close()

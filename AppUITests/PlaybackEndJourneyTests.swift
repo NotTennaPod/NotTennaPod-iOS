@@ -39,7 +39,7 @@ import XCTest
 
         // Download enqueues; enqueueing takes an episode out of the Inbox at once.
         label(action("Episode A"), "Download"); action("Episode A").tapWhenSettled()
-        expectInboxBadge(2); XCTAssertTrue(row("Episode A").waitForNonExistence(timeout: 10))
+        expectInboxBadge(2); XCTAssertTrue(row("Episode A").waitUntilGone(timeout: 10))
         label(action("Episode B"), "Download"); action("Episode B").tapWhenSettled()
         expectInboxBadge(1); XCTAssertTrue(row("Episode B").waitForNonExistence(timeout: 10))
         tap("QueueFragment")
@@ -113,7 +113,7 @@ import XCTest
         for title in ["Episode A", "Episode B", "Episode C"] { expectPlayed(title, true) }
         XCTAssertFalse(mini.exists, "No episode is selected after the queue ran out")
         tap("QueueFragment")
-        XCTAssertTrue(app.staticTexts["No queued episodes"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["No queued episodes"].waitUntilExists(timeout: 10))
         expectInboxBadge(0)
     }
 
@@ -159,7 +159,7 @@ import XCTest
         XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
         address.typeTextSettled("http://127.0.0.1:18778/feed.xml?run=\(run)")
         app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 15))
         XCTAssertTrue(row("Earlier episode").waitForExistence(timeout: 15))
         if publishingNewEpisodes {
             let url = try XCTUnwrap(URL(string: "http://127.0.0.1:18778/advance?run=\(run)&stage=1"))
@@ -209,7 +209,7 @@ import XCTest
     private func expectPausedAtStart() {
         mini.tap()
         let position = app.staticTexts["playerPosition"]
-        XCTAssertTrue(position.waitForExistence(timeout: 5))
+        XCTAssertTrue(position.waitUntilExists(timeout: 5))
         XCTAssertEqual(app.buttons["playerPlay"].label, "Play")
         XCTAssertEqual(position.label, "00:00:00")
         let moved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", "00:00:00"), object: position)

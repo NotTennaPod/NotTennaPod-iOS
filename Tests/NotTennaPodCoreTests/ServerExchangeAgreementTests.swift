@@ -13,7 +13,7 @@ import Testing
                           media: ParsedMedia(url: "https://media.example/\(prefix)-\(number).mp3", size: 1_000, durationMilliseconds: 0))
         }
         return FetchedFeed(feed: ParsedFeed(format: .rss, title: title, link: "https://example.com/", episodes: items), source: url,
-                           responseURL: URL(string: url)!, validator: nil, permanentRedirectURL: nil)
+                           responseURL: URL(string: url)!, validator: nil, permanentRedirectURL: nil).cataloged
     }
 
     /// Exchanges until the server's own fetch of `feedID`'s podcast has reached this phone (its catalog metadata),

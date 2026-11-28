@@ -20,6 +20,9 @@ public final class NativeStreamingRelay: Sendable {
         let userAgent: String
         let onInterruption: (@Sendable (Error) -> Void)?
         let onFailure: @Sendable (Error) -> Void
+        /// Read when the relay starts, and kept for every listener it reopens.
+        let idleSeconds = PlaybackHTTPWaits.idleSeconds
+        let retryWait = PlaybackHTTPWaits.retryWait
     }
     private struct State {
         var worker: Worker?
@@ -58,7 +61,9 @@ public final class NativeStreamingRelay: Sendable {
     }
     private static func open(_ route: Route) async throws -> (Worker, URL) {
         let worker = try Worker(endpoint: route.endpoint, proxy: route.proxy, authentication: route.authentication,
-                                userAgent: route.userAgent, onInterruption: route.onInterruption, onFailure: route.onFailure)
+                                userAgent: route.userAgent, idleSeconds: route.idleSeconds,
+                                retriesSegments: route.playlist && route.onInterruption == nil, retryWait: route.retryWait,
+                                onInterruption: route.onInterruption, onFailure: route.onFailure)
         do {
             try await worker.start()
             return (worker, try worker.register(route.url, playlist: route.playlist, variables: [:]))
@@ -170,9 +175,14 @@ public final class NativeStreamingRelay: Sendable {
         private let plain: URLSessionConfiguration
         private let secure: URLSessionConfiguration
         private let delegate: RelaySessionDelegate
+        /// An HLS playlist route: its segment requests are retried (`relayRetrying`).
+        private let retriesSegments: Bool
+        private let retryWait: PCMSourceRetry.Sleep
         init(endpoint: NativeRelayEndpoint, proxy: PodcastProxy, authentication: PlaybackHTTPAuthentication?, userAgent: String,
+             idleSeconds: TimeInterval, retriesSegments: Bool, retryWait: @escaping PCMSourceRetry.Sleep,
              onInterruption: (@Sendable (Error) -> Void)?, onFailure: @escaping @Sendable (Error) -> Void) throws {
             self.endpoint = endpoint
+            self.retriesSegments = retriesSegments; self.retryWait = retryWait
             self.proxy = proxy; self.authentication = authentication; self.userAgent = userAgent; self.onFailure = onFailure
             self.onInterruption = onInterruption
             let parameters = NWParameters.tcp
@@ -182,8 +192,7 @@ public final class NativeStreamingRelay: Sendable {
             func make(_ scheme: String) throws -> URLSessionConfiguration {
                 let config = URLSessionConfiguration.ephemeral
                 config.urlCache = nil; config.urlCredentialStorage = nil; config.httpCookieStorage = nil
-                // Match media-read inactivity, without limiting total streaming duration.
-                config.timeoutIntervalForRequest = 8; config.timeoutIntervalForResource = .greatestFiniteMagnitude
+                config.timeoutIntervalForRequest = idleSeconds; config.timeoutIntervalForResource = .greatestFiniteMagnitude
                 config.waitsForConnectivity = false
                 try proxy.apply(to: config, scheme: scheme)
                 return config
@@ -347,7 +356,9 @@ public final class NativeStreamingRelay: Sendable {
             if let authentication, HTTPOrigin.matches(authentication.origin, upstream.url!) {
                 upstream.setValue(authentication.authorization, forHTTPHeaderField: "Authorization")
             }
-            let bytes = try await fetch(upstream)
+            let retries = retriesSegments && !resource.playlist && upstream.httpMethod == "GET"
+            var failures = 0
+            let bytes = try await fetchRetrying(upstream, retries: retries, failures: &failures)
             defer { bytes.cancel() }
             let response = bytes.response
             let mime = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
@@ -371,6 +382,17 @@ public final class NativeStreamingRelay: Sendable {
             func emit(_ data: Data) async throws {
                 if length == nil { try await send(Data("\(String(data.count, radix: 16))\r\n".utf8) + data + Data("\r\n".utf8), to: connection) }
                 else { try await send(data, to: connection) }
+            }
+            if retries, !playlist, [200, 206].contains(response.statusCode) {
+                do { try await relayRetrying(bytes, request: upstream, length: length, failures: &failures, emit: emit) }
+                catch {
+                    // A close between chunks reads as the body's end: a failed chunked transfer ends inside a
+                    // chunk instead, so AVPlayer sees the request fail rather than a short segment.
+                    if length == nil, !(error is ClientDisconnected) { try? await send(Data("1\r\n".utf8), to: connection) }
+                    throw error
+                }
+                if length == nil { try await send(Data("0\r\n\r\n".utf8), to: connection) }
+                return
             }
             // Preserve the selected AVPlayer interruption path's existing 4 KiB
             // delivery contract until its replacement owns buffered recovery. Native
@@ -422,6 +444,103 @@ public final class NativeStreamingRelay: Sendable {
             }
             if playlist { lines.append("Content-Type: application/vnd.apple.mpegurl") }
             return Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        }
+        /// HLS through the relay: a segment request that fails in transport (a cut-off body, nothing received for the
+        /// idle limit, no connection) is retried as the processed path retries (`PlaybackLoadRetryPolicy`, Media3's:
+        /// up to three retries in a row, after 0, 1 and 2 s; relayed bytes in between start the count again), so a
+        /// slow or cut segment recovers as AVPlayer's own requests do on the direct route. HTTP answers are relayed
+        /// as they are, for AVPlayer to handle.
+        private func retryDelay(after error: any Error, failures: inout Int) -> Int64? {
+            guard !Task.isCancelled, !(error is CancellationError), !(error is ClientDisconnected),
+                  !state.withLock({ $0.cancelled }) else { return nil }
+            let causes = PCMSourceRetry.causes(of: error)
+            guard causes.allSatisfy({ $0 == .network }) else { return nil }
+            failures += 1
+            guard !PlaybackLoadRetryPolicy.mayThrowCurrentError(errorCount: failures, progressiveLive: false) else { return nil }
+            return try? PlaybackLoadRetryPolicy.retryDelayMilliseconds(errorCount: failures, causes: causes)
+        }
+        private func fetchRetrying(_ request: URLRequest, retries: Bool, failures: inout Int) async throws -> NativeRelayBody {
+            while true {
+                do { return try await fetch(request) }
+                catch {
+                    guard retries, let delay = retryDelay(after: error, failures: &failures) else { throw error }
+                    try await retryWait(delay)
+                }
+            }
+        }
+        /// Relays a segment's body (`length` bytes, or as it comes when its length is unknown), retrying a transfer that
+        /// fails in transport. Before any byte is relayed, the segment is simply asked for again. After that, it resumes
+        /// only under the first answer's validator, by the rule resumed downloads use (`MediaDownloadRepresentation`: a
+        /// strong entity tag or a strong Last-Modified date, sent as `If-Range` and repeated by the answer): a range from
+        /// the bytes relayed with the same start, extent and total, or, where the upstream answers the whole segment
+        /// again, its bytes past those. Without such a validator nothing shows that an answer continues the bytes relayed,
+        /// so the transfer fails there, as does any other answer: no bytes of another file follow the relayed ones.
+        private func relayRetrying(_ first: NativeRelayBody, request: URLRequest, length: Int?, failures: inout Int,
+                                   emit: (Data) async throws -> Void) async throws {
+            let original = first.response
+            let changed = URLError(.resourceUnavailable)
+            // The absolute start of the relayed bytes; their end and the representation's total when known. A range
+            // that does not say which bytes it holds is relayed as it is, without resuming.
+            var origin: Int64 = 0, end = length.map(Int64.init), total = end, resumable = true
+            if original.statusCode == 206 {
+                if let start = Self.rangeStart(original), let range = try? HTTPMediaPartialResponse(
+                    contentRange: original.value(forHTTPHeaderField: "Content-Range"), requestedOffset: Int64(start), expectedTotal: nil,
+                    contentLength: original.expectedContentLength) {
+                    origin = range.bytes.lowerBound; end = range.bytes.upperBound; total = range.total
+                } else { resumable = false }
+            }
+            var resource = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+            resource?.user = nil; resource?.password = nil; resource?.fragment = nil
+            let identity = resource?.url.flatMap { MediaDownloadRepresentation.of(resource: $0,
+                entityTag: original.value(forHTTPHeaderField: "ETag"), lastModified: original.value(forHTTPHeaderField: "Last-Modified"),
+                date: original.value(forHTTPHeaderField: "Date"), total: nil) }
+            var body = first, relayed = 0, skip = 0, relayedAtFailure = 0
+            defer { if body !== first { body.cancel() } }
+            while end.map({ origin + Int64(relayed) < $0 }) ?? true {
+                do {
+                    guard let chunk = try await body.next() else {
+                        if skip > 0 { throw changed }
+                        if end == nil { return }
+                        throw URLError(.networkConnectionLost)
+                    }
+                    let dropped = min(skip, chunk.count), data = Data(chunk.dropFirst(dropped))
+                    skip -= dropped
+                    guard !data.isEmpty else { continue }
+                    try await emit(data); relayed += data.count
+                } catch {
+                    if relayed > relayedAtFailure { failures = 0 }
+                    relayedAtFailure = relayed
+                    guard resumable, relayed == 0 || identity != nil, let delay = retryDelay(after: error, failures: &failures) else { throw error }
+                    try await retryWait(delay)
+                    let at = origin + Int64(relayed)
+                    var resume = request
+                    resume.setValue("bytes=\(at)-\(end.map { String($0 - 1) } ?? "")", forHTTPHeaderField: "Range")
+                    resume.setValue(identity?.validator.value, forHTTPHeaderField: "If-Range")
+                    let next = try await fetchRetrying(resume, retries: true, failures: &failures)
+                    if body !== first { body.cancel() }
+                    body = next
+                    let answer = next.response
+                    let validated = identity.map { answer.value(forHTTPHeaderField: $0.validator.header) == $0.validator.value } ?? true
+                    if answer.statusCode == 206, validated, let range = try? HTTPMediaPartialResponse(
+                        contentRange: answer.value(forHTTPHeaderField: "Content-Range"), requestedOffset: at, expectedTotal: total,
+                        contentLength: answer.expectedContentLength), range.bytes.upperBound == (end ?? range.total ?? range.bytes.upperBound) {
+                        if end == nil, let whole = range.total { end = whole; total = whole }
+                        skip = 0
+                    } else if answer.statusCode == 200, original.statusCode == 200, validated,
+                              // A whole answer of a length not known before holds at least the bytes relayed.
+                              total.map({ $0 == answer.expectedContentLength })
+                                ?? (answer.expectedContentLength < 0 || answer.expectedContentLength >= Int64(relayed)) {
+                        if end == nil, answer.expectedContentLength >= 0 { end = answer.expectedContentLength; total = end }
+                        skip = relayed
+                    } else { throw changed }
+                }
+            }
+        }
+        /// The first byte a 206 response holds (`Content-Range: bytes a-b/total`).
+        private static func rangeStart(_ response: HTTPURLResponse) -> Int? {
+            guard response.statusCode == 206, let range = response.value(forHTTPHeaderField: "Content-Range"),
+                  range.lowercased().hasPrefix("bytes ") else { return nil }
+            return Int(range.dropFirst(6).split(separator: "-").first ?? "")
         }
         private func fetch(_ original: URLRequest) async throws -> NativeRelayBody {
             var request = original, proxyAttempted = false

@@ -220,8 +220,12 @@ public actor ServerSyncEngine {
     var disk = ServerBulkDiskPolicy()
     /// The last shortfall: bulk work starts again only once free space grew past it (plus 100 MB).
     var spaceWait: (free: Int64, shortfall: Int64)?
+#if NTP_TEST_SEAMS
     /// Test hook: items per snapshot page (the server's own page size otherwise).
     var snapshotPageLimit: Int?
+#else
+    var snapshotPageLimit: Int? { nil }
+#endif
     /// Whether this exchange may start or continue a snapshot download: not in a background app refresh task (only
     /// processing tasks and the app may), where a large download would be cut off and repeated.
     var snapshotsAllowed = true
@@ -262,6 +266,9 @@ public actor ServerSyncEngine {
     private var lastUnit: Date?
     private var listeners: [UUID: AsyncStream<ServerExchangeEvent>.Continuation] = [:]
 
+    // The test seams (test builds only, `NTP_TEST_SEAMS`): in the app each hook is nil and each fault off, constants the
+    // call sites fold away.
+#if NTP_TEST_SEAMS
     /// Test hooks: called at each named step; throwing simulates a crash there (crash permutations).
     var crashPoint: (@Sendable (String) throws -> Void)?
     /// Test hook: runs after a shadow is built (and its new rows staged) and before it is published (local actions
@@ -272,6 +279,9 @@ public actor ServerSyncEngine {
     var blockingBoundary: (@Sendable (String) async throws -> Void)?
     /// Test hook: runs before each bounded staging transaction (local actions while rows are shown ahead).
     var beforeStagingBatch: (@Sendable () async throws -> Void)?
+    /// Test hook: runs after each archived commit is applied and told, before the next is read, with the commit's sequence
+    /// number and whether another commit waits in the archive (a read between two commits of one catch-up).
+    var afterUnit: (@Sendable (_ seq: Int64, _ more: Bool) async -> Void)?
     /// Test-only fault (mutation check): the steps' change sets are taken but never told.
     var skipChangeDelivery = false
     func setSkipChangeDelivery(_ skip: Bool) { skipChangeDelivery = skip }
@@ -290,16 +300,27 @@ public actor ServerSyncEngine {
     /// Test hook: runs at every request, after what committed before it was told (the request barrier).
     var requestBarrierHook: (@Sendable (String) async -> Void)?
     func setRequestBarrierHook(_ hook: (@Sendable (String) async -> Void)?) { requestBarrierHook = hook }
+#else
+    var crashPoint: (@Sendable (String) throws -> Void)? { nil }
+    var beforePublish: (@Sendable () async throws -> Void)? { nil }
+    var blockingBoundary: (@Sendable (String) async throws -> Void)? { nil }
+    var beforeStagingBatch: (@Sendable () async throws -> Void)? { nil }
+    var skipChangeDelivery: Bool { false }
+    var deferDelivery: Bool { false }
+    var requestBarrierHook: (@Sendable (String) async -> Void)? { nil }
+#endif
     /// A visible change told since the exchange's report last took it.
     private var toldSinceReport = false
 
     public init(store: FeedLibraryStore, database: URL, syncDatabase: URL, staging: URL, transport: any ServerExchangeTransport,
-                vault: any SynchronizationCredentialStore = KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds"),
+                vault: any SynchronizationCredentialStore = KeychainSynchronizationCredentials.feeds,
                 clock: @escaping @Sendable () -> Date = { Date() },
                 isPlaying: @escaping @Sendable () async -> Bool = { false },
                 isForeground: @escaping @Sendable () async -> Bool = { false },
                 eligibility: ServerPublicationEligibility = ServerPublicationEligibility(),
                 installations: ServerInstallationKeychain? = nil) throws {
+        // The one check of the library's kind every engine path relies on: nothing of it runs in a standalone library.
+        guard store.isServerLibrary else { throw ServerRecordingError.notAServerLibrary }
         let barrier = ServerRequestBarrier()
         self.store = store; self.transport = ServerBarrierTransport(inner: transport, barrier: barrier); self.vault = vault; self.clock = clock
         self.isPlaying = isPlaying
@@ -313,7 +334,7 @@ public actor ServerSyncEngine {
 
     /// The engine of a library folder (`Server Libraries/<id>/`).
     public init(store: FeedLibraryStore, location: LibraryLocation, transport: any ServerExchangeTransport,
-                vault: any SynchronizationCredentialStore = KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds"),
+                vault: any SynchronizationCredentialStore = KeychainSynchronizationCredentials.feeds,
                 clock: @escaping @Sendable () -> Date = { Date() },
                 isPlaying: @escaping @Sendable () async -> Bool = { false },
                 isForeground: @escaping @Sendable () async -> Bool = { false },
@@ -460,6 +481,7 @@ public actor ServerSyncEngine {
         }
     }
 
+#if NTP_TEST_SEAMS
     /// The exchange's steps one at a time, for prefixes of an exchange (agreement tests): `applyOne` applies the
     /// next archived commit only.
     enum Step: Sendable { case push, pull, apply, applyOne }
@@ -500,6 +522,7 @@ public actor ServerSyncEngine {
         }
         return await finish(report)
     }
+#endif
 
     /// The report's closing facts (the live head, what is unsent) and the events units did not send.
     func finish(_ report: ServerExchangeReport) async -> ServerExchangeReport {
@@ -620,12 +643,12 @@ public actor ServerSyncEngine {
     }
 
     /// An explicit retry (Synchronize now, Force full synchronization, Needs attention's "Try again"): a change the server
-    /// refused or found too large is tried once more now, and so is listening refused as too large (PROTOCOL §6.13).
+    /// refused or found too large is tried once more now, and so is the work refused as too large before it was numbered
+    /// (PROTOCOL §6.13).
     public func retryRefusedChanges() async {
         do {
             if let cleared = try await store.retryRefusedServerPushes() { log("resumed", cleared.rawValue) }
-            if try await store.retryRefusedListening() { log("requested", "listening or queue additions refused as too large are tried again") }
-            if try await store.resumeRefusedDrafts() { log("requested", "changes waiting behind one too large are sent") }
+            if try await store.retryRefusedWork() { log("requested", "changes refused as too large are tried again") }
         } catch { log("error", "retrying refused changes: \(ServerLogValue.failure(error))") }
     }
 
@@ -697,7 +720,9 @@ public actor ServerSyncEngine {
         if let set = taken.set, !set.isEmpty {
             toldSinceReport = true
             publish(.libraryChanged(set))
+#if NTP_TEST_SEAMS
             if recordsPublishedChanges { publishedChanges.append(set) }
+#endif
         }
         if let knowledge = taken.knowledge, !knowledge.isEmpty { publish(.positionKnowledge(knowledge)) }
     }
@@ -760,6 +785,7 @@ public actor ServerSyncEngine {
     /// A line in the sync log for what the person asked (Synchronize now, Force full synchronization).
     public func note(_ kind: String, _ detail: String) { log(kind, detail) }
 
+#if NTP_TEST_SEAMS
     func setBudgets(direct: Int? = nil, publish: Int? = nil, background: Int? = nil, playingInterval: Double? = nil) {
         if let direct { directWorkLimit = direct }
         if let publish { publishWorkLimit = publish }
@@ -775,6 +801,9 @@ public actor ServerSyncEngine {
     }
     func setBeforePublish(_ hook: (@Sendable () async throws -> Void)?) { beforePublish = hook }
     func setBlockingBoundary(_ hook: (@Sendable (String) async throws -> Void)?) { blockingBoundary = hook }
+    func setBeforeStagingBatch(_ hook: (@Sendable () async throws -> Void)?) { beforeStagingBatch = hook }
+    func setAfterUnit(_ hook: (@Sendable (_ seq: Int64, _ more: Bool) async -> Void)?) { afterUnit = hook }
+#endif
 
     /// What runs between two bounded steps (`ServerBlockingSteps`): the crash hook (`blocking.<boundary>`), then the
     /// test hook.
@@ -785,7 +814,6 @@ public actor ServerSyncEngine {
             try await hook?(name)
         }
     }
-    func setBeforeStagingBatch(_ hook: (@Sendable () async throws -> Void)?) { beforeStagingBatch = hook }
 }
 
 /// The engine, for its transport's request barrier (set once the engine exists).

@@ -3,17 +3,11 @@ import NotTennaPodCore
 
 @MainActor final class EpisodeRowSwipe: NSObject, UIGestureRecognizerDelegate {
     @MainActor struct Configuration {
-        let action: DownloadsSwipeAction?
-        let inboxAction: SwipeAction?
+        /// The configured action; nil while the screen is unconfigured (the swipe opens its settings).
+        let action: SwipeAction?
         let removes: Bool
-        init(action: DownloadsSwipeAction?, removes: Bool) {
-            self.action = action; inboxAction = nil; self.removes = removes
-        }
-        init(inboxAction: SwipeAction, removes: Bool) {
-            action = nil; self.inboxAction = inboxAction; self.removes = removes
-        }
-        var icon: String { inboxAction?.icon ?? action?.icon ?? "ic_settings" }
-        var color: UIColor { inboxAction?.swipeColor ?? action?.swipeColor ?? Appearance.color(0x25365a, 0xcdd9e4) }
+        var icon: String { action?.icon ?? "ic_settings" }
+        var color: UIColor { action?.swipeColor ?? Appearance.color(0x25365a, 0xcdd9e4) }
     }
     /// An accepted swipe's action, settled when the finger lifts (the episode, the action, and the model and library
     /// valid then). Calling it starts the action; its task ends when the action is over and the screen shows the result.

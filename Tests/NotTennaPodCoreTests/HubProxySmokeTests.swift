@@ -14,9 +14,12 @@ import Testing
         let server: URL
         let run: URL
 
+        /// A hub that fails to come up (its candidate does not build, say) is stopped before the error is thrown, as
+        /// `stop()` stops a running one: left running, it would outlive the test and keep its lease unfinished.
         init() async throws {
-            let root = NTPServerProcess.repositoryRoot
-            run = root.appendingPathComponent(".work/hub-host-tests/\(UUID().uuidString)")
+            let root = ExchangeServer.repositoryRoot
+            let run = root.appendingPathComponent(".work/hub-host-tests/\(UUID().uuidString)")
+            self.run = run
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             process.arguments = ["python3", "-u", root.appendingPathComponent("TestSupport/Servers/serve-ntp-server-fixture.py").path,
                                  "--port", "0", "--server-port", "0", "--publisher-port", "0", "--run-dir", run.path]
@@ -24,7 +27,19 @@ import Testing
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
             try process.run()
-            // The first line names the control API's address.
+            let started: (control: URL, server: URL)
+            do {
+                started = try await Self.started(output)
+            } catch {
+                Self.stop(process, run)
+                throw error
+            }
+            control = started.control
+            server = started.server
+        }
+
+        /// The control API's address, from the hub's first line, and the server's once the hub is ready.
+        private static func started(_ output: Pipe) async throws -> (control: URL, server: URL) {
             var line = Data()
             while !line.contains(UInt8(ascii: "\n")) {
                 let chunk = output.fileHandleForReading.availableData
@@ -35,12 +50,14 @@ import Testing
             guard let range = text.range(of: #"http://127\.0\.0\.1:\d+"#, options: .regularExpression) else {
                 throw HarnessError.server("no control address in \(text)")
             }
-            control = URL(string: String(text[range]))!
-            let ready = try await Self.call(control, "GET", "ready", timeout: 900)
-            server = URL(string: try #require(ready["server"] as? String))!
+            let control = URL(string: String(text[range]))!
+            let ready = try await call(control, "GET", "ready", timeout: 900)
+            return (control, URL(string: try #require(ready["server"] as? String))!)
         }
 
-        func stop() {
+        func stop() { Self.stop(process, run) }
+
+        private static func stop(_ process: Process, _ run: URL) {
             if process.isRunning { process.terminate(); process.waitUntilExit() }
             try? FileManager.default.removeItem(at: run)
         }

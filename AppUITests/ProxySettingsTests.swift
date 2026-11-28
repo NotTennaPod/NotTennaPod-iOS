@@ -26,11 +26,7 @@ final class ProxySettingsTests: XCTestCase {
         XCTAssertEqual(app.staticTexts["proxyStatus"].label, "Test successful")
         confirm.tap(); app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://proxy-feed.invalid/feed.xml?session=\(identifier)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://proxy-feed.invalid/feed.xml?session=\(identifier)")
         let episode = app.buttons.matching(NSPredicate(format: "label == %@", "Proxy downloaded episode")).firstMatch
         XCTAssertTrue(episode.waitForExistence(timeout: 10))
         let id = String(episode.identifier.dropFirst("episode-".count))
@@ -41,7 +37,7 @@ final class ProxySettingsTests: XCTestCase {
         app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
         app.buttons["navigationMore"].tap(); app.otherElements["morePopup"].buttons["Downloads"].tap()
-        XCTAssertTrue(app.buttons["episode-" + id].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["episode-" + id].waitUntilExists(timeout: 10))
         XCTAssertEqual(app.buttons["episode-action-" + id].label, "Delete")
     }
     // The proxy is saved, the app is relaunched, and the subscription and stream then go through the saved proxy
@@ -76,11 +72,7 @@ final class ProxySettingsTests: XCTestCase {
         XCTAssertEqual(app.staticTexts["proxyStatus"].label, "Test successful")
         confirm.tap(); app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://proxy-feed.invalid/feed.xml?session=\(identifier)&mode=\(mode)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://proxy-feed.invalid/feed.xml?session=\(identifier)&mode=\(mode)")
         let episode = app.buttons.matching(NSPredicate(format: "label == %@", "Proxy downloaded episode")).firstMatch
         XCTAssertTrue(episode.waitForExistence(timeout: 10))
         let id = String(episode.identifier.dropFirst("episode-".count))
@@ -94,7 +86,7 @@ final class ProxySettingsTests: XCTestCase {
             XCTAssertTrue(action.waitForExistence(timeout: 10)); XCTAssertEqual(action.label, "Stream"); action.tap()
             XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForExistence(timeout: 15)); app.buttons["miniPlayerOpen"].tap()
             let position = app.staticTexts["playerPosition"]
-            XCTAssertTrue(position.waitForExistence(timeout: 5))
+            XCTAssertTrue(position.waitUntilExists(timeout: 5))
             let initial = position.label
             if mode == "open-ended" || mode == "live-recovery" {
                 // Media3PlaybackService.setupPositionObserver only posts duration > 0;
@@ -151,7 +143,7 @@ final class ProxySettingsTests: XCTestCase {
         // Type selection dismisses the keyboard without losing entered fields.
         app.buttons["proxyType"].tapWhenSettled()
         // On iPad the port field's floating number pad is a popover: the first tap outside only closes it.
-        if !app.buttons["proxyType-DIRECT"].waitForExistence(timeout: 2) { app.buttons["proxyType"].tapWhenSettled() }
+        if !app.buttons["proxyType-DIRECT"].waitUntilExists(timeout: 2) { app.buttons["proxyType"].tapWhenSettled() }
         XCTAssertTrue(app.buttons["proxyType-DIRECT"].waitForExistence(timeout: 5), app.debugDescription); app.buttons["proxyType-DIRECT"].tap()
         XCTAssertEqual(app.buttons["proxyConfirm"].label, "OK")
         XCTAssertFalse(app.buttons["proxyReset"].exists)
@@ -173,7 +165,7 @@ final class ProxySettingsTests: XCTestCase {
         XCTAssertEqual(app.buttons["proxyConfirm"].label, "Test")
         app.buttons["proxyType"].tapWhenSettled()
         // On iPad the port field's floating number pad is a popover: the first tap outside only closes it.
-        if !app.buttons["proxyType-DIRECT"].waitForExistence(timeout: 2) { app.buttons["proxyType"].tapWhenSettled() }
+        if !app.buttons["proxyType-DIRECT"].waitUntilExists(timeout: 2) { app.buttons["proxyType"].tapWhenSettled() }
         XCTAssertTrue(app.buttons["proxyType-DIRECT"].waitForExistence(timeout: 5), app.debugDescription); app.buttons["proxyType-DIRECT"].tap(); app.buttons["proxyConfirm"].tap()
     }
 }

@@ -91,6 +91,6 @@ import XCTest
         open("NewEpisodesFragment", title: "Inbox")
         XCTAssertTrue(app.staticTexts["inboxEmptyTitle"].waitForExistence(timeout: 10), "Remove all kept after relaunch")
         open("PlaybackHistoryFragment", title: "Playback history")
-        XCTAssertTrue(app.staticTexts["historyEmptyTitle"].waitForExistence(timeout: 10), "Clear history kept after relaunch")
+        XCTAssertTrue(app.staticTexts["historyEmptyTitle"].waitUntilExists(timeout: 10), "Clear history kept after relaunch")
     }
 }

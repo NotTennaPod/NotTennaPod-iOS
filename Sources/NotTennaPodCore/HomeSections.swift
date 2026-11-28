@@ -59,55 +59,10 @@ public struct HomeSectionPreferences: Codable, Equatable, Sendable {
     }
 }
 
-/// The five source queries.
+/// The source queries Home reads apart from its kept sections (`HomeScreenModel`: Continue, Inbox and Get surprised).
 public enum HomeSectionQueries {
-    /// `getPausedQueue(8)` (PDA:1087–1101): the queue with resumed items (position ≥ 1 s, or played in
-    /// the last 30 s) first by last played time, then queue order; any feed state.
-    public static func continueListening(queue: [LibraryEpisode], now: Int64, limit: Int = 8) -> [LibraryEpisode] {
-        queue.enumerated().sorted { lhs, rhs in
-            func key(_ episode: LibraryEpisode) -> Int64 {
-                let state = episode.userState
-                guard episode.details.media != nil else { return 0 }
-                return state.positionMilliseconds >= 1000 || state.lastPlayedTimeMilliseconds >= now - 30_000 ? state.lastPlayedTimeMilliseconds : 0
-            }
-            let left = key(lhs.element), right = key(rhs.element)
-            return left == right ? lhs.offset < rhs.offset : left > right
-        }.prefix(limit).map(\.element)
-    }
-
-    /// `getEpisodes(0, 2, NEW, inbox order)` + total NEW count, subscribed feeds only, in the Inbox sort.
-    public static func inbox(_ feeds: [LibraryFeed], sort: EpisodeListSort = .standard, limit: Int = 2) -> (items: [(LibraryFeed, LibraryEpisode)], total: Int) {
-        let all = EpisodeListQueries.inbox(feeds, sort: sort)
-        return (all.prefix(limit).map { ($0.feed, $0.episode) }, all.count)
-    }
-
     /// Badge text: "99+" at 100 or more (`InboxSection.java:131–136`).
     public static func badge(_ total: Int) -> String { total >= 100 ? "99+" : "\(total)" }
-
-    /// `getRandomEpisodes(8, seed)` (PDA:1146–1167): unplayed/new, published within 356·2 days (source
-    /// value), never played or played in the last hour, subscribed, with media; one per feed (the
-    /// member with the largest `(id·seed) % 46471`), ordered by `(id·wrap32(seed·3)) % 46471` desc.
-    public static func surprise(_ feeds: [LibraryFeed], seed: Int32, now: Int64, limit: Int = 8) -> [(LibraryFeed, LibraryEpisode)] {
-        let seed64 = Int64(seed), seed3 = Int64(seed &* 3)
-        let since = now - 1000 * 3600 * 24 * 356 * 2
-        var picks: [(LibraryFeed, LibraryEpisode)] = []
-        for feed in feeds.sorted(by: { $0.id < $1.id }) where feed.subscriptionState == .subscribed {
-            let candidates = feed.episodes.filter { episode in
-                let state = episode.userState
-                guard episode.details.media != nil, state.playState != .played else { return false }
-                let published = episode.details.publicationDate.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
-                return published > since && (state.lastPlayedTimeMilliseconds == 0 || state.lastPlayedTimeMilliseconds > now - 3_600_000)
-            }
-            if let pick = candidates.max(by: { lhs, rhs in
-                let left = (lhs.id &* seed64) % 46471, right = (rhs.id &* seed64) % 46471
-                return left == right ? lhs.id > rhs.id : left < right
-            }) { picks.append((feed, pick)) }
-        }
-        return Array(picks.sorted { lhs, rhs in
-            let left = (lhs.1.id &* seed3) % 46471, right = (rhs.1.id &* seed3) % 46471
-            return left == right ? lhs.1.id < rhs.1.id : left > right
-        }.prefix(limit))
-    }
 
     /// `getStatistics(countAll, now − 3·365 d, max).feedTime` sorted by played seconds (stable over feed
     /// id), then the first 8 subscribed (archived skipped after ranking).

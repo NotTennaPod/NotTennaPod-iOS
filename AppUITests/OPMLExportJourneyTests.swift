@@ -35,8 +35,8 @@ import XCTest
         XCTAssertTrue(confirm.waitForExistence(timeout: 20), app.debugDescription)
         app.openLocalFilesRoot()
         let name = app.textFields["DOCPicker.filenameTextField"]
-        // The Duo Simulator's Save picker can open with its "Save as" bar hidden; it appears once the file
-        // list is pulled down, as a person would do (as in the database export journey). Elsewhere it shows at once.
+        // The Save picker can open with its "Save as" bar hidden (the iOS 27.2 iPhone Simulator, the Duo); it appears once
+        // the file list is pulled down, as a person would do (as in the database export journey).
         for _ in 0..<3 where !name.waitForExistence(timeout: 5) && app.collectionViews["File View"].exists {
             app.collectionViews["File View"].swipeDown(velocity: .slow)
         }
@@ -121,7 +121,7 @@ import XCTest
         share.tap()
         // The system sheet must present the saved document itself (source ShareCompat stream).
         let sheet = app.otherElements["ActivityListView"]
-        XCTAssertTrue(sheet.waitForExistence(timeout: 10), "Share sheet: " + app.debugDescription)
+        XCTAssertTrue(sheet.waitUntilExists(timeout: 10), "Share sheet: " + app.debugDescription)
         let sharedFile = sheet.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "nottennapod-feeds-")).firstMatch
         XCTAssertTrue(sharedFile.waitForExistence(timeout: 5), "Shared item is the saved OPML: " + app.debugDescription)
         XCTAssertTrue(sheet.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "OPML document")).firstMatch.exists)
@@ -131,8 +131,8 @@ import XCTest
         if close.exists && close.isHittable { close.tap() }
         else if dismissRegion.exists { dismissRegion.tap() }
         else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.12)).tap() }
-        XCTAssertTrue(sheet.waitForNonExistence(timeout: 10), "Share sheet dismissed")
-        XCTAssertTrue(app.buttons["opmlExport"].waitForExistence(timeout: 10), "Share cancellation returns to Backup & restore")
+        XCTAssertTrue(sheet.waitUntilGone(timeout: 10), "Share sheet dismissed")
+        XCTAssertTrue(app.buttons["opmlExport"].waitUntilExists(timeout: 10), "Share cancellation returns to Backup & restore")
         app.terminate()
     }
 }

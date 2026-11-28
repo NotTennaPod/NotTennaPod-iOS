@@ -17,21 +17,25 @@ import Testing
         return .init(episode: episode, local: local, queued: queued, downloading: downloading)
     }
 
+    /// Every list screen, Downloads among them (whose configuration is in the download settings file).
     @Test(arguments: SwipeScreen.allCases)
     func absentConfigurationAndCancelledDraftRemainAbsent(screen: SwipeScreen) throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("swipe.json"), store = try SwipePreferenceStore(file: root.appendingPathComponent("swipe.json"))
-        #expect(store.value.configuration(for: screen) == nil)
+        let swipeFile = root.appendingPathComponent("swipe.json"), downloadsFile = root.appendingPathComponent("download-preferences.json")
+        let file = screen == .downloads ? downloadsFile : swipeFile
+        func open() throws -> SwipePreferenceStore { try SwipePreferenceStore(file: swipeFile, downloads: try DownloadPreferenceStore(file: downloadsFile)) }
+        let store = try open()
+        #expect(store.configuration(for: screen) == nil)
         #expect(store.gesture(on: screen, direction: .left) == .configure)
         #expect(store.gesture(on: screen, direction: .right) == .configure)
         var abandoned = store.draft(for: screen)
         #expect(abandoned.configuration == screen.defaultConfiguration)
         abandoned.configuration.enabled = false; abandoned.configuration.left = .removeInbox
         #expect(!FileManager.default.fileExists(atPath: file.path))
-        #expect(try SwipePreferenceStore(file: file).value.configuration(for: screen) == nil)
+        #expect(try open().configuration(for: screen) == nil)
         try store.confirm(store.draft(for: screen))
-        let reopened = try SwipePreferenceStore(file: file)
-        #expect(reopened.value.configuration(for: screen) == screen.defaultConfiguration)
+        let reopened = try open()
+        #expect(reopened.configuration(for: screen) == screen.defaultConfiguration)
         #expect(reopened.gesture(on: screen, direction: .left) == .action(screen.defaultConfiguration.left))
         #expect(reopened.gesture(on: screen, direction: .right) == .action(screen.defaultConfiguration.right))
     }
@@ -60,6 +64,26 @@ import Testing
         let screens = try #require(json["screens"] as? [String: [String: Any]])
         #expect(screens["NewEpisodesFragment"]?["left"] as? String == "MARK_FAV")
         #expect(screens["NewEpisodesFragment"]?["right"] as? String == "REMOVE_FROM_INBOX")
+    }
+
+    /// Downloads is never written into the swipe settings file, and a store without the download settings file cannot
+    /// confirm it (it stays unconfigured).
+    @Test func downloadsStaysInTheDownloadSettingsFile() throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let swipeFile = root.appendingPathComponent("swipe.json"), downloadsFile = root.appendingPathComponent("download-preferences.json")
+        let store = try SwipePreferenceStore(file: swipeFile, downloads: try DownloadPreferenceStore(file: downloadsFile))
+        var draft = store.draft(for: .downloads); draft.configuration.left = .favorite
+        try store.confirm(draft)
+        #expect(!FileManager.default.fileExists(atPath: swipeFile.path))
+        #expect(try DownloadPreferenceStore(file: downloadsFile).value.swipe == draft.configuration)
+        var outside = draft; outside.configuration.right = .removeInbox
+        #expect(throws: InboxSwipePreferenceError.self) { try store.confirm(outside) }
+        #expect(try DownloadPreferenceStore(file: downloadsFile).value.swipe == draft.configuration)
+        let alone = try SwipePreferenceStore(file: swipeFile)
+        #expect(alone.configuration(for: .downloads) == nil)
+        #expect(throws: InboxSwipePreferenceError.self) { try alone.confirm(draft) }
+        try Data(#"{"screens":{"DownloadsFragment":{"left":"DELETE","right":"DELETE","enabled":true}}}"#.utf8).write(to: swipeFile)
+        #expect(throws: (any Error).self) { _ = try SwipePreferenceStore(file: swipeFile) }
     }
 
     @Test func invalidDraftPreservesDiskAndMemory() throws {

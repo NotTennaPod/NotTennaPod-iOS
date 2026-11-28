@@ -6,7 +6,8 @@ import Testing
 /// operations: the patched mirror equals `snapshot()` (feeds, episodes, queue, deletion targets, statistics units) and its
 /// own counts, and every incrementally kept list (Inbox in both sorts, Episodes under sampled filters and sorts,
 /// Favorites, History, two podcasts' own lists, Queue and Downloads) equals the frozen full-reload reference
-/// (`FullReloadReference`), as do the Inbox badge and the drawer counters.
+/// (`FullReloadReference`), as do the Inbox badge and the drawer counters. The sequences draw from the world's operations
+/// (`LibraryScreenOtherScreensTests.drive`, `.world`); the other screens' models are checked at every step as well.
 ///
 /// S: 2,000 episodes, 12 seeds × 300 steps, standalone and server libraries. L (`NTP_SCALE=1`, release): 54,000 and
 /// 100,000 episodes, 2 seeds × 120 steps.
@@ -218,7 +219,7 @@ import Testing
         func subscribe(number: Int, count: Int) async throws {
             let source = "https://example.test/screen\(number).xml"
             let title = ["Alpha", "beta", "Gamma", "ALPHA", "é", "e\u{301}", "Zeta"][number % 7] + " \(number / 7)"
-            let feed = try await store.insert(EpisodeListKeysTests.fetched(source, title: title, count: count, offset: number * 10_000),
+            let feed = try await store.insert(await EpisodeListKeysTests.fetched(source, title: title, count: count, offset: number * 10_000).asFetched(by: store),
                                               options: .init(now: EpisodeListKeysTests.now))
             sources[feed.id] = (source, count, number * 10_000, title)
             feedCount = max(feedCount, number + 1)
@@ -332,7 +333,7 @@ import Testing
                     fetched.feed.episodes[index].title = (fetched.feed.episodes[index].title ?? "") + " (edited)"
                     fetched.feed.episodes[index].publicationDate = EpisodeListKeysTests.now.addingTimeInterval(Double(random.below(500)) * 3_600)
                 }
-                _ = try await store.applyRefresh(fetched, feedID: feed, options: .init(now: EpisodeListKeysTests.now))
+                _ = try await store.applyRefresh(await fetched.asFetched(by: store), feedID: feed, options: .init(now: EpisodeListKeysTests.now))
             case .pin, .unpin:
                 // A pinned removal leaves every list (PROTOCOL §15.4), and comes back when released.
                 let target = op == .pin ? pick(feeds.filter { !pinned.contains($0) }) : pick(pinned.sorted())
@@ -412,57 +413,38 @@ import Testing
         }
     }
 
-    static func run(server: Bool, seed: UInt64, feeds: Int, episodesPerFeed: Int, steps: Int) async throws -> World {
-        let world = try await World.make(server: server, seed: seed, feeds: feeds, episodesPerFeed: episodesPerFeed)
-        try await drive(world, steps: steps, seed: seed)
-        return world
-    }
-
-    static func drive(_ world: World, steps: Int, seed: UInt64) async throws {
-        let server = world.server
-        let operations = Op.allCases.filter { server || ![.hideFeed, .revealFeed, .hideEpisode, .revealEpisode, .heldRemoval, .reAdd, .releaseHeld].contains($0) }
-        // The mandatory prefix: every operation once, in order, before the random steps.
-        for (number, op) in (operations + (0..<steps).map { _ in world.random.pick(operations)! }).enumerated() {
-            try await world.step(op)
-            try await world.patch()
-            try await world.check("seed \(seed) step \(number) \(op.rawValue)")
-            if !world.problems.isEmpty { break }
-            // Now and then the screen opens again (navigation, a resize): it must equal the patched model, which it replaces.
-            if number % 97 == 96 { try await world.open(); world.note("reopen") }
-        }
-    }
-
     /// L: power-user libraries (restored Android libraries of 54,000 and 100,000 episodes), two seeds of 120 steps each,
-    /// every step compared with a fresh read. `NTP_SCALE=1`, release.
+    /// every step compared with a fresh read, the other screens' models included. `NTP_SCALE=1`, release.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["NTP_SCALE"] == "1"), arguments: [(54_000, 120), (100_000, 500)])
     func powerUserSequencesStayEqualToAFreshRead(episodes: Int, feeds: Int) async throws {
         let world = try await LibraryScreenBudgetTests.world(episodes: episodes, feeds: feeds)
         for seed in [UInt64(7), 8] {
             world.random = Random(state: seed)
-            try await Self.drive(world, steps: 120, seed: seed)
+            let models = OtherScreenModels(seed: seed)
+            world.observers = [models]
+            models.opened(world)
+            _ = try await LibraryScreenOtherScreensTests.drive(world, alphabet: .world, steps: 120, seed: seed)
         }
         #expect(world.problems.isEmpty, "\(world.problems.joined(separator: "\n"))")
         print("Equivalence \(episodes) episodes: coverage \(world.coverage.sorted { $0.key < $1.key })")
         await world.close()
     }
 
-    @Test(arguments: Array(UInt64(1)...12))
+    // The short set compares the lists only; the other screens' models watch these sequences in the full set and at
+    // scale (the other screens' own sequences watch them in every set).
+    @Test(arguments: TestSeeds.pick(Array(UInt64(1)...12), short: [1, 2]))
     func standaloneSequencesStayEqualToAFreshRead(seed: UInt64) async throws {
-        let world = try await Self.run(server: false, seed: seed, feeds: 12, episodesPerFeed: 165, steps: 300)
-        #expect(world.problems.isEmpty, "\(world.problems.joined(separator: "\n"))")
-        for label in ["patch feed reset", "patch queue", "list insert", "list remove", "list move"] {
-            #expect(world.coverage[label, default: 0] > 0, "coverage: \(label)")
-        }
+        let (world, models) = try await LibraryScreenOtherScreensTests.run(server: false, alphabet: .world, seed: seed, feeds: 12,
+                                                                           episodesPerFeed: 165, steps: 300, observed: !TestSeeds.short)
+        LibraryScreenOtherScreensTests.expectEqualAndCovered(world, models, alphabet: .world)
         await world.close()
     }
 
-    @Test(arguments: Array(UInt64(101)...104))
+    @Test(arguments: TestSeeds.pick(Array(UInt64(101)...104), short: [101]))
     func serverSequencesWithStagingStayEqualToAFreshRead(seed: UInt64) async throws {
-        let world = try await Self.run(server: true, seed: seed, feeds: 10, episodesPerFeed: 120, steps: 300)
-        #expect(world.problems.isEmpty, "\(world.problems.joined(separator: "\n"))")
-        for label in ["hideFeed", "revealFeed", "hideEpisode", "revealEpisode", "heldRemoval", "reAdd", "releaseHeld", "patch feed reset"] {
-            #expect(world.coverage[label, default: 0] > 0, "coverage: \(label)")
-        }
+        let (world, models) = try await LibraryScreenOtherScreensTests.run(server: true, alphabet: .world, seed: seed, feeds: 10,
+                                                                           episodesPerFeed: 120, steps: 300, observed: !TestSeeds.short)
+        LibraryScreenOtherScreensTests.expectEqualAndCovered(world, models, alphabet: .world)
         await world.close()
     }
 }

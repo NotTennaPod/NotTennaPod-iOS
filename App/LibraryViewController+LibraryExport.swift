@@ -26,7 +26,7 @@ extension LibraryViewController {
         guard let identity = exportTarget ?? library.identityAtOpen?.identity else { throw LibraryExportError.libraryNotFound }
         let app = UIApplication.shared.delegate as? AppDelegate
         let root = app?.libraryDirectory
-        let vault = feedAuthentication?.credentialStore ?? KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds")
+        let vault = feedAuthentication?.credentialStore ?? KeychainSynchronizationCredentials.feeds
         return { [weak app] in
             // The open library as the graph holds it once the gate is held, never as it was when the export began.
             let source = try await LibraryExport.collect(identity: identity, root: root ?? FileManager.default.temporaryDirectory,
@@ -70,7 +70,7 @@ extension LibraryViewController {
     /// The two libraries of the export choice, when a server library is the active one.
     private func exportChoice() -> (server: String, serverSummary: String, own: String)? {
         guard let app = UIApplication.shared.delegate as? AppDelegate, let root = app.libraryDirectory,
-              case .server(let id)? = app.libraryLocation?.reference, app.libraryLocation?.converted == nil,
+              let location = app.libraryLocation, location.syncsWithServer, case .server(let id) = location.reference,
               let registry = try? LibraryRegistryFile(root: root).read(), let entry = registry.library(id), entry.state == .active,
               let server = library?.identityAtOpen?.identity else { return nil }
         let own = registry.standaloneIdentity

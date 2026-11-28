@@ -202,7 +202,10 @@ import Foundation
 
     private func schedule(_ operation: Operation, deadline: ContinuousClock.Instant) {
         let id = operation.receipt.operationID, clock = clock
-        let timer = downloads.deleteAfterMark(model: operation.model, wait: { try await clock.sleep(deadline) }) { [weak self] _, _ in
+        // The captured target is never nil when the timer can delete: `perform` refuses an episode with media and no valid
+        // target, and one without media is never deleted after its mark.
+        let timer = downloads.deleteAfterMark(model: operation.model, target: operation.target,
+                                              wait: { try await clock.sleep(deadline) }) { [weak self] _ in
             guard let self, active, let current = operations[id], current === operation, current.phase == .waiting else {
                 throw CancellationError()
             }
@@ -218,6 +221,7 @@ import Foundation
                 guard active else { throw CancellationError() }
                 finish(current, result: result == .deleted ? .deleted : .stale)
                 if result == .stale { throw CancellationError() }
+                return .deleted
             } catch is CancellationError where current.phase == .finished || !active {
                 throw CancellationError()
             } catch {

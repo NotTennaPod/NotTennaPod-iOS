@@ -29,8 +29,6 @@ import Foundation
     /// The screen is shown again: what changed meanwhile is read once.
     public func activate() { schedule() }
 
-    public func stop() { pending = false; running?.cancel(); timer?.cancel(); running = nil; timer = nil }
-
     private func schedule() {
         guard pending, running == nil, timer == nil, isActive() else { return }
         if let last {

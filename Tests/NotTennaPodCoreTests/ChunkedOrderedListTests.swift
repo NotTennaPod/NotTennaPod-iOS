@@ -2,20 +2,24 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-/// The chunked ordered storage against a plain sorted `Array` over 100,000 random operations at three chunk capacities,
-/// and the bound that makes it worth having: an insert or removal at the front of a 100,000-member list moves at most one
-/// chunk, not the whole list.
+/// The chunked ordered storage against a plain sorted `Array` over random operations at three chunk capacities (100,000
+/// in the full set, 20,000 in the short one) and through a merge, and the bound that makes it worth having: an insert or
+/// removal at the front of a 100,000-member list moves at most one chunk, not the whole list.
 @Suite struct ChunkedOrderedListTests {
     struct Item: Equatable { let key: Int; let id: Int }
     static func precedes(_ a: Item, _ b: Item) -> Bool { a.key != b.key ? a.key < b.key : a.id < b.id }
 
-    @Test(arguments: [4, 16, 256])
-    func randomOperationsMatchASortedArray(capacity: Int) {
+    /// The full set runs 100,000 operations at each capacity, the short set 20,000 of the same sequence. Both split chunks at
+    /// every capacity; at capacity 16 removals also merge small chunks with a neighbour, at capacity 4 they empty chunks (a
+    /// merge needs a non-empty chunk below a quarter of the capacity, which capacity 4 cannot have), and at capacity 256 the
+    /// growing list reaches no merge, which `aSmallChunkMergesWithItsNeighbour` makes.
+    @Test(arguments: TestSeeds.pick([(4, 100_000), (16, 100_000), (256, 100_000)], short: [(4, 20_000), (16, 20_000), (256, 20_000)]))
+    func randomOperationsMatchASortedArray(capacity: Int, steps: Int) {
         var random = LargeAndroidLibrary.Random(state: 0xC4_0000 + UInt64(capacity))
         var reference: [Item] = []
         var list = ChunkedOrderedList<Item>(sorted: [], capacity: capacity, by: Self.precedes)
         var nextID = 0
-        for step in 0..<100_000 {
+        for step in 0..<steps {
             switch random.int(0...9) {
             case 0...4:
                 // Keys collide often: ties are broken by ID.
@@ -51,6 +55,30 @@ import Testing
             if list.count != reference.count { Issue.record("count at step \(step)"); return }
         }
         #expect(list.all == reference)
+        #expect(list.chunkSizes.allSatisfy { $0 >= 1 && $0 <= capacity })
+        let metrics = list.metrics
+        print("ChunkedOrderedList capacity \(capacity), \(steps) operations: \(metrics.splits) splits, \(metrics.merges) merges, \(metrics.chunksEmptied) emptied, \(reference.count) members")
+        #expect(metrics.splits > 0, "splits at capacity \(capacity)")
+        if capacity == 16 { #expect(metrics.merges > 0, "merges at capacity 16") }
+        if capacity == 4 { #expect(metrics.chunksEmptied > 0, "emptied chunks at capacity 4") }
+    }
+
+    /// A chunk that falls below a quarter of its capacity joins a neighbour it fits in: removals from the first of four half
+    /// full chunks, checked against the sorted array after each, merge it with the second once, and nothing else.
+    @Test(arguments: [16, 256])
+    func aSmallChunkMergesWithItsNeighbour(capacity: Int) {
+        var reference = (0..<(capacity * 2)).map { Item(key: $0, id: $0) }
+        var list = ChunkedOrderedList<Item>(sorted: reference, capacity: capacity, by: Self.precedes)
+        #expect(list.chunkSizes == Array(repeating: capacity / 2, count: 4))
+        list.metrics = .init()
+        for _ in 0..<(capacity / 2 - capacity / 4 + 1) {
+            #expect(list.remove(reference[0]) == 0)
+            reference.removeFirst()
+            #expect(list.all == reference)
+        }
+        #expect(list.metrics.merges == 1 && list.metrics.chunksEmptied == 0 && list.metrics.splits == 0, "\(list.metrics)")
+        #expect(list.chunkSizes == [capacity / 4 - 1 + capacity / 2, capacity / 2, capacity / 2])
+        #expect(list.element(at: 0) == reference[0] && list.rank(of: reference.last!) == reference.count - 1)
     }
 
     /// A newest-episode insert and a front removal at 10k, 54k and 100k members move at most one chunk (256) of elements

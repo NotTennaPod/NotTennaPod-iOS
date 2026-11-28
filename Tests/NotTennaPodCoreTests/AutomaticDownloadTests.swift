@@ -12,6 +12,13 @@ struct AutomaticDownloadTests {
         item.userState.isDownloaded = downloaded
         return item
     }
+    /// What a pass selects from, as the store reads it (`automaticDownloadLibrary`): the feeds' headers, each episode
+    /// through its derived keys, and the queue in order.
+    private func library(_ feeds: [LibraryFeed], queue: [LibraryEpisode] = []) -> AutomaticDownloadPolicy.Library {
+        .init(feeds: feeds.map { var header = $0; header.episodes = []; return header },
+              episodes: feeds.flatMap { feed in feed.episodes.map { AutomaticDownloadPolicy.Item(EpisodeListKeys(episode: $0, feedID: feed.id, hidden: false)) } },
+              queue: queue.map(\.id))
+    }
     private func feed(_ id: Int64, episodes: [LibraryEpisode], state: FeedSubscriptionState = .subscribed) -> LibraryFeed {
         var feed = LibraryFeed(id: id, source: "https://example.org/\(id)", metadata: .init(format: .rss), episodes: episodes)
         feed.subscriptionState = state; return feed
@@ -23,11 +30,11 @@ struct AutomaticDownloadTests {
         let url = try #require(Bundle.module.url(forResource: "automatic-download", withExtension: "json", subdirectory: "Fixtures"))
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
         #expect(fixture.filters.count == 624 && fixture.capacities.count == 94)
+        // The app's filter, as a pass calls it (`AutomaticDownloadPolicy.candidates`): the title and the media's duration.
         for row in fixture.filters {
-            var item = episode(1); item.details.title = row.title
-            if let duration = row.duration { item.details.media?.durationMilliseconds = duration } else { item.details.media = nil }
-            let actual = AutomaticDownloadFilter(include: row.include, exclude: row.exclude, minimumDurationSeconds: row.minimum)
-                .includes(item, locale: Locale(identifier: row.locale))
+            let actual = AutomaticDownloadFilter.Matcher(.init(include: row.include, exclude: row.exclude, minimumDurationSeconds: row.minimum),
+                                                          locale: Locale(identifier: row.locale))
+                .includes(title: row.title, durationMilliseconds: row.duration)
             #expect(actual == row.expected, "\(row.include) / \(row.exclude) / \(row.title) / \(row.minimum) / \(row.locale)")
         }
         var prevented = 0
@@ -42,6 +49,14 @@ struct AutomaticDownloadTests {
         }
         #expect(prevented == 42)
     }
+    /// Android lowercases the title and each term in the device's locale (`FeedFilter.java:73, 78, 84`,
+    /// `toLowerCase(Locale.getDefault())`); in Turkish the capital I is a dotless ı. The executed rows above hold no
+    /// title where that decides a match, so this case does: "ırmak" is in "IRMAK" in Turkish, not in English.
+    @Test func theTitleIsLowercasedInTheDevicesLocale() {
+        let filter = AutomaticDownloadFilter(include: "ırmak")
+        #expect(AutomaticDownloadFilter.Matcher(filter, locale: Locale(identifier: "tr-TR")).includes(title: "IRMAK BOYU", durationMilliseconds: 60_000))
+        #expect(!AutomaticDownloadFilter.Matcher(filter, locale: Locale(identifier: "en-US")).includes(title: "IRMAK BOYU", durationMilliseconds: 60_000))
+    }
     @Test func candidatesUseSubscribedNewestFirstThenUniqueQueueAndQueueBypassesFeedFilter() {
         var a = feed(1, episodes: [episode(1), episode(5), episode(3)])
         a.autoDownload = .enabled; a.automaticDownloadFilter = .init(include: "5")
@@ -49,13 +64,13 @@ struct AutomaticDownloadTests {
         var c = feed(3, episodes: [episode(4)]); c.autoDownload = .disabled
         var prefs = AutomaticDownloadPreferences(); prefs.queue = true
         let queue = [a.episodes[0], b.episodes[0], a.episodes[1], c.episodes[0], a.episodes[0]]
-        #expect(AutomaticDownloadPolicy.candidates(feeds: [a,b,c], queue: queue, preferences: prefs).map(\.id) == [5,1,2,4])
+        #expect(AutomaticDownloadPolicy.candidates(library([a,b,c], queue: queue), preferences: prefs).map(\.id) == [5,1,2,4])
         prefs.queue = false
-        #expect(AutomaticDownloadPolicy.candidates(feeds: [a,b,c], queue: queue, preferences: prefs).map(\.id) == [5])
+        #expect(AutomaticDownloadPolicy.candidates(library([a,b,c], queue: queue), preferences: prefs).map(\.id) == [5])
         a.autoDownload = .global
-        #expect(AutomaticDownloadPolicy.candidates(feeds: [a], queue: [], preferences: prefs).isEmpty)
+        #expect(AutomaticDownloadPolicy.candidates(library([a]), preferences: prefs).isEmpty)
         prefs.global = true
-        #expect(AutomaticDownloadPolicy.candidates(feeds: [a], queue: [], preferences: prefs).map(\.id) == [5])
+        #expect(AutomaticDownloadPolicy.candidates(library([a]), preferences: prefs).map(\.id) == [5])
     }
     @Test func candidatesExcludeDisabledDownloadedMissingMediaAndLocalEpisodesAfterQueueMerge() {
         var items = (1...5).map { episode(Int64($0)) }
@@ -63,7 +78,7 @@ struct AutomaticDownloadTests {
         let remote = feed(1, episodes: Array(items.prefix(4)))
         var local = feed(2, episodes: [items[4]]); local.source = "antennapod_local:folder"
         var prefs = AutomaticDownloadPreferences(); prefs.global = true; prefs.queue = true
-        #expect(AutomaticDownloadPolicy.candidates(feeds: [remote, local], queue: items, preferences: prefs).map(\.id) == [4])
+        #expect(AutomaticDownloadPolicy.candidates(library([remote, local], queue: items), preferences: prefs).map(\.id) == [4])
     }
     @Test func networkPowerAndDefaultsPreserveSeparateAutomaticAdmission() {
         let defaults = AutomaticDownloadPreferences()
@@ -71,19 +86,19 @@ struct AutomaticDownloadTests {
         for charging in [false,true] { for battery in [false,true] { for mobile in [false,true] {
             var prefs = defaults; prefs.onBattery = battery
             for (connection, network) in [(AutomaticDownloadPolicy.Connection.unavailable,false),(.wifi(metered:true),false),
-                (.wifi(metered:false),true),(.ethernet,true),(.other(restricted:true),mobile),(.other(restricted:false),true)] {
+                (.wifi(metered:false),true),(.ethernet(restricted: false),true),(.ethernet(restricted: true),false),(.other(restricted:true),mobile),(.other(restricted:false),true)] {
                 #expect(AutomaticDownloadPolicy.permitted(connection: connection, allowMobile: mobile, charging: charging, preferences: prefs) == (network && (charging || battery)))
             }
         } } }
         let meteredWifi = DownloadNetworkMonitor.nativeState(status: .satisfied, isExpensive: true, usesCellular: false, usesWiFi: true)
         #expect(meteredWifi.automaticDownloadConnection == .wifi(metered: true))
         let wired = DownloadNetworkMonitor.nativeState(status: .satisfied, isExpensive: true, usesCellular: false, usesEthernet: true)
-        #expect(wired.automaticDownloadConnection == .ethernet)
+        #expect(wired.automaticDownloadConnection == .ethernet(restricted: false))
     }
 
-    /// Low Data Mode is Android's metered network: Low Data Wi-Fi is metered Wi-Fi, which automatic download never uses,
-    /// whatever the mobile option (NetworkUtils.isAutoDownloadAllowed); on mobile data the mobile option decides, as
-    /// always, and Ethernet is allowed, as on Android.
+    /// Low Data Mode is Android's metered network on every interface: Low Data Wi-Fi is metered Wi-Fi, which automatic
+    /// download never uses, whatever the mobile option (NetworkUtils.isAutoDownloadAllowed); Low Data Ethernet likewise
+    /// (Android admits Ethernet, and has no Low Data Mode); on mobile data the mobile option decides, as always.
     @Test func lowDataModeIsAndroidsMeteredNetworkForAutomaticDownload() {
         let wifi = DownloadNetworkMonitor.nativeState(status: .satisfied, isExpensive: false, usesCellular: false, usesWiFi: true,
                                                       isConstrained: true)
@@ -97,8 +112,8 @@ struct AutomaticDownloadTests {
                                                        preferences: .init()), "Low Data Wi-Fi, mobile option \(allowMobile)")
             #expect(AutomaticDownloadPolicy.permitted(connection: cellular.automaticDownloadConnection, allowMobile: allowMobile, charging: true,
                                                       preferences: .init()) == allowMobile)
-            #expect(AutomaticDownloadPolicy.permitted(connection: wired.automaticDownloadConnection, allowMobile: allowMobile, charging: true,
-                                                      preferences: .init()))
+            #expect(!AutomaticDownloadPolicy.permitted(connection: wired.automaticDownloadConnection, allowMobile: allowMobile, charging: true,
+                                                       preferences: .init()), "Low Data Ethernet, mobile option \(allowMobile)")
         }
         let ordinaryWiFi = DownloadNetworkMonitor.nativeState(status: .satisfied, isExpensive: false, usesCellular: false, usesWiFi: true)
         #expect(AutomaticDownloadPolicy.permitted(connection: ordinaryWiFi.automaticDownloadConnection, allowMobile: false, charging: true,
@@ -113,7 +128,7 @@ struct AutomaticDownloadTests {
         items[4].userState.lastPlayedHistoryMilliseconds = nil
         items[5].userState.lastPlayedHistoryMilliseconds = 96_400_000 // exactly one hour, excluded
         let subscribed = feed(1, episodes: items), archived = feed(2, episodes: [episode(9, downloaded: true)], state: .archived)
-        func ids(_ policy: Int) -> [Int64] { AutomaticDownloadPolicy.cleanupCandidates(feeds: [subscribed,archived], queuedIDs: [3], policy: policy, now: now).map(\.id) }
+        func ids(_ policy: Int) -> [Int64] { AutomaticDownloadPolicy.cleanupCandidates(library([subscribed,archived]), queuedIDs: [3], policy: policy, now: now).map(\.id) }
         #expect(ids(-2).isEmpty)
         #expect(ids(-3) == [1,3,4,5,6])
         #expect(ids(-1) == [1,4,5,6])
@@ -171,7 +186,7 @@ struct AutomaticDownloadTests {
             try await blocked.run()
             #expect(cleanupCalls == 0 && downloadCalls == 0)
             let admitted = AutomaticDownloadCoordinator(store: store, preferences: { selected },
-                environment: { .init(connection: .ethernet, allowMobile: false, charging: false) },
+                environment: { .init(connection: .ethernet(restricted: false), allowMobile: false, charging: false) },
                 cleanup: { _ in cleanupCalls += 1 }, download: { _ in downloadCalls += 1 })
             try await admitted.run()
             #expect(cleanupCalls == 1 && downloadCalls == 0) // Callback did not remove the file/state.
@@ -187,14 +202,14 @@ struct AutomaticDownloadTests {
             let selected = prefs
             var calls = 0
             let coordinator = AutomaticDownloadCoordinator(store: store, preferences: { selected },
-                environment: { .init(connection: .ethernet, allowMobile: false, charging: true) },
+                environment: { .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true) },
                 cleanup: { _ in calls += 1 }, download: { _ in calls += 1 })
             try await coordinator.run()
             #expect(calls == 0 && prefs.cleanup == -2 && !prefs.global && !prefs.queue)
             var enabled = prefs; enabled.global = true
             let all = enabled
             let selecting = AutomaticDownloadCoordinator(store: store, preferences: { all },
-                environment: { .init(connection: .ethernet, allowMobile: false, charging: true) },
+                environment: { .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true) },
                 cleanup: { _ in calls += 1 }, download: { _ in calls += 1 })
             try await selecting.run()
             #expect(calls == 0, "cache size 0 leaves no room; still nothing to clean with cleanup never")
@@ -209,7 +224,7 @@ struct AutomaticDownloadTests {
             let coordinator = AutomaticDownloadCoordinator(store: store, preferences: { .init() }, environment: {
                 admissions += 1
                 if admissions == 1 { await withCheckedContinuation { continuation = $0 } }
-                return .init(connection: .ethernet, allowMobile: false, charging: true)
+                return .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true)
             }, cleanup: { _ in Issue.record("No cleanup expected") }, download: { downloaded.append($0) })
             let first = Task { try await coordinator.run() }
             while continuation == nil { await Task.yield() }
@@ -305,7 +320,7 @@ struct AutomaticDownloadTests {
             let owner = AutomaticDownloadCoordinator(store: store, preferences: { .init() }, environment: {
                 calls += 1
                 await withCheckedContinuation { gate = $0 }
-                return .init(connection: .ethernet, allowMobile: false, charging: true)
+                return .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true)
             }, cleanup: { _ in Issue.record("Unexpected cleanup") }, download: { selected.append($0) })
             // Durable acceptance does not require a running execution lease.
             try await owner.request()
@@ -335,7 +350,7 @@ struct AutomaticDownloadTests {
             var passes = 0
             let owner = AutomaticDownloadCoordinator(store: store, preferences: { selected }, environment: {
                 passes += 1
-                return .init(connection: .ethernet, allowMobile: false, charging: true)
+                return .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true)
             }, cleanup: { _ in Issue.record("Unexpected cleanup") }, download: { id in
                 calls.append(id)
                 _ = try await store.requestDownload(episodeID: id, directory: root, automatic: true)
@@ -364,7 +379,7 @@ struct AutomaticDownloadTests {
             _ = try await insert(store)
             var fail = true, calls = 0
             let owner = AutomaticDownloadCoordinator(store: store, preferences: { .init() },
-                environment: { .init(connection: .ethernet, allowMobile: false, charging: true) },
+                environment: { .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true) },
                 cleanup: { _ in Issue.record("Unexpected cleanup") }, download: { id in
                     calls += 1
                     if calls == 2 && fail { throw FeedLibraryError.invalidMutation }
@@ -400,7 +415,7 @@ struct AutomaticDownloadTests {
                     await withCheckedContinuation { gate = $0 }
                     throw FeedLibraryError.invalidMutation
                 }
-                return .init(connection: .ethernet, allowMobile: false, charging: true)
+                return .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true)
             }, cleanup: { _ in Issue.record("Unexpected cleanup") }, download: { _ in downloads += 1 })
             try await owner.request(); owner.resume()
             while gate == nil { await Task.yield() }
@@ -423,7 +438,7 @@ struct AutomaticDownloadTests {
             let owner = AutomaticDownloadCoordinator(store: store, preferences: { .init() }, environment: {
                 passes += 1
                 if passes == 1 { await withCheckedContinuation { gate = $0 } }
-                return .init(connection: .ethernet, allowMobile: false, charging: true)
+                return .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true)
             }, cleanup: { _ in Issue.record("Unexpected cleanup") }, download: { _ in downloads += 1 })
             try await owner.request(); owner.resume()
             while gate == nil { await Task.yield() }
@@ -447,7 +462,7 @@ struct AutomaticDownloadTests {
             let network = Network()
             var downloads = 0
             let owner = AutomaticDownloadCoordinator(store: store, preferences: { .init() }, environment: {
-                .init(connection: network.connected ? .ethernet : .unavailable, allowMobile: false, charging: true)
+                .init(connection: network.connected ? .ethernet(restricted: false) : .unavailable, allowMobile: false, charging: true)
             }, cleanup: { _ in Issue.record("Unexpected cleanup") }, download: { _ in downloads += 1 })
             try await owner.request(); owner.resume()
             while owner.state == .running { await Task.yield() }

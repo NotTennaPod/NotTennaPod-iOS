@@ -121,7 +121,6 @@ import Testing
     @MainActor @Test(arguments: files)
     func nativeFactoryPlaysProcessedTailAndRecoversAfterSeek(path: String) async throws {
         let factory = try PCMRecoveryFactory(nativeSourceURL: fixture(path), makeTransport: { NativeSampleBufferTransport(muted: true) })
-        #expect(factory.providesSourceDuration)
         for start: Int64 in [7000, 7500] {
             let session = try await factory.make(positionMilliseconds: start, parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))
             defer { session.close() }

@@ -10,16 +10,17 @@ public final class NextcloudAuthenticationFlow {
     public var onChange: (@MainActor () -> Void)?
 
     private let accounts: SynchronizationAccounts
+    private let text: SynchronizationAuthenticationText
     private let openBrowser: @MainActor (URL) async -> Bool
     private let sleep: @Sendable (Duration) async throws -> Void
     private var operation: Task<Void, Never>?
     private var operationID: UUID?
     private var cancelled = false
 
-    public init(accounts: SynchronizationAccounts,
+    public init(accounts: SynchronizationAccounts, text: SynchronizationAuthenticationText,
                 openBrowser: @escaping @MainActor (URL) async -> Bool,
                 sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
-        self.accounts = accounts; self.openBrowser = openBrowser; self.sleep = sleep
+        self.accounts = accounts; self.text = text; self.openBrowser = openBrowser; self.sleep = sleep
     }
 
     public func start(host: String) async {
@@ -76,7 +77,11 @@ public final class NextcloudAuthenticationFlow {
         let id = UUID(); operationID = id
         let task = Task { @MainActor in
             do { try await body() }
-            catch { if !self.cancelled { self.error = Self.message(for: error) } }
+            catch {
+                if !self.cancelled {
+                    self.error = SynchronizationErrorMessage.text(for: error, backend: .nextcloud, host: host, context: .login) ?? self.text.failed
+                }
+            }
             if !self.cancelled {
                 self.pendingSession = nil; self.busy = false; self.onChange?()
             }
@@ -84,27 +89,5 @@ public final class NextcloudAuthenticationFlow {
         operation = task
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         if operationID == id { operation = nil; operationID = nil }
-    }
-
-    private static func message(for error: any Error) -> String {
-        // Provider and transport errors can echo tokens/passwords. Display only
-        // recognized codes and local text; the view adds the source's advice.
-        if error is CancellationError { return "Synchronization failed" }
-        if let error = error as? NextcloudAuthenticationError {
-            switch error {
-            case .timedOut: return URLError(.timedOut).localizedDescription
-            case .browserUnavailable: return URLError(.unsupportedURL).localizedDescription
-            }
-        }
-        if let error = error as? SynchronizationError {
-            switch error {
-            case .invalidHost: return URLError(.badURL).localizedDescription
-            case .invalidResponse: return URLError(.cannotParseResponse).localizedDescription
-            case .httpStatus(let status): return "Return code \(status)"
-            default: break
-            }
-        }
-        if let error = error as? URLError { return URLError(error.code).localizedDescription }
-        return URLError(.unknown).localizedDescription
     }
 }

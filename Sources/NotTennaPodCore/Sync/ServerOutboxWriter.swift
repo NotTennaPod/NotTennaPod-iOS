@@ -46,20 +46,25 @@ struct ServerOverlay: Sendable {
 final class ServerOutboxWriter {
     let database: LibrarySQLite
     let context: ServerLibraryContext
-    private let failAfter: Int?
-    private let boundOverride: Int?
     private(set) var writes = 0
+#if NTP_TEST_SEAMS
+    /// Test builds: the recorder fails right after its Nth write (`FeedLibraryStore.recorderFailureInjection`), and a test's
+    /// bound replaces the advertised one (`FeedLibraryStore.outboxWriter`).
+    var failAfter: Int?
+    var boundOverride: Int?
+    private(set) lazy var factBound: Int = boundOverride ?? (try? Self.storedFactBound(database)) ?? ServerBounds().factBound
+#else
     /// The largest fact this library numbers (PROTOCOL §6.13): the framed bound the server advertised, at most 8 MiB. A fact
     /// over it is never numbered (`factTooLarge`), so nothing the server can never accept blocks the outbox.
-    private(set) lazy var factBound: Int = boundOverride ?? (try? Self.storedFactBound(database)) ?? ServerBounds().factBound
+    private(set) lazy var factBound: Int = (try? Self.storedFactBound(database)) ?? ServerBounds().factBound
+#endif
 #if DEBUG
     /// The outbox entries this writer added, for the hub bridge once their transaction commits.
     private(set) var exported: [ServerDebugHooks.Export] = []
 #endif
 
-    /// `factBound`: a test's bound in place of the advertised one.
-    init(database: LibrarySQLite, context: ServerLibraryContext, failAfter: Int?, factBound: Int? = nil) {
-        self.database = database; self.context = context; self.failAfter = failAfter; boundOverride = factBound
+    init(database: LibrarySQLite, context: ServerLibraryContext) {
+        self.database = database; self.context = context
     }
 
     /// The fact bound of the bounds the server last advertised (`ntp_library.bounds`).
@@ -94,7 +99,9 @@ final class ServerOutboxWriter {
     func execute(_ sql: String, _ values: [LibrarySQLValue] = []) throws {
         try database.execute(sql, values)
         writes += 1
+#if NTP_TEST_SEAMS
         if let failAfter, writes >= failAfter { throw ServerRecordingError.injectedFailure }
+#endif
     }
 
     /// The next knowledge-clock value, written with the counters (PROTOCOL §6.8 coverage).
@@ -237,7 +244,7 @@ final class ServerOutboxWriter {
 
     /// The registration of `authorID`'s chain when a draft on it was too large to number: the chain waits from there.
     func blockedChain(_ authorID: String) throws -> String? {
-        try database.rows("SELECT d.registration_op FROM ntp_drafts d JOIN ntp_authors a ON a.registration_op = d.registration_op WHERE a.author_id = ? AND d.state = 'refused_too_large' LIMIT 1",
+        try database.rows("SELECT r.registration_op FROM ntp_refused r JOIN ntp_authors a ON a.registration_op = r.registration_op WHERE a.author_id = ? AND r.kind = 'draft' LIMIT 1",
                           [.text(authorID)]).first?.first?.text
     }
 

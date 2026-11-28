@@ -73,6 +73,52 @@ import Testing
         }
     }
 
+    /// A seek inside loaded AAC (ADTS and MP4) decodes from the packet its roll distance names, so what is heard
+    /// right after the seek is what continuous playback plays at that point: the first AAC frame (about 21 ms) has its
+    /// full level (no fade-in from the missing overlap of the previous packet), and the next frame continues it.
+    /// Measured against the same producer and decoder playing from the start; residual power at most 1% (-20 dB) of the
+    /// reference in each window.
+    @Test(arguments: ["tone.aac", "tone.m4a"])
+    func aSeekInsideLoadedAACSoundsAsContinuousPlaybackDoesFromItsFirstFrame(name: String) async throws {
+        let data = try Data(contentsOf: fixture(name))
+        let timeline = try await NativeAudioSourceTimeline.read(input: Input(data), format: kind(name))
+        let continuous: [Int16], rate: Int, channels: Int
+        do {
+            let producer = NativeAudioPacketProducer(input: Input(data), timeline: timeline, format: kind(name))
+            defer { producer.stop() }
+            let decoder = try await NativeBufferedAudioDecoder.open(producer: producer, ownsProducer: false, start: .zero)
+            #expect(decoder.startFrame == 0)
+            continuous = try await collect(decoder); rate = decoder.sampleRate; channels = decoder.channels
+            await decoder.cancel()
+        }
+        let producer = NativeAudioPacketProducer(input: Input(data), timeline: timeline, format: kind(name))
+        defer { producer.stop() }
+        try await wait { producer.snapshot().exited }
+        try producer.sourceFailure.check()
+        let frame = 1024
+        for target in [Int64(rate * 3 / 2 + 300), Int64(rate * 4 + 17), Int64(rate * 6 + 1000)] {
+            let time = CMTime(value: target, timescale: Int32(rate))
+            let microseconds = CMTimeConvertScale(time, timescale: 1_000_000, method: .roundTowardZero).value
+            try #require(producer.seek(to: microseconds), "\(name): seek to loaded target \(target) was refused")
+            let decoder = try await NativeBufferedAudioDecoder.open(producer: producer, ownsProducer: false, start: time)
+            let heard = try await collect(decoder)
+            await decoder.cancel()
+            let start = Int(decoder.startFrame) * channels
+            for (window, label) in [(0, "first frame"), (frame, "next frame")] {
+                let range = (window * channels)..<((window + frame) * channels)
+                try #require(heard.count >= range.upperBound && continuous.count >= start + range.upperBound)
+                var residual = 0.0, energy = 0.0
+                for index in range {
+                    let reference = Double(continuous[start + index]), value = Double(heard[index])
+                    residual += (value - reference) * (value - reference); energy += reference * reference
+                }
+                try #require(energy > 0, "\(name): the reference is silent at \(decoder.startFrame)")
+                #expect(residual <= energy * 0.01,
+                    "\(name) seek to \(target): the \(label) after it differs from continuous playback (residual \(residual / energy) of the reference)")
+            }
+        }
+    }
+
     private final class Input: MediaByteInput {
         let bytes: Data
         private let stopped = Mutex(false)

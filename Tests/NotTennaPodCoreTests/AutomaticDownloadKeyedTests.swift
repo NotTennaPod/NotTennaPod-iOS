@@ -125,8 +125,8 @@ struct AutomaticDownloadKeyedTests {
         #expect(compared == 200 * 2 * 4)
     }
 
-    /// A pass after a queue change reads no whole library and decodes only the episodes it cleans; the same pass before
-    /// the derived keys are complete reads the library as before.
+    /// A pass after a queue change, on a library whose derived keys are complete, reads no whole library and decodes only
+    /// the episodes it cleans. (Before the keys are complete: `DerivedFillReadersTests`.)
     @Test func aPassReadsKeysAndDecodesOnlyWhatItCleans() async throws {
         try await Self.withStore { store in
             var items: [ParsedEpisode] = []

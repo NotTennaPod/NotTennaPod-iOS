@@ -438,7 +438,7 @@ struct PlayerWidgetViewTests {
         var preferred = PlaybackIntervalPreferences(); preferred.rewindSeconds = 20; preferred.forwardSeconds = 45
         try intervals.update(preferred)
         try await PCPlaybackFixture.withFixture { f in
-            PlayerWidgetIntentRouter.bind(playback: { f.player }, intervals: { intervals.value })
+            installAppRouter(playback: { f.player }, intervals: { intervals.value })
             _ = try await f.store.enqueue([1, 2, 3])
             try await f.player.select(episodeID: 1); f.engine.ready(); try await f.player.awaitPendingOperations()
             _ = try await PlayerWidgetPlayPauseIntent(play: true).perform()
@@ -752,7 +752,7 @@ struct PlayerWidgetViewTests {
             let runtime = PlayerWidgetRuntime(playback: launched, library: f.store, store: widgetStore,
                 timeDisplay: { time.value }, reload: { reloads.append(($0, $1)) })
             runtime.start(); defer { runtime.stop() }
-            PlayerWidgetIntentRouter.bind(playback: { launched }, intervals: { .init() }, widget: { runtime })
+            installAppRouter(playback: { launched }, intervals: { .init() }, widget: { runtime })
             try await wait("restored episode written") { widgetStore.read()?.episodeID == 2 }
             reloads.removeAll()
             _ = try await PlayerWidgetPlayPauseIntent().perform()
@@ -814,18 +814,19 @@ struct PlayerWidgetViewTests {
             let runtime = PlayerWidgetRuntime(playback: f.player, library: f.store, store: widgetStore,
                 timeDisplay: { time.value }, reload: { reloads.append(($0, $1)) })
             runtime.start(); defer { runtime.stop() }
-            PlayerWidgetIntentRouter.bind(playback: { f.player }, intervals: { .init() }, widget: { runtime })
+            installAppRouter(playback: { f.player }, intervals: { .init() }, widget: { runtime })
             try await f.player.select(episodeID: 1); f.engine.ready(); try await f.player.awaitPendingOperations()
             f.engine.position(50_000); try await f.player.awaitPendingOperations()
             try await wait("playing written") { widgetStore.read()?.positionRate == 1 }
 
             // Rewind while the seek is still under way when the command itself is done.
             reloads.removeAll()
-            try await runtime.runWidgetCommand {
+            let settle = try await runtime.applyWidgetCommand {
                 _ = try await PlayerWidgetPlayback.perform(.rewind, playback: f.player, intervals: .init())
                 f.engine.state(.playing, buffering: true)
                 Task { @MainActor in f.engine.state(.playing, buffering: false) }
             }
+            await settle()
             let rewound = try #require(widgetStore.read())
             #expect(rewound.isPlaying && rewound.positionRate == 1, "\(rewound)")
             #expect(abs(Int(rewound.positionMilliseconds) - 40_000) < 1_000, "\(rewound)")
@@ -844,6 +845,19 @@ struct PlayerWidgetViewTests {
             try await wait("playing written and the widget reloaded") {
                 widgetStore.read()?.isPlaying == true && reloads.contains { $0.widget && $0.control }
             }
+        }
+    }
+
+    /// Installs the app's wiring of the widget's and the control's commands (`AppDelegate.makeLibraryStartup`): the
+    /// commands on `playback`, applied through a started library's ordered dispatcher. The startup is kept by the router.
+    private func installAppRouter(playback: @escaping @MainActor () -> PlaybackCoordinator?,
+                                  intervals: @escaping @MainActor () -> PlaybackIntervalPreferences,
+                                  widget: @escaping @MainActor () -> PlayerWidgetRuntime? = { nil }) {
+        let startup = LibraryStartup(.init(build: {}, retire: {}, discard: {}, protectedDataAvailable: { true }, resolved: { _, _ in }))
+        startup.start()
+        let commands = PlayerWidgetIntentRouter.bound(playback: playback, intervals: intervals, widget: widget)
+        PlayerWidgetIntentRouter.perform = AppDelegate.orderedWidgetRouter(startup: startup, lifetime: AppDelegate.pendingWidgetCommandLifetime) {
+            commands
         }
     }
 }

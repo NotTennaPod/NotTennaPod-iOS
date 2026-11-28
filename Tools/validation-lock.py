@@ -16,11 +16,11 @@ import sys
 import signal
 import stat
 import secrets
-import threading
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "Tools"))
+from process_groups import group_members, wait_until_gone  # noqa: E402
 
 
 def managed_processes(folder: Path):
@@ -52,9 +52,7 @@ def finish_command(process: subprocess.Popen, timeout: float = 30, managed: Path
             pass
 
     def members():
-        listing = subprocess.run(["ps", "-axo", "pid=,pgid=,stat="], capture_output=True, text=True, check=True)
-        return [int(parts[0]) for line in listing.stdout.splitlines()
-                if len(parts := line.split()) == 3 and int(parts[1]) == process.pid and not parts[2].startswith("Z")]
+        return group_members(process.pid)
 
     process.poll()
     remaining = members()
@@ -72,20 +70,12 @@ def finish_command(process: subprocess.Popen, timeout: float = 30, managed: Path
         # A Foundation-launched Hub shares this group. Give its signal handler time to cancel
         # detached children and retain terminal evidence before supervisor escalation.
         cancel(signal.SIGTERM)
-        deadline = time.monotonic() + timeout
-        condition = threading.Event()
-        while remaining and time.monotonic() < deadline:
-            condition.wait(0.02)
-            remaining = members()
+        remaining = wait_until_gone(members, timeout)
         if remaining:
             if process.pid in remaining:
                 raise RuntimeError("validation command group leader was reused; replacement was not signalled")
             cancel(signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        condition = threading.Event()
-        while remaining and time.monotonic() < deadline:
-            condition.wait(0.02)
-            remaining = members()
+        remaining = wait_until_gone(members, 10)
     if remaining:
         raise RuntimeError(f"validation command group did not exit: {remaining}")
     process.wait(timeout=10)
@@ -173,12 +163,6 @@ def fixture_leases(index: Path, inherited_managed: str | None = None) -> tuple[l
     for state in sorted(states):
         registry = Path(state) / "users.d"
         registrations = len(list(registry.iterdir())) if registry.is_dir() else 0
-        legacy_users = Path(state) / "users"
-        if legacy_users.exists():
-            try:
-                registrations += int(legacy_users.read_text())
-            except ValueError:
-                active.append(f"{state} (test lease ownership unresolved)")
         if registrations:
             active.append(f"{state} ({registrations} unreleased test lease(s))")
         for pid_file in Path(state).glob("*.pid"):

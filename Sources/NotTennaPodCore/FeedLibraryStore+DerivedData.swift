@@ -2,79 +2,28 @@ import Foundation
 import Synchronization
 
 /// Whether a library's derived list keys and counts (schema 21) are complete. A library migrated with episodes is
-/// filled in background batches after its graph starts; until then every consumer of derived data either waits here or
-/// reads the canonical tables, and defers rather than acknowledging durable work on a partial table. Playback and the
-/// shell never wait.
-public final class DerivedReadiness: Sendable {
-    private struct State: ~Copyable {
-        var ready: Bool
-        var closed = false
-        var failure: String?
-        var waiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
-    }
-    private let state: Mutex<State>
+/// filled in background batches after its graph starts; until then every reader of derived keys also derives the keys
+/// of the episodes the fill has not reached from their records, in the same statement (`LibrarySchema21.keys`), so no
+/// reader waits for it. Playback and the shell never read it.
+final class DerivedReadiness: Sendable {
+    private let ready: Mutex<Bool>
 
-    init(ready: Bool) { state = Mutex(State(ready: ready)) }
+    init(ready: Bool) { self.ready = Mutex(ready) }
 
-    public var isReady: Bool { state.withLock { $0.ready } }
+    var isReady: Bool { ready.withLock { $0 } }
 
-    /// Why the last fill step failed, while the fill retries it (nil once a step succeeds). Waiters keep waiting: no
-    /// consumer reads derived data or acknowledges durable work on it meanwhile.
-    public var failure: String? { state.withLock { $0.failure } }
-
-    func recordFailure(_ error: (any Error)?) { state.withLock { $0.failure = error.map { String(describing: $0) } } }
-
-    /// Returns once the derived data is complete; throws `FeedLibraryError.closed` when the library closes first, and
-    /// `CancellationError` when the waiting task is cancelled.
-    public func wait() async throws {
-        let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                let outcome: Result<Void, any Error>? = state.withLock { state in
-                    if state.ready { return .success(()) }
-                    if state.closed { return .failure(FeedLibraryError.closed) }
-                    if Task.isCancelled { return .failure(CancellationError()) }
-                    state.waiters[id] = continuation
-                    return nil
-                }
-                if let outcome { continuation.resume(with: outcome) }
-            }
-        } onCancel: {
-            state.withLock { $0.waiters.removeValue(forKey: id) }?.resume(throwing: CancellationError())
-        }
-    }
-
-    func markReady() {
-        let waiters = state.withLock { state in
-            state.ready = true
-            defer { state.waiters = [:] }
-            return Array(state.waiters.values)
-        }
-        for waiter in waiters { waiter.resume() }
-    }
-
-    func close() {
-        let waiters = state.withLock { state in
-            state.closed = true
-            defer { state.waiters = [:] }
-            return Array(state.waiters.values)
-        }
-        for waiter in waiters { waiter.resume(throwing: FeedLibraryError.closed) }
-    }
+    func markReady() { ready.withLock { $0 = true } }
 }
 
 extension FeedLibraryStore {
     /// The derived keys and counts are complete (no fill pending).
     public nonisolated var derivedReady: Bool { derived.isReady }
 
-    /// Returns once the derived keys and counts are complete (at once when they are).
-    public nonisolated func waitForDerivedData() async throws { try await derived.wait() }
-
     /// Fills the derived keys and counts in short background steps (`LibrarySchema21.fillBatch`: at most `batch` episodes,
     /// about 25 ms of work each), each its own write transaction, letting every other store call run between them.
     /// Resumes where an earlier fill stopped; returns at once when there is nothing to fill. A failed step is reported to
-    /// `onFailure` and in `derived.failure`, then retried after `retryDelay` (doubling up to a minute) until it succeeds;
-    /// readiness waits for that. Ends when the store closes (`FeedLibraryError.closed`) or the task is cancelled.
+    /// `onFailure`, then retried after `retryDelay` (doubling up to a minute) until it succeeds; the library stays not
+    /// ready meanwhile. Ends when the store closes (`FeedLibraryError.closed`) or the task is cancelled.
     public nonisolated func fillDerivedData(batch: Int = 1_000, retryDelay: Duration = .seconds(1),
                                             onFailure: (@Sendable (any Error) -> Void)? = nil) async throws {
         var delay = retryDelay
@@ -84,14 +33,12 @@ extension FeedLibraryStore {
                     try Task.checkCancellation()
                     await Task.yield()
                 }
-                derived.recordFailure(nil)
                 return
             } catch FeedLibraryError.closed {
                 throw FeedLibraryError.closed
             } catch let error as CancellationError {
                 throw error
             } catch {
-                derived.recordFailure(error)
                 onFailure?(error)
                 try await Task.sleep(for: delay)
                 delay = min(delay * 2, .seconds(60))
@@ -104,7 +51,6 @@ extension FeedLibraryStore {
         guard !readOnly else { throw FeedLibraryError.invalidMutation }
         if derived.isReady { return true }
         let complete = try LibrarySchema21.fillBatch(database, batch: batch)
-        derived.recordFailure(nil)
         if complete { derived.markReady() }
         return complete
     }

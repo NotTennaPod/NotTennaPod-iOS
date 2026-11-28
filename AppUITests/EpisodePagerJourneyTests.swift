@@ -46,7 +46,7 @@ import XCTest
     /// The toolbar icon and the overflow as a person reads them (top to bottom), then closed with an outside tap.
     private func expectMenu(_ id: Int, overflow expected: [String]? = nil, file: StaticString = #filePath, line: UInt = #line) {
         let menu = menus[String(id)] ?? [:]
-        XCTAssertEqual(app.buttons["episodeWebsite"].waitForExistence(timeout: menu["toolbar_icons"]?.isEmpty == false ? 5 : 1),
+        XCTAssertEqual(app.buttons["episodeWebsite"].waitUntilExists(timeout: menu["toolbar_icons"]?.isEmpty == false ? 5 : 1),
                        menu["toolbar_icons"]?.isEmpty == false, "toolbar icon of \(id)", file: file, line: line)
         app.buttons["episodeMore"].tapWhenSettled()
         let panel = app.scrollViews["episodeMenuPanel"]
@@ -116,7 +116,7 @@ import XCTest
         open("NewEpisodesFragment", title: "Inbox")
         expectRows(ids((journey["after_relaunch"] as? [String: Any])?["inbox"]), absent: [304], "Inbox after relaunch")
         open("EpisodesFragment", title: "Episodes")
-        XCTAssertTrue(app.buttons["episode-304"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["episode-304"].waitUntilExists(timeout: 10))
         app.buttons["episode-304"].tapWhenSettled()
         expectTitle("Page four")
         expectMenu(304, overflow: after?["overflow"])

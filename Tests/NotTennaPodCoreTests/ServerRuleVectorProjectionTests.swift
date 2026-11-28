@@ -105,11 +105,21 @@ import Testing
 /// its manifest fails the check, even when every ordinary vector matches. Run in an isolated copy whose ordinary
 /// vectors the script itself copies from the server checkout, so only the rule vector can differ.
 @Suite struct ContractVectorScriptTests {
+    /// `Tools/checkouts.sh server`: `NTP_SERVER_CHECKOUT`, or the sibling of the outermost checkout.
     static var serverCheckout: URL {
-        if let path = ProcessInfo.processInfo.environment["NTP_SERVER_CHECKOUT"], !path.isEmpty { return URL(fileURLWithPath: path) }
-        let root = ContractVectorTests.root.path
-        let top = root.range(of: "/.work/").map { String(root[..<$0.lowerBound]) } ?? root
-        return URL(fileURLWithPath: top).deletingLastPathComponent().appendingPathComponent("NotTennaPod-Server")
+        get throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [ContractVectorTests.root.appendingPathComponent("Tools/checkouts.sh").path, "server"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            try #require(process.terminationStatus == 0 && !path.isEmpty, "Tools/checkouts.sh server")
+            return URL(fileURLWithPath: path)
+        }
     }
 
     /// Runs the script in `root` with `arguments`; returns its exit status and output.
@@ -129,7 +139,7 @@ import Testing
     }
 
     @Test func aCorruptRuleVectorFailsTheCheck() throws {
-        let server = Self.serverCheckout
+        let server = try Self.serverCheckout
         try #require(FileManager.default.fileExists(atPath: server.appendingPathComponent(".git").path), "the server checkout at \(server.path)")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("vector-check-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

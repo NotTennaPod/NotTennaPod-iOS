@@ -143,6 +143,8 @@ final class HTTPCodecByteInput: MediaByteLeaseSource {
         private var initialResponseAccepted = false
         private var coverage = HTTPMediaByteCoverage()
         private var rangeReads = false
+        /// The server answered a range request with the whole body: every request starts from the beginning.
+        private var rangesIgnored = false
         private var decoderRangeSeeksAllowed = false
         private var indexedReads = false
         private var rangeValidation = HTTPMediaRangeValidation.unvalidated
@@ -276,6 +278,14 @@ final class HTTPCodecByteInput: MediaByteLeaseSource {
             // A verified source index authorizes a new byte origin. Preserve the
             // same bounded read-ahead window; do not download the skipped prefix.
             indexedReads = true; rangeReads = true; requestedThrough = offset
+            // Bytes already here need no request: the transfers keep bringing what follows them.
+            if coverage.availableEnd(at: offset) > offset { condition.broadcast(); return }
+            // From a server that sends the whole body for a range, a new request would start from the beginning
+            // again (Media3 reads up to the position, `skipFully`): a seek ahead of a transfer reads on in it.
+            if rangesIgnored, memoryCapacity != nil,
+               transfers.values.contains(where: { offset >= $0.cursor && ($0.end ?? length).map({ offset < $0 }) ?? true }) {
+                condition.broadcast(); return
+            }
             if !transfers.isEmpty { completed = false }
             for transfer in transfers.values { transfer.task.cancel() }
             transfers.removeAll(); rangeTaskID = nil; resumeOffset = nil
@@ -597,6 +607,7 @@ final class HTTPCodecByteInput: MediaByteLeaseSource {
                         }
                         transfer.cursor = 0
                         transfer.end = length
+                        rangesIgnored = true
                     }
                 }
             } catch { completionHandler(.cancel); fail(error); return }

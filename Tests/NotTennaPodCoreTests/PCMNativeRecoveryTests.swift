@@ -73,7 +73,7 @@ import Testing
         let factory = PCMPlaybackFactory(cacheDirectory: root.appendingPathComponent("cache"), maximumOutputFrames: 65536,
             makeTransport: { let output = Transport(); outputs.append(output); return output })
         let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), resolveFactory: { _, selected in
-            try await factory.make(.remote(selected, proxy: proxy, credentials: credentials))
+            try await factory.selected(selected, proxy: proxy, credentials: credentials)
         }, positionTicker: PCMPlaybackEngineTests.Ticker(), now: { 5000 })
         let player = PlaybackCoordinator(store: store, engine: engine, preferences: { _ in
             var result = PlaybackPreferences(); result.end.smartMarkAsPlayedSeconds = 0; return result

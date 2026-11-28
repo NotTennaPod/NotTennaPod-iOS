@@ -19,12 +19,15 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         /// Paced delivery: the body is written `pace` bytes at a time, each write after the previous one was taken and
         /// a millisecond's pause, so the client receives it in small pieces rather than in socket-buffer-sized ones.
         var pace: Int? = nil
+        /// The pause after each paced write, so a test can model a slower network than loopback.
+        var paceIntervalMilliseconds = 1
     }
 
     private let listener: NWListener
     private let queue = DispatchQueue(label: "AntennaPodTests.Loopback")
     private let recorded = Mutex<[Request]>([])
     private let sentResponses = Mutex(0)
+    private let pacedBodyBytes = Mutex(0)
     private let held = Mutex<[String: [NWConnection]]>([:])
     var heldRequestPaths: Set<String> { held.withLock { Set($0.keys) } }
 
@@ -34,7 +37,9 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         guard !connections.isEmpty else { throw URLError(.cannotConnectToHost) }
         for connection in connections { send(response, to: connection) }
     }
-    private let connections = Mutex<[NWConnection]>([])
+    /// nil once stopped: a connection the listener hands over while or after `stop()` runs is closed, not served, so
+    /// a request racing the stop fails as a stopped server's would instead of waiting unanswered.
+    private let connections = Mutex<[NWConnection]?>([])
     private let byPath = Mutex<[String: NWConnection]>([:])
 
     /// Continue the response on the connection that carried the latest request for `path`
@@ -49,15 +54,19 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         }
     }
     private let handler: @Sendable (Request) -> Response?
-    private let onClientDisconnect: (@Sendable () -> Void)?
+    /// Called when the client closes the connection that carried a request, with that request.
+    private let onClientDisconnect: (@Sendable (Request) -> Void)?
 
     var requests: [Request] { recorded.withLock { $0 } }
     /// Fixture synchronization: request receipt precedes sending its response.
     var sentResponseCount: Int { sentResponses.withLock { $0 } }
+    /// Body bytes of paced responses the connections have taken so far: what the client could have received, at most
+    /// the socket buffers more than it read.
+    var pacedBodyBytesSent: Int { pacedBodyBytes.withLock { $0 } }
 
     var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/feed")! }
 
-    private init(onClientDisconnect: (@Sendable () -> Void)?, handler: @escaping @Sendable (Request) -> Response?) throws {
+    private init(onClientDisconnect: (@Sendable (Request) -> Void)?, handler: @escaping @Sendable (Request) -> Response?) throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
@@ -65,11 +74,20 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         self.onClientDisconnect = onClientDisconnect
     }
 
-    static func start(onClientDisconnect: (@Sendable () -> Void)? = nil, handler: @escaping @Sendable (Request) -> Response?) async throws -> LoopbackHTTPServer {
-        let server = try LoopbackHTTPServer(onClientDisconnect: onClientDisconnect, handler: handler)
+    static func start(onClientDisconnect: (@Sendable () -> Void)? = nil, onRequestDisconnect: (@Sendable (Request) -> Void)? = nil,
+                      handler: @escaping @Sendable (Request) -> Response?) async throws -> LoopbackHTTPServer {
+        var disconnect: (@Sendable (Request) -> Void)?
+        if onClientDisconnect != nil || onRequestDisconnect != nil {
+            disconnect = { @Sendable (request: Request) in
+                onClientDisconnect?()
+                onRequestDisconnect?(request)
+            }
+        }
+        let server = try LoopbackHTTPServer(onClientDisconnect: disconnect, handler: handler)
         server.listener.newConnectionHandler = { [weak server] connection in
-            guard let server else { connection.cancel(); return }
-            server.connections.withLock { $0.append(connection) }
+            guard let server, server.connections.withLock({ list in list?.append(connection); return list != nil }) else {
+                connection.cancel(); return
+            }
             connection.start(queue: server.queue)
             server.read(connection, accumulated: Data())
         }
@@ -97,14 +115,14 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     func stop() {
         listener.cancel()
         held.withLock { $0.removeAll() }
-        let active = connections.withLock { let active = $0; $0 = []; return active }
+        let active = connections.withLock { let active = $0 ?? []; $0 = nil; return active }
         for connection in active { connection.cancel() }
     }
 
     /// Continue a held response. Select its connection explicitly when a test also
     /// opens range requests; existing single-connection tests retain their assertion.
     func appendResponseBody(_ data: Data, toConnectionAt index: Int? = nil, isFinal: Bool = false) async throws {
-        let active = connections.withLock { $0 }
+        let active = connections.withLock { $0 ?? [] }
         let connection: NWConnection
         if let index {
             guard active.indices.contains(index) else { throw URLError(.cannotConnectToHost) }
@@ -149,7 +167,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                                   body: Data(buffer[end.upperBound..<(end.upperBound + length)]))
             recorded.withLock { $0.append(request) }
             byPath.withLock { $0[request.path] = connection }
-            if onClientDisconnect != nil { observeDisconnect(connection) }
+            if onClientDisconnect != nil { observeDisconnect(connection, request: request) }
             guard let response = handler(request) else {
                 held.withLock { $0[request.path, default: []].append(connection) }; return
             }
@@ -165,7 +183,8 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         for (key, value) in response.headers { output += "\(key): \(value)\r\n" }
         output += "\r\n"
         if let pace = response.pace, pace > 0 {
-            sendPaced(Data(output.utf8), body: response.body, pace: pace, keepOpen: response.keepConnectionOpen, to: connection)
+            sendPaced(Data(output.utf8), body: response.body, pace: pace, interval: response.paceIntervalMilliseconds,
+                keepOpen: response.keepConnectionOpen, to: connection)
             return
         }
         let declared = response.headers.first { $0.key.lowercased() == "content-length" }.flatMap { Int($0.value) }
@@ -190,13 +209,13 @@ final class LoopbackHTTPServer: @unchecked Sendable {
             else { self?.sentResponses.withLock { $0 += 1 } }
         })
     }
-    private func sendPaced(_ head: Data, body: Data, pace: Int, keepOpen: Bool, to connection: NWConnection) {
+    private func sendPaced(_ head: Data, body: Data, pace: Int, interval: Int, keepOpen: Bool, to connection: NWConnection) {
         connection.send(content: head, contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
             if error != nil { connection.cancel(); return }
-            self?.sendPiece(body, from: body.startIndex, pace: pace, keepOpen: keepOpen, to: connection)
+            self?.sendPiece(body, from: body.startIndex, pace: pace, interval: interval, keepOpen: keepOpen, to: connection)
         })
     }
-    private func sendPiece(_ body: Data, from index: Data.Index, pace: Int, keepOpen: Bool, to connection: NWConnection) {
+    private func sendPiece(_ body: Data, from index: Data.Index, pace: Int, interval: Int, keepOpen: Bool, to connection: NWConnection) {
         guard index < body.endIndex else {
             sentResponses.withLock { $0 += 1 }
             if !keepOpen { connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent) }
@@ -206,14 +225,17 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         connection.send(content: body[index..<end], contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
             // A client that left ends the response.
             guard error == nil, let self else { connection.cancel(); return }
-            self.queue.asyncAfter(deadline: .now() + .milliseconds(1)) { self.sendPiece(body, from: end, pace: pace, keepOpen: keepOpen, to: connection) }
+            self.pacedBodyBytes.withLock { $0 += end - index }
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(interval)) {
+                self.sendPiece(body, from: end, pace: pace, interval: interval, keepOpen: keepOpen, to: connection)
+            }
         })
     }
-    private func observeDisconnect(_ connection: NWConnection) {
+    private func observeDisconnect(_ connection: NWConnection, request: Request) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, complete, error in
             guard let self else { return }
-            if complete || error != nil { onClientDisconnect?() }
-            else { observeDisconnect(connection) }
+            if complete || error != nil { onClientDisconnect?(request) }
+            else { observeDisconnect(connection, request: request) }
         }
     }
 }

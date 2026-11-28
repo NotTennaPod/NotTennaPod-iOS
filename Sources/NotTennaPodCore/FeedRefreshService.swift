@@ -26,10 +26,10 @@ public struct FeedRefreshService: Sendable {
         // The header is all a fetch needs: no episode of the feed is read before the merge.
         guard let feed = try await store.refreshHeader(id: feedID) else { throw FeedLibraryError.missingFeed(feedID) }
         let pageURL = nextPage ? feed.metadata.nextPageURL : nil
-        // A server library parses with the parity parse.
+        // A server library's fetch: the server's budgets and the record-level parse (every library has one parse).
         let request = FeedFetchRequest(source: pageURL ?? feed.source, validator: feed.validator,
                                        credentials: credentials, force: force || feed.lastUpdateFailed,
-                                       parity: await store.isServerLibrary && !feed.source.isLocalFeedSource)
+                                       parity: store.isServerLibrary && !feed.source.isLocalFeedSource)
         let fetched: FeedFetchResult
         let diagnostic = Mutex<String?>(nil)
         do { fetched = try await fetcher.fetch(request, failureDiagnostic: { message in diagnostic.withLock { $0 = message } }) }
@@ -45,7 +45,7 @@ public struct FeedRefreshService: Sendable {
             // Unchanged: this device's attempt is noted for its details only; observations waiting for this feed are
             // recorded now (PROTOCOL §9.4).
             try await store.recordUnchangedRefresh(feedID: feedID, date: clock())
-            if await store.isServerLibrary { try? await FeedLibraryStore.drainObservations(store, feedID: feedID, catalog: nil, items: [:]) }
+            if store.isServerLibrary { try? await FeedLibraryStore.drainObservations(store, feedID: feedID, catalog: nil, items: [:]) }
             return .unchanged
         case .updated(var result):
             var settings = options
@@ -58,7 +58,7 @@ public struct FeedRefreshService: Sendable {
             let refreshed = try await store.applyRefresh(result, feedID: feedID, options: settings, manualRequestID: manualRequestID)
             // An unchanged refresh observed nothing new: observations waiting for this feed are recorded as after a 304.
             if refreshed.itemsUnchanged {
-                if await store.isServerLibrary { try? await FeedLibraryStore.drainObservations(store, feedID: feedID, catalog: nil, items: [:]) }
+                if store.isServerLibrary { try? await FeedLibraryStore.drainObservations(store, feedID: feedID, catalog: nil, items: [:]) }
                 return .updated(refreshed)
             }
             // A server library's large batch: its other observations in bounded transactions (PROTOCOL §9.4). The refresh

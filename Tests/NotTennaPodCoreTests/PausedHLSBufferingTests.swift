@@ -27,7 +27,10 @@ import Synchronization
         defer { server.stop() }
         let url = server.url.deletingLastPathComponent().appendingPathComponent("index.m3u8")
         let episode = LibraryEpisode(id:1,details:.init(identifier:"hls-held",title:"Held HLS",media:.init(url:url.absoluteString,size:0)))
-        let engine = AVPlayerPlaybackEngine(muted:true)
+        let root = URL.temporaryDirectory.appendingPathComponent("paused-hls-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        // The app's routing: identification finds the playlist, AVPlayer plays it on its own address.
+        let engine = HLSRouteTests.appEngine(root: root)
         defer { engine.unload() }
         var events: [PlaybackEngineReading] = [], failures: [String] = []
         engine.onEvent = { event in
@@ -47,16 +50,16 @@ import Synchronization
         }
         let pause = UUID(); engine.pause(commandID:pause)
         try await wait { server.heldRequestPaths.contains("/part03.ts") }
-        print("Held HLS diagnostic",String(describing:engine.reading),"time",String(describing:engine.nativePlayer?.currentTime().seconds),"bufferEmpty",String(describing:engine.nativePlayer?.currentItem?.isPlaybackBufferEmpty))
+        print("Held HLS diagnostic",String(describing:engine.reading),"time",String(describing:engine.avPlayer?.nativePlayer?.currentTime().seconds),"bufferEmpty",String(describing:engine.avPlayer?.nativePlayer?.currentItem?.isPlaybackBufferEmpty))
         #expect(engine.reading?.buffering == true)
         #expect(events.last?.buffering == true)
         #expect(engine.reading?.sample.status == .paused)
         #expect(engine.reading?.commandID == pause)
         released.withLock { $0 = true }
         try server.respond(toPath:"/part03.ts",with:.init(headers:["Content-Type":"video/mp2t"],body:try #require(contents["part03.ts"])))
-        try await wait { engine.reading?.buffering == false && abs((engine.nativePlayer?.currentTime().seconds ?? 0)-6.5)<0.05 }
+        try await wait { engine.reading?.buffering == false && abs((engine.avPlayer?.nativePlayer?.currentTime().seconds ?? 0)-6.5)<0.05 }
         #expect(engine.reading?.sample.status == .paused)
-        #expect(engine.nativePlayer?.rate == 0)
+        #expect(engine.avPlayer?.nativePlayer?.rate == 0)
         #expect(events.last?.buffering == false)
         #expect(failures.isEmpty)
         print("HLS completed requests",server.requests.map(\.path))

@@ -96,7 +96,8 @@ struct PlaybackVolumeTapTests {
             return .init(headers: ["Content-Type": "audio/mpeg"], body: data)
         }
         defer { server.stop() }
-        let engine = AVPlayerPlaybackEngine(muted: true, credentials: { _ in login })
+        // A playlist: the native-playlist entry the app's routing selects for it (`HLSRouteTests`).
+        let engine = AVPlayerPlaybackEngine(muted: true, credentials: { _ in login }, remote: mode == "playlist" ? .nativePlaylist : .progressive)
         engine.measureVolumeForTesting = true
         defer { engine.unload() }
         var failures: [String] = []

@@ -68,17 +68,6 @@ struct ListInboxActionViewTests {
         while parent != nil && !(parent is EpisodeRowView) { parent = parent?.superview }
         return try #require(parent as? EpisodeRowView)
     }
-    private actor ActionGate {
-        var entered = false
-        private var released = false
-        private var continuation: CheckedContinuation<Void, Never>?
-        func wait() async {
-            entered = true
-            if released { return }
-            await withCheckedContinuation { continuation = $0 }
-        }
-        func release() { released = true; continuation?.resume(); continuation = nil }
-    }
 
     private func silentWave() -> Data {
         // A complete 120-second, 8 kHz mono PCM file without artwork chunks.
@@ -166,15 +155,18 @@ struct ListInboxActionViewTests {
                     field.text = "Inbox"; field.sendActions(for: .editingChanged); _ = field.delegate?.textFieldShouldReturn?(field)
                     try await wait { (find("episode-\(feed.episodes[0].id)", in: controller.view) as UIButton?) != nil }
                 }
-                try await body(controller, store, feed, selectedPlayback, engine, root)
+                // The screen's work ends before the window goes, on success and on every throw (`ViewTestLibrary.settle`).
+                try await ViewTestLibrary.settling(controller) { try await body(controller, store, feed, selectedPlayback, engine, root) }
             }
-            try await selectedPlayback.stop(); await downloads.stop(); try await store.close()
-        } catch { try? await selectedPlayback.stop(); await downloads.stop(); try? await store.close(); throw error }
+            try await selectedPlayback.stop(); await downloads.stop(); await ViewTestLibrary.close(store)
+        } catch { try? await selectedPlayback.stop(); await downloads.stop(); await ViewTestLibrary.close(store); throw error }
     }
 
     @Test(arguments: Route.allCases)
     func contextRoutesPersistWithoutFeedbackResetOrSync(route: Route) async throws {
         try await fixture(route: route) { controller, store, feed, _, _, root in
+            // The cleanup after the mark waits on this gate instead of its two seconds (released below, then awaited).
+            let gate = ViewTestGate(); controller.episodeActionDeletionWait = { await gate.wait() }
             let id = feed.episodes[0].id, before = try #require(try await store.episode(id: feed.episodes[0].id))
             let effects = try await store.pendingEffects(), queue = try await store.queue().map(\.id)
             let panel = try await menu(controller, id: id)
@@ -191,7 +183,9 @@ struct ListInboxActionViewTests {
             #expect(controller.presentedViewController == nil)
             let reopened = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
             #expect(try await reopened.episode(id: id) == expected); try await reopened.close()
-            try await Task.sleep(for: .milliseconds(2200))
+            // Its cleanup was scheduled with the mark; once it has run (its wait over), nothing was deleted.
+            try await wait { controller.lastEpisodeActionDeletion != nil }
+            await gate.release(); await controller.lastEpisodeActionDeletion?.value
             #expect(try await store.episode(id: id) == expected)
             #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("episode-\(id).wav").path))
         }
@@ -202,6 +196,12 @@ struct ListInboxActionViewTests {
         var capturedDownloads: DownloadCoordinator?
         try await fixture(local: scenario == "localDisabled", autoDelete: true,
             position: scenario == "early" ? 89_999 : 90_000, duration: scenario == "zeroDuration" ? 0 : 120_000, onDownloads: { capturedDownloads = $0 }) { controller, store, feed, playback, engine, root in
+            // The scenarios that delete nothing wait on this gate instead of the cleanup's two seconds; the deleting ones
+            // (eligible, otherSelected) keep the real wait, which they observe end in a deletion.
+            let gate = ViewTestGate()
+            if ["early", "zeroDuration", "localDisabled", "mutationFailure", "deletionFailure"].contains(scenario) {
+                controller.episodeActionDeletionWait = { await gate.wait() }
+            }
             let id = feed.episodes[0].id, other = feed.episodes[3].id
             let before = try #require(try await store.episode(id: id)), file = root.appendingPathComponent("episode-\(id).wav")
             let connection = try LibrarySQLite(url: root.appendingPathComponent("library.sqlite"))
@@ -213,7 +213,9 @@ struct ListInboxActionViewTests {
             if scenario == "mutationFailure" {
                 try await wait { controller.presentedViewController is UIAlertController }
                 #expect(try await store.episode(id: id) == before)
-                try await Task.sleep(for: .milliseconds(2200))
+                // The failed mark scheduled no cleanup (its error shown is the action's end).
+                let entered = await gate.entered
+                #expect(controller.lastEpisodeActionDeletion == nil && !entered)
                 #expect(FileManager.default.fileExists(atPath: file.path)); return
             }
             try await wait { try await store.episode(id: id)?.userState.playState == .unplayed }
@@ -256,7 +258,9 @@ struct ListInboxActionViewTests {
                 #expect(!result.userState.isDownloaded && result.userState.localFileURL == nil && result.userState.isFavorite)
                 if scenario == "otherSelected" { #expect(playback.episode?.id == other && playback.phase == .playing) }
             } else {
-                try await Task.sleep(for: .milliseconds(2300))
+                // The cleanup's wait is over (the gate released) and it has run: it deleted nothing.
+                try await wait { controller.lastEpisodeActionDeletion != nil }
+                await gate.release(); await controller.lastEpisodeActionDeletion?.value
                 var expected = before; expected.userState.playState = .unplayed
                 #expect(try await store.episode(id: id) == expected)
                 #expect(FileManager.default.fileExists(atPath: file.path))
@@ -268,6 +272,8 @@ struct ListInboxActionViewTests {
     @Test(arguments: [Route.inbox, .all, .feed, .downloads])
     func bulkOnlyChangesNewMembersAndNeverSchedulesCleanup(route: Route) async throws {
         try await fixture(route: route, autoDelete: true) { controller, store, feed, _, _, root in
+            // Any cleanup would wait on this gate; none may ever start.
+            let gate = ViewTestGate(); controller.episodeActionDeletionWait = { await gate.wait() }
             let before = try #require(try await store.feed(id: feed.id)), effects = try await store.pendingEffects()
             let ids = before.episodes.map(\.id)
             try tap("multiSelect", in: try await menu(controller, id: ids[0]))
@@ -287,7 +293,9 @@ struct ListInboxActionViewTests {
             #expect(snackbar.accessibilityLabel == "2 episodes removed from inbox.")
             #expect(controller.lastEpisodeActionDeletion == nil)
             #expect(!controller.feedSelection.active)
-            try await Task.sleep(for: .milliseconds(2300))
+            await controller.settleLibraryChanges()
+            let entered = await gate.entered
+            #expect(!entered && controller.lastEpisodeActionDeletion == nil, "no cleanup was ever scheduled")
             #expect(try await store.feed(id: feed.id) == expected)
             for id in ids { #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("episode-\(id).wav").path)) }
             let reopened = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
@@ -441,16 +449,18 @@ struct ListInboxActionViewTests {
                 host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
                 controller.view.frame = host.view.bounds
                 defer { controller.dismiss(animated: false); controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
-                await controller.openNotification(.feed(feed.id)); controller.view.layoutIfNeeded()
-                try tap("removeInbox", in: try await menu(controller, id: episode.id))
-                try await wait { try await store.episode(id: episode.id)?.userState.playState == .unplayed }
-                #expect(FileManager.default.fileExists(atPath: file.path))
-                try await wait { !FileManager.default.fileExists(atPath: file.path) }
-                try await wait { try await store.feed(id: feed.id)?.episodes.isEmpty == true }
-                #expect(controller.presentedViewController == nil)
+                try await ViewTestLibrary.settling(controller) {
+                    await controller.openNotification(.feed(feed.id)); controller.view.layoutIfNeeded()
+                    try tap("removeInbox", in: try await menu(controller, id: episode.id))
+                    try await wait { try await store.episode(id: episode.id)?.userState.playState == .unplayed }
+                    #expect(FileManager.default.fileExists(atPath: file.path))
+                    try await wait { !FileManager.default.fileExists(atPath: file.path) }
+                    try await wait { try await store.feed(id: feed.id)?.episodes.isEmpty == true }
+                    #expect(controller.presentedViewController == nil)
+                }
             }
-            try await playback.stop(); await downloads.stop(); try await store.close()
-        } catch { try? await playback.stop(); await downloads.stop(); try? await store.close(); throw error }
+            try await playback.stop(); await downloads.stop(); await ViewTestLibrary.close(store)
+        } catch { try? await playback.stop(); await downloads.stop(); await ViewTestLibrary.close(store); throw error }
     }
     @Test(arguments: [0, 1, 2, 3, 4, 5])
     func capturedContextUsesRealPositionEventsAndRefreshLifetime(_ scenario: Int) async throws {
@@ -458,8 +468,7 @@ struct ListInboxActionViewTests {
         let final: [Int32] = [90_000, 89_999, 90_000, 0, 0, 90_000]
         let deletes = [true, false, true, false, true, false]
         try await fixture(route: .all, autoDelete: true, position: initial[scenario], playbackConsumer: true) { controller, store, feed, playback, engine, root in
-            let id = feed.episodes[0].id, gate = ActionGate()
-            defer { Task { await gate.release() } }
+            let id = feed.episodes[0].id, gate = ViewTestGate()
             controller.episodeActionDeletionWait = { await gate.wait() }
             try await playback.select(episodeID: id); engine.ready(); try await playback.awaitPendingOperations()
             // Queue completion does not drain the controller's buffered events.
@@ -478,7 +487,9 @@ struct ListInboxActionViewTests {
             #expect(try row(id, in: controller).actionModel === captured)
             #expect(captured.snapshot().episode.userState.playState == .unplayed)
             if scenario >= 4 {
-                try await store.updateEpisode(id: id) { $0.userState.positionMilliseconds = final[scenario] }
+                // A refresh that builds the row again: it changes more than the playback. (A commit of the position alone is
+                // a playback save, which the row's own model shows in place, as it shows the player's position events.)
+                try await store.updateEpisode(id: id) { $0.userState.positionMilliseconds = final[scenario]; $0.details.title = "Refreshed title" }
                 await controller.reloadLibrary()?.value
                 let replacement = try #require(try row(id, in: controller).actionModel)
                 #expect(replacement !== captured)
@@ -502,8 +513,7 @@ struct ListInboxActionViewTests {
     @Test(arguments: Route.allCases)
     func ownCommitUpdatesVisibleRouteAndPreservesOtherEpisodeData(route: Route) async throws {
         try await fixture(route: route) { controller, store, feed, _, _, _ in
-            let id = feed.episodes[0].id, gate = ActionGate()
-            defer { Task { await gate.release() } }
+            let id = feed.episodes[0].id, gate = ViewTestGate()
             controller.episodeActionDeletionWait = { await gate.wait() }
             let before = try #require(try await store.episode(id: id))
             let other = try await store.episode(id: feed.episodes[1].id)
@@ -528,8 +538,7 @@ struct ListInboxActionViewTests {
     @Test(arguments: [false, true])
     func pendingCommitPreservesRefreshedDataAndFailureCannotSchedule(fails: Bool) async throws {
         try await fixture(route: .all) { controller, store, feed, _, _, root in
-            let id = feed.episodes[0].id, commit = ActionGate(), timer = ActionGate()
-            defer { Task { await commit.release(); await timer.release() } }
+            let id = feed.episodes[0].id, commit = ViewTestGate(), timer = ViewTestGate()
             controller.beforeEpisodeActionCommit = { await commit.wait() }
             controller.episodeActionDeletionWait = { await timer.wait() }
             let old = try #require(try row(id, in: controller).actionModel)
@@ -569,8 +578,7 @@ struct ListInboxActionViewTests {
 
     @Test func searchRedrawAndRefreshKeepResultsActionableWithoutOverwritingNewerData() async throws {
         try await fixture(route: .search) { controller, store, feed, _, _, root in
-            let id = feed.episodes[0].id, commit = ActionGate(), timer = ActionGate()
-            defer { Task { await commit.release(); await timer.release() } }
+            let id = feed.episodes[0].id, commit = ViewTestGate(), timer = ViewTestGate()
             let search: LibrarySearchView = try #require(controller.view.subviews.flatMap { descendants($0) }.compactMap { $0 as? LibrarySearchView }.first)
             let before = try #require(try await store.feed(id: feed.id))
             let queue = try await store.queue(), effects = try await store.pendingEffects()
@@ -634,8 +642,7 @@ struct ListInboxActionViewTests {
 
     @Test func stalePlaybackGenerationCannotChangeVisibleProgressOrTriggerCleanup() async throws {
         try await fixture(route: .all, autoDelete: true, playbackConsumer: true) { controller, store, feed, playback, engine, root in
-            let id = feed.episodes[0].id, other = feed.episodes[3].id, timer = ActionGate()
-            defer { Task { await timer.release() } }
+            let id = feed.episodes[0].id, other = feed.episodes[3].id, timer = ViewTestGate()
             try await playback.select(episodeID: id); engine.ready(); try await playback.awaitPendingOperations()
             engine.position(90_000); try await playback.awaitPendingOperations()
             let stale = try #require(engine.reading) // Eligible position from the old A selection.
@@ -702,7 +709,7 @@ struct ListInboxActionViewTests {
 
     private actor HeldSnapshot {
         private var armed = false
-        let gate = ActionGate()
+        let gate = ViewTestGate()
         func arm() { armed = true }
         func read(_ store: FeedLibraryStore) async throws -> FeedLibrarySnapshot {
             let snapshot = try await store.snapshot()
@@ -715,8 +722,8 @@ struct ListInboxActionViewTests {
     func concurrentReadOrFailedMutationCannotDiscardCommittedReconciliation(failedSecondWrite: Bool) async throws {
         let held = HeldSnapshot()
         try await fixture(route: .all, loadSnapshot: { try await held.read($0) }) { controller, store, feed, _, _, root in
-            let id = feed.episodes[0].id, commit = ActionGate(), timer = ActionGate()
-            defer { Task { await commit.release(); await timer.release(); await held.gate.release() } }
+            ViewTestGates.current?.add(held.gate) // made before the test's gates were collected
+            let id = feed.episodes[0].id, commit = ViewTestGate(), timer = ViewTestGate()
             controller.beforeEpisodeActionCommit = { await commit.wait() }
             controller.episodeActionDeletionWait = { await timer.wait() }
             let old = try #require(try row(id, in: controller).actionModel)

@@ -152,22 +152,10 @@ extension LibraryViewController {
         ])
     }
 
-    /// EmptyViewHandler: `ic_subscriptions` 32 points, title 16, message 14, centred with 40-point sides.
+    /// EmptyViewHandler (`listEmpty`) below the screen's chips.
     private func subscriptionsEmpty(archived: Bool, top: CGFloat) {
-        let icon = UIImageView(image: UIImage(named: "ic_subscriptions")); icon.tintColor = Appearance.foreground
-        let title = Appearance.label(Appearance.text(archived ? "no_archive_head_label" : "no_subscriptions_head_label"), size: 16)
-        let message = Appearance.label(Appearance.text(archived ? "no_archive_label" : "no_subscriptions_label"), size: 14)
-        message.textColor = Appearance.secondary
-        title.textAlignment = .center; message.textAlignment = .center
-        title.accessibilityIdentifier = "subscriptionsEmptyTitle"
-        let width = max(0, content.bounds.width - 80)
-        let titleHeight = title.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height + 3
-        let messageHeight = message.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height + 3
-        let y = max(top, (content.bounds.height - 32 - titleHeight - messageHeight) / 2)
-        icon.frame = CGRect(x: (content.bounds.width - 32) / 2, y: y, width: 32, height: 32)
-        title.frame = CGRect(x: 40, y: icon.frame.maxY, width: width, height: titleHeight)
-        message.frame = CGRect(x: 40, y: title.frame.maxY, width: width, height: messageHeight)
-        [icon, title, message].forEach(content.addSubview)
+        listEmpty(icon: "ic_subscriptions", title: archived ? "no_archive_head_label" : "no_subscriptions_head_label",
+                  message: archived ? "no_archive_label" : "no_subscriptions_label", identifier: "subscriptions", top: top)
     }
 
     /// `subscriptions.xml` overflow; the archive keeps Sort, Number of columns and Show titles.

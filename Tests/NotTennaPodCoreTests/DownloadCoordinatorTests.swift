@@ -9,6 +9,7 @@ struct DownloadCoordinatorTests {
     private func withCoordinator(source: String, network: DownloadNetworkMonitor,
                                  sharedMedia: Bool = false,
                                  preferences: @escaping @MainActor () -> DownloadPreferences = { .init() },
+                                 allowMobile: @escaping @MainActor () -> Bool = { false },
                                  _ operation: (DownloadCoordinator, FeedLibraryStore, URL) async throws -> Void) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Coordinator-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -22,7 +23,7 @@ struct DownloadCoordinatorTests {
                                               source: "https://example.test/feed", responseURL: URL(string: "https://example.test/feed")!,
                                               validator: nil, permanentRedirectURL: nil))
         let coordinator = DownloadCoordinator(store: store, directory: directory.appendingPathComponent("media"),
-                                               network: network, preferences: preferences)
+                                               network: network, preferences: preferences, allowMobile: allowMobile)
         do { try await operation(coordinator, store, directory); await coordinator.stop(); try await store.close() }
         catch { await coordinator.stop(); try? await store.close(); throw error }
     }
@@ -276,8 +277,8 @@ struct DownloadCoordinatorTests {
         defer { server.stop() }
         var preferences = DownloadPreferences()
         preferences.enqueue = false
-        preferences.allowMobile = true
-        try await withCoordinator(source: server.url.absoluteString, network: network(metered: true), preferences: { preferences }) { coordinator, store, _ in
+        try await withCoordinator(source: server.url.absoluteString, network: network(metered: true), preferences: { preferences },
+                                  allowMobile: { true }) { coordinator, store, _ in
             #expect(try await coordinator.request(episodeID: 1) == .request(ignoreConstraints: false, showMobileNotice: false))
             try await waitUntil { try await store.episode(id: 1)?.userState.isDownloaded == true }
             #expect(try await store.queue().isEmpty)

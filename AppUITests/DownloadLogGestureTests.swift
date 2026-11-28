@@ -7,7 +7,7 @@ final class DownloadLogGestureTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback", "-test-download-log-gestures"]
         app.launch()
         let open = app.buttons["fixtureOpenHistory"]
-        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        XCTAssertTrue(open.waitUntilExists(timeout: 10))
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: open)], timeout: 10)
         open.tap()
         let sheet = app.otherElements["downloadLogSheet"], list = app.tables["downloadLogList"]
@@ -27,7 +27,7 @@ final class DownloadLogGestureTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback", "-test-download-log-gestures"]
         app.launch()
         let open = app.buttons["fixtureOpenHistory"]
-        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        XCTAssertTrue(open.waitUntilExists(timeout: 10))
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: open)], timeout: 10)
         open.tap()
         let sheet = app.otherElements["downloadLogSheet"], list = app.tables["downloadLogList"]

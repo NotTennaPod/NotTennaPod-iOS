@@ -17,7 +17,7 @@ struct ProjectedTextChangeTests {
         let directory = try EpisodeListKeysTests.directory()
         let url = try await EpisodeListKeysTests.restoredLibrary(in: directory, episodes: episodes, feeds: feeds)
         let store = try FeedLibraryStore(url: url)
-        try await store.waitForDerivedData()
+        #expect(store.derivedReady, "a restored library is complete")
         let changes = store.changes.subscribe().changes.makeAsyncIterator()
         let mirror = LibraryScreenMirror(try await store.screenSnapshot())
         return Library(directory: directory, store: store, readers: try await store.readers(), mirror: mirror, changes: changes)

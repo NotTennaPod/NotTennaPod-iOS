@@ -15,6 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 import wave
 
+from fixture_range import byte_span, range_spec
+
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 MEDIA_PATH = BASE_DIR / "Media" / "list-inbox" / "episode.wav"
@@ -85,28 +87,12 @@ def feed_xml(stage: int, media_base_url: str) -> bytes:
 
 
 def parse_range(value: str, size: int) -> tuple[int, int] | None:
-    if not value.startswith("bytes=") or "," in value:
+    # This fixture trims the range and refuses one without a hyphen.
+    spec = range_spec(value)
+    if spec is None or "-" not in spec.strip():
         return None
-    spec = value[6:].strip()
-    if "-" not in spec:
-        return None
-    first, last = spec.split("-", 1)
-    try:
-        if first == "":
-            suffix_length = int(last)
-            if suffix_length <= 0:
-                return None
-            start = max(size - suffix_length, 0)
-            end = size - 1
-        else:
-            start = int(first)
-            end = size - 1 if last == "" else int(last)
-            if start < 0 or end < start or start >= size:
-                return None
-            end = min(end, size - 1)
-    except ValueError:
-        return None
-    return start, end
+    first, last = spec.strip().split("-", 1)
+    return byte_span(first, last, size)
 
 
 class Handler(BaseHTTPRequestHandler):

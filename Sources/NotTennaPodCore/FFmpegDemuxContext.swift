@@ -122,6 +122,18 @@ final class FFmpegDemuxContext {
         try check(av_seek_frame(format, streamIndex, timestamp, AVSEEK_FLAG_BACKWARD))
     }
 
+    /// A verified point before a seek to `target` (`OggSeekBracket`): `ff_seek_frame_binary` starts its search from
+    /// the index entry at or before the target instead of the start of the data. Not added when the index the demuxer
+    /// built while opening already reaches the target: its own entries bracket that search. Returns whether it was
+    /// added; without it the search is FFmpeg's own.
+    @discardableResult
+    func addSeekBracket(position: Int64, timestamp: Int64, target: Int64) -> Bool {
+        guard let format, let stream = format.pointee.streams[Int(streamIndex)], position >= 0, timestamp < target else { return false }
+        let count = avformat_index_get_entries_count(stream)
+        if count > 0, let last = avformat_index_get_entry(stream, count - 1), last.pointee.timestamp >= target { return false }
+        return av_add_index_entry(stream, position, timestamp, 0, 0, AVINDEX_KEYFRAME) >= 0
+    }
+
     /// Publish the selected declared cluster through FFmpeg's supported index API,
     /// then let its format-specific seek reset parser state. A raw byte seek does
     /// not reset Matroska's private packet/cluster state. Index timestamps must use
@@ -236,7 +248,6 @@ final class FFmpegEncodedPacket: @unchecked Sendable {
 
     var presentationTimestamp: Int64 { packet!.pointee.pts }
     var streamIndex: Int32 { packet!.pointee.stream_index }
-    var decodingTimestamp: Int64 { packet!.pointee.dts }
     var duration: Int64 { packet!.pointee.duration }
     var bytePosition: Int64 { packet!.pointee.pos }
     var encodedByteCount: Int { Int(packet!.pointee.size) }

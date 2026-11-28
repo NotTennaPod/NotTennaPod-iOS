@@ -93,25 +93,25 @@ except ValueError:
     sys.exit(f"test-fixtures: the hub on port {port} gave no status; it is not shared")
 candidate = status.get("candidate") or {}
 active = (status.get("server") or {}).get("commit")
-if (candidate.get("server_commit"), candidate.get("web_commit")) != (server, web):
-    sys.exit(f"test-fixtures: the hub on port {port} runs candidate server {candidate.get("server_commit")} web "
-             f"{candidate.get("web_commit")}, not this checkout'"'"'s server {server} web {web}; it is not shared")
+# No quotes inside the replacement fields: the scheme'"'"'s actions may run the system python3, older than 3.12.
+running = (candidate.get("server_commit"), candidate.get("web_commit"))
+if running != (server, web):
+    sys.exit(f"test-fixtures: the hub on port {port} runs candidate server {running[0]} web "
+             f"{running[1]}, not this checkout'"'"'s server {server} web {web}; it is not shared")
 # Check the running identity as well as the configured candidate.
 if active != server and not (active is None and not status.get("ready")):
     sys.exit(f"test-fixtures: the hub on port {port} runs server {active}, not this checkout'"'"'s pinned server "
              f"{server}; it is not shared")
-if named and status.get("run", "").rstrip("/") != expected_run.rstrip("/"):
-    sys.exit(f"test-fixtures: the hub on port {port} keeps its run folder in {status.get("run")}, not NTP_HUB_RUN_DIR "
+folder = status.get("run", "")
+if named and folder.rstrip("/") != expected_run.rstrip("/"):
+    sys.exit(f"test-fixtures: the hub on port {port} keeps its run folder in {folder}, not NTP_HUB_RUN_DIR "
              f"{expected_run}; stop the fixtures first")
 ' "$HUB_RUN" "${NTP_HUB_RUN_DIR:-}" "$(pin server-version.txt)" "$(pin web-version.txt)" $port || return 1
   done
   return 0
 }
-# Runs on different Simulators share the servers: `start` counts a user, `stop` stops them after the last one.
-USERS=$STATE/users
-lock() { return 0; } # validation-lock.py owns the checkout-local file lock for this whole command
-unlock() { return 0; }
-all_up() { local entry; for entry in $SERVERS; do local rest=${entry#*|}; listening ${rest%%|*} || return 1; done; }
+# Runs on different Simulators share the servers: `start` registers its run, `stop` stops them after the last one.
+# validation-lock.py holds the checkout-local file lock for this whole command.
 kill_servers() {
   python3 Tools/fixture-process.py stop --state "$STATE"
 }
@@ -121,26 +121,56 @@ wait_port() { python3 Tools/fixture-process.py wait-port --state "$STATE" --port
 # pre-action failed, or a stray stop, can no longer stop the servers under another run.
 REGISTRY=$STATE/users.d
 register() { mkdir -p $REGISTRY; touch $REGISTRY/${DEVICE:-manual}; }
-# Older script copies (e.g. in git worktrees) still count runs in $USERS; those runs count too.
-registered() { echo $(( $(ls $REGISTRY 2>/dev/null | wc -l) + $(cat $USERS 2>/dev/null || echo 0) )); }
+registered() { ls $REGISTRY 2>/dev/null | wc -l | tr -d ' '; }
+# The run receipt the UI test bundle checks before any test (AppUITests/FixtureRunGate.swift): this checkout, this
+# Simulator, this run (NTP_FIXTURE_INVOCATION: the command's TEST_RUNNER_NTP_FIXTURE_RUN, which the test runner gets
+# too) and the process running the test invocation (NTP_FIXTURE_INVOKER: the pre-action's parent, xcodebuild), by its
+# process ID and start time. Both are set by the scheme's pre-action; a start without them (by hand) publishes nothing.
+# The receipt is removed when a start begins and when a run stops, and published whole, after every server listens and
+# the Files storage is seeded.
+RUNS=$STATE/runs
+void_receipt() { [ -n "$DEVICE" ] && rm -f "$RUNS/$DEVICE.receipt.json"; return 0; }
+publish_receipt() {
+  [ -n "$DEVICE" ] && [ -n "${NTP_FIXTURE_INVOCATION:-}" ] && [ -n "${NTP_FIXTURE_INVOKER:-}" ] || return 0
+  mkdir -p $RUNS
+  local seeded=true; [ -z "${NTP_FIXTURE_NO_SEED:-}" ] || seeded=false
+  python3 - "$RUNS" "$DEVICE" "$NTP_FIXTURE_INVOCATION" "$ROOT" "${#SERVERS}" "$seeded" "$NTP_FIXTURE_INVOKER" <<'PY'
+import json, os, subprocess, sys, tempfile, time
+folder, device, invocation, checkout, servers, seeded, invoker = sys.argv[1:]
+# The invoking process's start, as the UI test bundle reads it (sysctl's start time, whole seconds since 1970).
+shown = subprocess.run(["ps", "-o", "lstart=", "-o", "comm=", "-p", str(int(invoker))], capture_output=True, text=True,
+                       env={**os.environ, "LC_ALL": "C"})
+if shown.returncode != 0 or not shown.stdout.strip():
+    sys.exit(f"the invoking process {invoker} is not running")
+fields = shown.stdout.split()
+started = int(time.mktime(time.strptime(" ".join(fields[:5]), "%a %b %d %H:%M:%S %Y")))
+name = os.path.basename(" ".join(fields[5:]))
+handle, temporary = tempfile.mkstemp(dir=folder, prefix=".receipt-")
+with os.fdopen(handle, "w") as out:
+    json.dump({"invocation": invocation, "device": device, "checkout": checkout, "servers": int(servers),
+               "seeded": seeded == "true", "invoker": {"pid": int(invoker), "started": started, "name": name}},
+              out, sort_keys=True)
+    out.write("\n")
+os.replace(temporary, os.path.join(folder, device + ".receipt.json"))
+PY
+}
 stop() {
-  lock || return 1
+  void_receipt
   rm -f $REGISTRY/${DEVICE:-manual}
   local users=$(registered)
   if [ $users -le 0 ]; then
-    kill_servers || { unlock; return 1; }
-    rm -rf $USERS $REGISTRY; echo "test-fixtures: stopped"
+    kill_servers || return 1
+    rm -rf $REGISTRY; echo "test-fixtures: stopped"
   else echo "test-fixtures: $users run(s) still using the servers"; fi
-  unlock
 }
 start() {
-  lock || exit 1
+  void_receipt
   # Registrations cover the test's lifetime, including a fixture crash. Only that run's explicit
   # post-action/stop releases its registration; PID disappearance is not a stale-lease rule.
   # Another run of this checkout uses the servers: share them once every listener is checked to be this
   # checkout's (and the hub this run's), and start only the missing ones instead of restarting the set under it.
   if [ $(registered) -gt 0 ]; then
-    if ! no_foreign || ! hub_matches; then unlock; exit 1; fi
+    if ! no_foreign || ! hub_matches; then void_receipt; exit 1; fi
     local shared_failed=0 started=0
     for entry in $SERVERS; do
       local name=${entry%%|*} rest=${entry#*|}; local port=${rest%%|*} cmd=${rest#*|}
@@ -149,14 +179,15 @@ start() {
       launch "$name" "$port" "$cmd" || { shared_failed=1; continue; }
       wait_port $port || { echo "test-fixtures: $name did not listen on $port; see $STATE/$name.log" >&2; shared_failed=1; }
     done
-    if [ $shared_failed = 0 ] && seed_files; then
-      register; unlock
+    if [ $shared_failed = 0 ] && seed_files && publish_receipt; then
+      register
       [ $started = 0 ] && echo "test-fixtures: servers already listening; shared" || echo "test-fixtures: shared servers completed"
       return
     fi
-    unlock; exit 1
+    void_receipt
+    exit 1
   fi
-  kill_servers || { unlock; exit 1; }
+  kill_servers || exit 1
   local failed=0
   for entry in $SERVERS; do
     local name=${entry%%|*} rest=${entry#*|}; local port=${rest%%|*} cmd=${rest#*|}
@@ -172,14 +203,17 @@ start() {
     wait_port $port || { echo "test-fixtures: $name did not listen on $port; see $STATE/$name.log" >&2; failed=1; }
   done
   seed_files || failed=1
-  if [ $failed = 0 ]; then rm -rf $REGISTRY $USERS; register; unlock; echo "test-fixtures: ${#SERVERS} servers listening"
-  else kill_servers; rm -rf $USERS $REGISTRY; unlock; exit 1; fi
+  [ $failed = 0 ] && { publish_receipt || failed=1; }
+  if [ $failed = 0 ]; then rm -rf $REGISTRY; register; echo "test-fixtures: ${#SERVERS} servers listening"
+  else void_receipt; kill_servers; rm -rf $REGISTRY; exit 1; fi
 }
 # Places the Files-picker documents (TestSupport/Media/files-provider) into the Simulator's local Files storage.
 seed_files() {
   [ -n "$DEVICE" ] && [ -z "${NTP_FIXTURE_NO_SEED:-}" ] || return 0
+  # The Simulators' data; the script's own tests give a made-up one (TestSupport/Servers/hub/tests/test_fixtures.py).
+  local devices=${NTP_SIMULATOR_DEVICES:-$HOME/Library/Developer/CoreSimulator/Devices}
   local group="" meta
-  for meta in ~/Library/Developer/CoreSimulator/Devices/$DEVICE/data/Containers/Shared/AppGroup/*/.com.apple.mobile_container_manager.metadata.plist(N); do
+  for meta in $devices/$DEVICE/data/Containers/Shared/AppGroup/*/.com.apple.mobile_container_manager.metadata.plist(N); do
     [ "$(plutil -extract MCMMetadataIdentifier raw "$meta" 2>/dev/null)" = group.com.apple.FileProvider.LocalStorage ] && group=${meta:h}
   done
   [ -n "$group" ] || { echo "test-fixtures: no local Files storage on $DEVICE; open the Files app once" >&2; return 1; }
@@ -190,15 +224,24 @@ seed_files() {
   # The storage's folders are all this seed's own, made again below: any other folder an earlier seed left (under
   # another name) would push the journeys' folders out of the picker's view.
   rm -rf "$store"/*(/N)
-  cp TestSupport/Data/database-restore/android-3.12.1/emulator-parity-library.db $P/DatabaseImport/*.db "$store/"
+  # The database-import journey's backups, under the names it picks: a valid library, a newer schema, a file that is not a database.
+  local R=TestSupport/Data/database-restore
+  cp $R/android-3.12.1/emulator-parity-library.db "$store/"
+  cp $R/invalid/newer-3110001.db "$store/newer-version-backup.db"
+  cp $R/invalid/text-file.db "$store/not-a-database.db"
   rm -rf "$store/DatabaseExport"; mkdir "$store/DatabaseExport"
   # The OPML journeys use these fixed library IDs (their Files folders are named after them), so each run also
   # starts their app libraries empty; an earlier run's imported subscriptions would otherwise still be there.
-  local id app=$(xcrun simctl get_app_container $DEVICE org.nottennapod.app data 2>/dev/null)
+  # The app's data container is found by its metadata, as the Files storage is: `simctl get_app_container` answers
+  # only for a booted device, and the pre-action runs before xcodebuild boots a shut-down one.
+  local id app apps=()
+  for meta in $devices/$DEVICE/data/Containers/Data/Application/*/.com.apple.mobile_container_manager.metadata.plist(N); do
+    [ "$(plutil -extract MCMMetadataIdentifier raw "$meta" 2>/dev/null)" = org.nottennapod.app ] && apps+=(${meta:h})
+  done
   for id in 9A490CDF-7E51-457F-9576-188511EB247C F0483971-C6CE-430B-ACAA-EB6A521272AC C49DFF3B-C214-4EE7-A820-1FFAE7CB4EFF \
             5C4734B7-61CA-487F-B3AC-5ED0BFAE3208 39724F84-202F-4455-9037-1ED941C991C9; do
     rm -rf "$store/OPML-$id"; mkdir "$store/OPML-$id"; cp $P/OPML/*.opml "$store/OPML-$id/"
-    [ -n "$app" ] && rm -rf "$app/Library/Application Support/UITests-$id"
+    for app in $apps; do rm -rf "$app/Library/Application Support/UITests-$id"; done
   done
   echo "test-fixtures: Files storage seeded"
 }

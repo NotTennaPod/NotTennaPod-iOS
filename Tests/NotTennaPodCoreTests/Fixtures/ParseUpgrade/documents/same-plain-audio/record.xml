@@ -1,0 +1,2 @@
+<?xml version="1.0"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:psc="http://podlove.org/simple-chapters"><channel><title>same-plain-audio</title><link>https://upgrade.example.invalid/same-plain-audio/</link><item><title>Unrelated audio</title><pubDate>Mon, 02 Jun 2025 10:00:00 GMT</pubDate><enclosure url="https://upgrade.example.invalid/same-plain-audio/u.mp3" length="1000" type="audio/mpeg"/></item></channel></rss>

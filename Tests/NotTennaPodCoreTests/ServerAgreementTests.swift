@@ -5,7 +5,7 @@ import Testing
 /// Single-device agreement tests against the real server: scripted actions on a phone
 /// server library, pushed; the server's records, read by a second installation's attach snapshot, must show
 /// what the phone's own local effects show. Every receipt must be accepted (never `rejected`).
-@MainActor @Suite(.serialized) struct ServerAgreementTests {
+@Suite(.serialized) struct ServerAgreementTests {
     nonisolated static func rss(title: String, prefix: String, count: Int) -> String {
         let items = (1...count).map { number in
             let date = Date(timeIntervalSince1970: 1_760_000_000 + Double(number) * 86_400)
@@ -25,59 +25,68 @@ import Testing
                           media: ParsedMedia(url: "https://media.example/\(prefix)-\(number).mp3", size: 1_000, durationMilliseconds: 0))
         }
         return FetchedFeed(feed: ParsedFeed(format: .rss, title: title, episodes: items), source: url, responseURL: URL(string: url)!,
-                           validator: nil, permanentRedirectURL: nil)
+                           validator: nil, permanentRedirectURL: nil).cataloged
     }
 
+    /// A phone library exchanging with the pinned server through the product's engine (`ExchangePhone`).
     final class World {
-        let server: NTPServerProcess
-        let feeds: LoopbackHTTPServer
-        let phone: AgreementPhone
-        init(server: NTPServerProcess, feeds: LoopbackHTTPServer, phone: AgreementPhone) { self.server = server; self.feeds = feeds; self.phone = phone }
-        var store: FeedLibraryStore { phone.fixture.store }
-        var fixture: ServerLibraryFixture { phone.fixture }
-        func url(_ path: String) -> String { "http://127.0.0.1:\(feeds.url.port!)/\(path)" }
+        let exchange: ExchangeWorld
+        let phone: ExchangePhone
+        init(exchange: ExchangeWorld, phone: ExchangePhone) { self.exchange = exchange; self.phone = phone }
+        var server: ExchangeServer { exchange.server }
+        var store: FeedLibraryStore { phone.store }
+        func url(_ path: String) -> String { exchange.url(path) }
+        func rows(_ sql: String) throws -> [[String?]] { try phone.rows(sql) }
+        func drafts() throws -> [ServerLibraryFixture.Draft] { try ServerLibraryFixture.drafts(at: phone.location.database) }
+        /// The engine's push only.
+        func push() async { await phone.run([.push]) }
+        /// The engine's pull and apply: registrations resolve and their drafts materialize; nothing is pushed.
+        func pull() async { await phone.run([.pull, .apply]) }
+        /// Each receipt outcome of this library's own facts in the archive, by op ID (`applied`, `superseded`,
+        /// `not_applied` or `rejected`, with its reason).
+        func outcomes() throws -> [String: String] {
+            let own = Set(try rows("SELECT node_id FROM ntp_nodes WHERE kind = 'local'").compactMap { $0[0] })
+            var result: [String: String] = [:]
+            for row in try ServerLibraryFixture.rows(at: phone.location.syncDatabase!, "SELECT op_id, outcome, reason FROM archive_entries") {
+                guard let op = row[0], own.contains(op) else { continue }
+                result[op] = (row[1] ?? "") + (row[2].map { "/" + $0 } ?? "")
+            }
+            return result
+        }
     }
 
     private func world(_ body: (World) async throws -> Void) async throws {
-        let server = try await NTPServerProcess.start()
-        let feeds = try await LoopbackHTTPServer.start { request in
-            let path = request.path.split(separator: "?").first.map(String.init) ?? request.path
-            switch path {
-            case "/one.xml", "/one-moved.xml": return .init(headers: ["Content-Type": "application/rss+xml"], body: Data(Self.rss(title: "One", prefix: "one", count: 5).utf8))
-            case "/two.xml": return .init(headers: ["Content-Type": "application/rss+xml"], body: Data(Self.rss(title: "Two", prefix: "two", count: 3).utf8))
-            case "/three.xml": return .init(headers: ["Content-Type": "application/rss+xml"], body: Data(Self.rss(title: "Three", prefix: "three", count: 3).utf8))
-            default: return .init(status: 404, body: Data())
-            }
+        try await ExchangeWorld.run { exchange in
+            let phone = try await exchange.attach("phone")
+            // The feed credentials' Keychain stand-in, adopted by the store as the app's is.
+            _ = FeedAuthentication(store: phone.store, vault: phone.vault)
+            try await body(World(exchange: exchange, phone: phone))
         }
-        do {
-            try await NTPInstallation.setUp(server)
-            let installation = try await NTPInstallation.signIn(server)
-            let fixture = try await ServerLibraryFixture(accountID: installation.accountID, namespace: installation.namespace, installID: installation.installID)
-            let head = try await installation.attachSnapshot().head
-            let world = World(server: server, feeds: feeds, phone: AgreementPhone(fixture: fixture, installation: installation, cursor: head, vault: fixture.vault))
-            try await body(world)
-            await fixture.close()
-        } catch { feeds.stop(); server.stop(); throw error }
-        feeds.stop(); server.stop()
     }
 
     /// The server's records, read by another installation of the account.
     private func serverRecords(_ world: World) async throws -> [String: ContractJSON] {
-        let other = try await NTPInstallation.signIn(world.server)
+        let other = try await world.server.signIn()
         return try await other.attachSnapshot().records
     }
 
-    /// The phone's local effects equal the server's records for every podcast and episode the phone named.
+    /// The phone's local effects equal the server's records for every podcast and episode the phone named. The local
+    /// result is frozen before the exchange: the engine's exchange then applies the server's records, which would repair
+    /// a local prediction or recording that disagrees with them, so what is compared is what the actions themselves made.
+    /// Every fact is sent, and no receipt is `rejected`.
     private func expectAgreement(_ world: World, _ label: String, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        try await world.phone.exchange()
-        let rejected = world.phone.outcomes.filter { $0.value.hasPrefix("rejected") }
-        #expect(rejected.isEmpty, "\(label): rejected \(rejected)", sourceLocation: sourceLocation)
-        let records = try await serverRecords(world)
         let store = world.store
         let state = try await store.syncedStateForTesting()
         let queue = try await store.queue().map(\.id)
+        let deviceOnly = try await store.deviceOnlyEpisodesForTesting()
+        let policies: ServerAccountPolicyValues? = try await store.serverAccountPolicies()
+        await world.phone.exchange(sourceLocation: sourceLocation)
+        #expect(try await store.serverUnsentChanges() == 0, "\(label): every fact sent", sourceLocation: sourceLocation)
+        let rejected = try world.outcomes().filter { $0.value.hasPrefix("rejected") }
+        #expect(rejected.isEmpty, "\(label): rejected \(rejected)", sourceLocation: sourceLocation)
+        let records = try await serverRecords(world)
         func record(_ entity: String, _ id: String, _ group: String) -> ContractJSON? { records["\(entity)/\(id)/\(group)"] }
-        for row in try world.fixture.rows("SELECT podcast_id, feed_id FROM ntp_podcasts") {
+        for row in try world.rows("SELECT podcast_id, feed_id FROM ntp_podcasts") {
             guard let podcast = row[0], let feedText = row[1], let feedID = Int64(feedText) else { continue }
             let subscription = record("podcast", podcast, "subscription")?["state"]?.stringValue
             guard let local = state.feeds[feedID] else {
@@ -92,15 +101,15 @@ import Testing
             #expect(record("podcast", podcast, "identity")?["refresh_url"]?.stringValue == ContractURL.stripUserinfo(local.source), "\(label): podcast \(feedID) URL", sourceLocation: sourceLocation)
             if !ContractURL.hasUserinfo(local.source) {
                 let credential = state.credentials[feedID]
-                let secret = credential.flatMap { try? world.fixture.rows("SELECT secret_id FROM ntp_secrets WHERE credential_id = '\($0)'").first?.first ?? nil }
+                let secret = credential.flatMap { try? world.rows("SELECT secret_id FROM ntp_secrets WHERE credential_id = '\($0)'").first?.first ?? nil }
                 #expect(record("podcast", podcast, "credentials")?["secret_id"]?.stringValue == secret, "\(label): podcast \(feedID) credentials", sourceLocation: sourceLocation)
             }
         }
-        let podcasts = try world.fixture.rows("SELECT count(*) FROM ntp_podcasts WHERE feed_id IS NOT NULL")
+        let podcasts = try world.rows("SELECT count(*) FROM ntp_podcasts WHERE feed_id IS NOT NULL")
         #expect(podcasts != [["0"]], "\(label): no podcast compared", sourceLocation: sourceLocation)
         var compared = 0
         var serverQueue: [(key: QueueKey, local: Int64)] = []
-        for row in try world.fixture.rows("SELECT episode_id, local_id FROM ntp_episodes") {
+        for row in try world.rows("SELECT episode_id, local_id FROM ntp_episodes") {
             guard let episode = row[0], let localText = row[1], let localID = Int64(localText), let local = state.episodes[localID] else { continue }
             compared += 1
             let playState = record("episode", episode, "play_state")?["play_state"]?.stringValue ?? "unplayed"
@@ -113,15 +122,15 @@ import Testing
         }
         #expect(compared > 0, "\(label): no episode compared", sourceLocation: sourceLocation)
         if ProcessInfo.processInfo.environment["NTP_AGREEMENT_TRACE"] != nil {
-            print("agreement \(label): \(records.count) records, \(compared) episodes, outcomes \(Dictionary(grouping: world.phone.outcomes.values, by: { $0 }).mapValues(\.count))")
+            let outcomes = Dictionary(grouping: try world.outcomes().values, by: { $0 }).mapValues(\.count)
+            print("agreement \(label): \(records.count) records, \(compared) episodes, outcomes \(outcomes)")
         }
-        let deviceOnly = try await store.deviceOnlyEpisodesForTesting()
         let synced = queue.filter { !deviceOnly.contains($0) }
         // The order agrees. Keys are this phone's predictions (PROTOCOL §7.6): the server keeps them when they give
-        // the replay's order and otherwise publishes its own, which this stand-in phone never applies.
+        // the replay's order and otherwise publishes its own, which the phone applies only after the frozen queue.
         #expect(serverQueue.sorted { $0.key < $1.key }.map(\.local) == synced, "\(label): queue order", sourceLocation: sourceLocation)
         let account = world.phone.installation.accountID
-        if let policies = try await store.serverAccountPolicies() {
+        if let policies {
             if let discovery = record("account", account, "discovery_policy") {
                 #expect(discovery["new_episodes_action"] == policies.newEpisodesAction.map(FeedLibraryStore.wire), "\(label): account action", sourceLocation: sourceLocation)
             }
@@ -177,7 +186,7 @@ import Testing
             store.setQueueInsertionSettings(.init())
             try await store.setServerAccountPolicy(.sorting(keepSorted: false, order: .episodeTitleAZ))
             _ = try await store.removeFromQueue([ids[2]])
-            _ = try await store.requestDownload(episodeID: ids[2], directory: world.fixture.directory, enqueue: true)
+            _ = try await store.requestDownload(episodeID: ids[2], directory: world.phone.location.media, enqueue: true)
             let job = try #require(try await store.downloadJobs().first { $0.episodeID == ids[2] })
             _ = try await store.cancelDownload(id: job.id)
             try await expectAgreement(world, "download queue")
@@ -208,8 +217,10 @@ import Testing
             // Unsubscribe.
             #expect(try await store.requestFeedDeletion(feedID: preview.id))
             try await expectAgreement(world, "unsubscribed")
-            #expect(world.phone.outcomes.count == (try world.fixture.outboxCount()))
-            #expect(world.phone.outcomes.values.allSatisfy { !$0.hasPrefix("rejected") && !$0.hasPrefix("not_applied") })
+            // Every fact this library recorded has its receipt, none rejected or not applied.
+            let outcomes = try world.outcomes()
+            #expect(outcomes.count == Int(try world.rows("SELECT count(*) FROM ntp_nodes WHERE kind = 'local'")[0][0] ?? "") ?? -1)
+            #expect(outcomes.values.allSatisfy { !$0.hasPrefix("rejected") && !$0.hasPrefix("not_applied") })
         }
     }
 
@@ -224,15 +235,15 @@ import Testing
             try await store.setFavorite(episodeID: ids[3], favorite: true)
             _ = try await store.clearPlaybackHistory()
             try await store.updatePreferences(feedID: one.id) { $0.keepUpdated = false }
-            #expect(try world.fixture.drafts().count == 5)
+            #expect(try world.drafts().count == 5)
             try await expectAgreement(world, "materialized")
-            #expect(try world.fixture.drafts().isEmpty)
+            #expect(try world.drafts().isEmpty)
             // A second subscription made later: the main author's facts never wait for its drafts.
             let three = try await store.insert(Self.fetched(world.url("three.xml"), title: "Three", prefix: "three", count: 3))
             _ = try await store.enqueue(three.episodes.map(\.id))
             try await store.markEpisodePlayed(episodeID: ids[4], played: true)
-            try await world.phone.push()
-            #expect(try world.fixture.drafts().count == 1)
+            await world.push()
+            #expect(try world.drafts().count == 1)
             try await expectAgreement(world, "second registration")
         }
     }
@@ -249,11 +260,11 @@ extension ServerAgreementTests {
             _ = try await store.enqueue([ids[1], ids[2]])
             _ = try await store.enqueue([ids[0]], location: .random, randomIndex: { _ in 1 })
             _ = try await store.performQueueMove(.item(ids[2], finalIndex: 0), expected: try await store.queue().map(QueueEpisodeIdentity.init))
-            let anchored = try world.fixture.drafts().filter { $0.template["payload"]?["place"]?["after"]?["ntp_local_episode"] != nil }
+            let anchored = try world.drafts().filter { $0.template["payload"]?["place"]?["after"]?["ntp_local_episode"] != nil }
             #expect(anchored.count == 1, "the random add names ids[1] by its placeholder")
             #expect(try await store.queue().map(\.id) == [ids[2], ids[1], ids[0]])
             try await expectAgreement(world, "drafts with places")
-            #expect(try world.fixture.drafts().isEmpty)
+            #expect(try world.drafts().isEmpty)
         }
     }
 }
@@ -265,7 +276,7 @@ extension ServerAgreementTests {
             let store = world.store
             let one = try await store.insert(Self.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 5))
             let two = try await store.insert(Self.fetched(world.url("two.xml"), title: "Two", prefix: "two", count: 3))
-            try await world.phone.exchange()
+            await world.phone.exchange()
             let a = one.episodes.map(\.id).sorted(), b = two.episodes.map(\.id).sorted()
             _ = try await store.enqueue([a[4], a[0]])
             try await expectAgreement(world, "before cross-podcast sort")
@@ -288,8 +299,8 @@ extension ServerAgreementTests {
             let one = try await store.insert(Self.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 5))
             let id = one.episodes[0].id
             try await store.setFavorite(episodeID: id, favorite: true)  // a draft
-            try await world.phone.push()  // the registration only
-            try await world.phone.pull()  // the draft materializes, not yet pushed
+            await world.push()  // the registration only
+            await world.pull()  // the draft materializes, not yet pushed
             // A slow phone clock, injected through the seam's action clock (no system setting changes).
             try await store.favoriteForTesting(id, on: false, at: Date().addingTimeInterval(-60))
             try await expectAgreement(world, "action after materialization")
@@ -304,8 +315,8 @@ extension ServerAgreementTests {
             #expect(try await store.subscribePreview(feedID: preview.id))
             try await store.setFavorite(episodeID: preview.episodes[0].id, favorite: true)
             try await expectAgreement(world, "URL credentials")
-            let records = try await NTPInstallation.signIn(world.server).attachSnapshot().records
-            let podcast = try #require(try world.fixture.rows("SELECT podcast_id FROM ntp_podcasts WHERE feed_id = \(preview.id)").first?.first ?? nil)
+            let records = try await world.server.signIn().attachSnapshot().records
+            let podcast = try #require(try world.rows("SELECT podcast_id FROM ntp_podcasts WHERE feed_id = \(preview.id)").first?.first ?? nil)
             let secret = try #require(records["podcast/\(podcast)/credentials"]?["secret_id"]?.stringValue)
             let value = try await world.phone.installation.client.send("GET", "v1/secrets/\(secret)")
             #expect(value["username"]?.stringValue == "alice" && value["password"]?.stringValue == "s:cret")
@@ -320,7 +331,7 @@ extension ServerAgreementTests {
         try await world { world in
             let store = world.store
             let two = try await store.insert(Self.fetched(world.url("two.xml"), title: "Two", prefix: "two", count: 3))
-            try await world.phone.exchange()
+            await world.phone.exchange()
             let one = try await store.insert(Self.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 5))
             let ids = one.episodes.map(\.id).sorted()
             _ = try await store.enqueue([ids[4], ids[0]])  // the pending podcast's draft
@@ -335,7 +346,7 @@ extension ServerAgreementTests {
         try await world { world in
             let store = world.store
             let one = try await store.insert(Self.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 5))
-            try await world.phone.exchange()
+            await world.phone.exchange()
             let ids = one.episodes.map(\.id).sorted()
             _ = try await store.enqueue([ids[4], ids[0]])
             try await expectAgreement(world, "initial unsorted queue")
@@ -356,7 +367,7 @@ extension ServerAgreementTests {
                 try await store.favoriteForTesting(id, on: true, at: Date().addingTimeInterval(-offset))
                 _ = try await store.subscribePreview(feedID: preview.id)
                 try await store.favoriteForTesting(id, on: false, at: Date().addingTimeInterval(offset))
-                try await world.phone.exchange()
+                await world.phone.exchange()
                 try await store.favoriteForTesting(id, on: true, at: Date().addingTimeInterval(-offset))
                 try await expectAgreement(world, "clock boundaries offset \(offset)")
             }
@@ -368,7 +379,7 @@ extension ServerAgreementTests {
             let store = world.store
             let one = try await store.insert(Self.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 5))
             let two = try await store.insert(Self.fetched(world.url("two.xml"), title: "Two", prefix: "two", count: 3))
-            try await world.phone.exchange()
+            await world.phone.exchange()
             let a = one.episodes.map(\.id).sorted(), b = two.episodes.map(\.id).sorted()
             // The server sorts at the add's place with the values it recorded: they must give the phone's order.
             for order in QueueSortOrder.allCases where order != .random {
@@ -392,7 +403,7 @@ extension ServerAgreementTests {
         try await world { w in
             let s = w.store
             let one = try await s.insert(Self.fetched(w.url("one.xml"), title: "One", prefix: "one", count: 5))
-            try await w.phone.exchange()
+            await w.phone.exchange()
             let a = one.episodes.map(\.id).sorted()
             _ = try await s.enqueue([a[4], a[0]])
             try await expectAgreement(w, "initial unsorted queue")
@@ -414,7 +425,7 @@ extension ServerAgreementTests {
         try await world { w in
             let s = w.store
             let one = try await s.insert(Self.fetched(w.url("one.xml"), title: "One", prefix: "one", count: 5))
-            try await w.phone.exchange()
+            await w.phone.exchange()
             let a = one.episodes.map(\.id).sorted()
             s.setQueueInsertionSettings(.init(keepSortedOrder: .durationShortLong))
             try await s.setServerAccountPolicy(.sorting(keepSorted: true, order: .durationShortLong))
@@ -447,7 +458,7 @@ extension ServerAgreementTests {
             let one = try await s.insert(Self.fetched(w.url("one.xml"), title: "One", prefix: "one", count: 5))
             let two = try await s.insert(Self.fetched(w.url("two.xml"), title: "Two", prefix: "two", count: 3))
             let three = try await s.insert(Self.fetched(w.url("three.xml"), title: "Three", prefix: "three", count: 3))
-            try await w.phone.exchange()
+            await w.phone.exchange()
             let a = one.episodes.map(\.id).sorted(), b = two.episodes.map(\.id).sorted(), c = three.episodes.map(\.id).sorted()
             _ = try await s.enqueue(a + b + [c[0], c[1]])
             try await expectAgreement(w, "ten members in insertion order")
@@ -456,10 +467,10 @@ extension ServerAgreementTests {
             await s.injectRecorderFailure(after: 1)
             _ = try await s.beginPlayback(episodeID: c[2])
             await s.injectRecorderFailure(after: nil)
-            #expect(try w.fixture.rows("SELECT count(*) FROM ntp_owed").first?.first.flatMap { $0.flatMap(Int.init) } ?? 0 > FeedLibraryStore.owedReplayStepMembers,
+            #expect(try w.rows("SELECT count(*) FROM ntp_owed").first?.first.flatMap { $0.flatMap(Int.init) } ?? 0 > FeedLibraryStore.owedReplayStepMembers,
                     "the debt takes more than one replay step")
             try await expectAgreement(w, "owed Keep sorted add over several replay steps")
-            #expect(try w.fixture.rows("SELECT count(*) FROM ntp_owed") == [["0"]])
+            #expect(try w.rows("SELECT count(*) FROM ntp_owed") == [["0"]])
         }
     }
 }

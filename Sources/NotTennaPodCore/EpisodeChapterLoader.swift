@@ -14,19 +14,12 @@ public struct EpisodeChapterLoad: Equatable, Sendable {
 /// returned list on the playable, and leave it nil after interruption so a later
 /// presentation can retry. Network/media lifetime stays outside the view.
 public actor EpisodeChapterLoader {
-    private let transport: RedirectingProxyTransport
-    private let cache: URLCache
-    private let userAgent: String
-    /// External chapter JSON is small metadata: "Cover images", or an unrestricted network.
-    public nonisolated let admission: AuxiliaryNetworkAdmission
-    /// Over the restricted budget: these wait for an unrestricted network (no permission releases them).
-    private var awaitingUnrestricted: Set<String> = []
-    /// Over the unrestricted budget: not fetched again this session.
-    private var refused: Set<String> = []
+    /// External chapter JSON is small metadata, fetched by the rule transcripts share (`AuxiliaryMetadataFetch`).
+    private let fetch: AuxiliaryMetadataFetch
+    public nonisolated var admission: AuxiliaryNetworkAdmission { fetch.admission }
 
     public init(transport: any FeedHTTPTransport, cache: URLCache, userAgent: String, admission: AuxiliaryNetworkAdmission) {
-        self.transport = RedirectingProxyTransport(transport: transport)
-        self.cache = cache; self.userAgent = userAgent; self.admission = admission
+        fetch = AuxiliaryMetadataFetch(transport: transport, cache: cache, userAgent: userAgent, admission: admission)
     }
 
     /// Tests: every fetch admitted, on the unrestricted budget.
@@ -158,42 +151,20 @@ public actor EpisodeChapterLoader {
     }
 
     private func remote(_ address: String?, forceRefresh: Bool) async throws -> ([ParsedChapter]?, AuxiliaryNetworkAdmission.Wake?) {
-        guard let address, !address.isEmpty, let url = URL(string: address),
-              ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return (nil, nil) }
-        var request = URLRequest(url: url)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if !forceRefresh, let response = cache.cachedResponse(for: request),
-           let http = response.response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-           let chapters = Self.parse(response.data, contentType: http.value(forHTTPHeaderField: "Content-Type")), chapters.count > 1 {
+        guard let address, !address.isEmpty, let request = fetch.request(address) else { return (nil, nil) }
+        if !forceRefresh, let cached = fetch.cached(request),
+           let chapters = Self.parse(cached.body, contentType: cached.contentType), chapters.count > 1 {
             return (chapters, nil)
         }
-        if refused.contains(address) { return (nil, nil) }
-        if awaitingUnrestricted.contains(address) {
-            guard let state = try await admission.allowance(.smallMetadata), !state.restricted else { return (nil, .unrestricted) }
-            awaitingUnrestricted.remove(address)
-        }
-        guard let allowance = try await admission.allowance(.smallMetadata) else { return (nil, .permitted(.smallMetadata)) }
-        let key = request
-        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        allowance.constrain(&request)
         do {
-            let response = try await admission.perform(allowance) { [transport, request] in
-                try await transport.send(request, bodyLimit: allowance.bytes)
+            switch try await fetch.fetch(request, key: address) {
+            case .fetched(let response):
+                guard (200..<300).contains(response.status) else { return (nil, nil) }
+                fetch.store(response, for: request)
+                return (Self.parse(response.body, contentType: response.header("Content-Type")), nil)
+            case .deferred(let wake): return (nil, wake)
+            case .refused: return (nil, nil)
             }
-            try Task.checkCancellation()
-            guard (200..<300).contains(response.status) else { return (nil, nil) }
-            if !(response.header("Cache-Control") ?? "").lowercased().contains("no-store"),
-               let http = HTTPURLResponse(url: response.url, statusCode: response.status, httpVersion: "HTTP/1.1", headerFields: response.headers) {
-                cache.storeCachedResponse(CachedURLResponse(response: http, data: response.body), for: key)
-            }
-            return (Self.parse(response.body, contentType: response.header("Content-Type")), nil)
-        } catch is DownloadNetworkInterruption {
-            return (nil, .permitted(.smallMetadata))
-        } catch is FeedBodyLimitExceeded {
-            if allowance.restricted { awaitingUnrestricted.insert(address); return (nil, .unrestricted) }
-            refused.insert(address)
-            return (nil, nil)
         } catch { try Self.rethrowInterruption(error); return (nil, nil) }
     }
 
@@ -206,16 +177,6 @@ public actor EpisodeChapterLoader {
     }
 
     private static func parse(_ data: Data, contentType: String?) -> [ParsedChapter]? {
-        let text: String?
-        if data.starts(with: [0xFF, 0xFE]) { text = String(data: data.dropFirst(2), encoding: .utf16LittleEndian) }
-        else if data.starts(with: [0xFE, 0xFF]) { text = String(data: data.dropFirst(2), encoding: .utf16BigEndian) }
-        else {
-            let charset = contentType?.split(separator: ";").dropFirst().map {
-                $0.trimmingCharacters(in: .whitespaces).lowercased()
-            }.first { $0.hasPrefix("charset=") }?.dropFirst(8).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-            let encoding: String.Encoding = ["iso-8859-1", "latin1"].contains(charset ?? "") ? .isoLatin1 : .utf8
-            text = String(data: data, encoding: encoding)
-        }
-        return text.flatMap(PodcastIndexChapterParser.parse)
+        AuxiliaryMetadataFetch.text(data, contentType: contentType).flatMap(PodcastIndexChapterParser.parse)
     }
 }

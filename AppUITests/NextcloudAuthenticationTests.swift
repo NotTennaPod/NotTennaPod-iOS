@@ -52,7 +52,7 @@ final class NextcloudAuthenticationTests: XCTestCase {
     @MainActor private func grant(_ safari: XCUIApplication, app: XCUIApplication) {
         XCTAssertTrue(safari.wait(for: .runningForeground, timeout: 10))
         let grant = safari.buttons["Grant access"]
-        XCTAssertTrue(grant.waitForExistence(timeout: 10))
+        XCTAssertTrue(grant.waitUntilExists(timeout: 10))
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "hittable == true"), object: grant)], timeout: 10), .completed)
         grant.tap()
@@ -149,7 +149,7 @@ final class NextcloudAuthenticationTests: XCTestCase {
         settings(app); begin(identifier, app)
         let safari = browser()
         safari.buttons["Deny access"].tap()
-        XCTAssertTrue(safari.staticTexts["Access denied"].waitForExistence(timeout: 10))
+        XCTAssertTrue(safari.staticTexts["Access denied"].waitUntilExists(timeout: 10))
         app.activate()
         XCTAssertTrue(app.buttons["nextcloudCancel"].waitForExistence(timeout: 10))
         XCTAssertFalse(app.textFields["nextcloudHost"].isEnabled)

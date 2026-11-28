@@ -5,7 +5,7 @@ import Foundation
 /// pictures for the other: a far-ahead video track cannot consume the storage or
 /// progress needed to decode audio and produce its presentation mapping.
 actor FFmpegPlaybackMediaAdapter: PlaybackVideoDecoding {
-    enum Failure: Error { case noAudio, invalidFormat, concurrentRead, cancelled }
+    enum Failure: Error { case invalidFormat, cancelled }
     nonisolated let metadata: FFmpegMediaMetadata
     private let audioReader: FFmpegMediaReader?
     private let videoReader: FFmpegMediaReader?
@@ -13,18 +13,19 @@ actor FFmpegPlaybackMediaAdapter: PlaybackVideoDecoding {
     private var audioReading = false, videoReading = false, cancelled = false
     private let start: CMTime
 
-    static func open(input: any MediaByteLeaseSource, metadata: FFmpegMediaMetadata,
-                     audioTrackID: Int32? = nil, start: CMTime, owner: (any Actor)? = nil) async throws -> FFmpegPlaybackMediaAdapter {
+    /// `duration` replaces the demuxer's (`FFmpegMediaReader.open`).
+    static func open(input: any MediaByteLeaseSource, metadata: FFmpegMediaMetadata, audioTrackID: Int32? = nil,
+                     start: CMTime, duration: CMTime? = nil, owner: (any Actor)? = nil) async throws -> FFmpegPlaybackMediaAdapter {
         let selectedAudio = audioTrackID ?? metadata.selectedAudioTrackID
         var audio: FFmpegMediaReader?, video: FFmpegMediaReader?
         do {
             if let selectedAudio {
                 audio = try await FFmpegMediaReader.open(input: input.makeReadLease(),
-                    selection: .init(audioTrackID: selectedAudio, includeAudio: true, includeVideo: false), start: start)
+                    selection: .init(audioTrackID: selectedAudio, includeAudio: true, includeVideo: false), start: start, duration: duration)
             }
             if let selectedVideo = metadata.selectedVideoTrackID {
                 video = try await FFmpegMediaReader.open(input: input.makeReadLease(),
-                    selection: .init(videoTrackID: selectedVideo, includeAudio: false, includeVideo: true), start: start)
+                    selection: .init(videoTrackID: selectedVideo, includeAudio: false, includeVideo: true), start: start, duration: duration)
             }
             try Task.checkCancellation()
             return FFmpegPlaybackMediaAdapter(audio: audio, video: video, metadata: metadata, start: start, owner: owner)
@@ -56,7 +57,7 @@ actor FFmpegPlaybackMediaAdapter: PlaybackVideoDecoding {
 
     private func nextAudio() async throws -> FFmpegAudioReader.Chunk? {
         guard !cancelled else { throw Failure.cancelled }
-        guard !audioReading else { throw Failure.concurrentRead }
+        guard !audioReading else { throw NativePCMDecoder.Failure.concurrentRead }
         guard let audioReader else { return nil }
         audioReading = true; defer { audioReading = false }
         while let event = try await audioReader.next() {
@@ -67,7 +68,7 @@ actor FFmpegPlaybackMediaAdapter: PlaybackVideoDecoding {
     }
     func nextVideoFrame() async throws -> PlaybackVideoFrame? {
         guard !cancelled else { throw Failure.cancelled }
-        guard !videoReading else { throw Failure.concurrentRead }
+        guard !videoReading else { throw NativePCMDecoder.Failure.concurrentRead }
         guard let videoReader else { return nil }
         videoReading = true; defer { videoReading = false }
         while let event = try await videoReader.next() {
@@ -116,7 +117,7 @@ actor FFmpegPlaybackMediaAdapter: PlaybackVideoDecoding {
         }
         func next() async throws -> NativePCMDecoder.Packet? {
             guard let owner else { throw Failure.cancelled }
-            guard !reading else { throw Failure.concurrentRead }
+            guard !reading else { throw NativePCMDecoder.Failure.concurrentRead }
             reading = true; defer { reading = false }
             try await owner.checkActive()
             let chunk: FFmpegAudioReader.Chunk?

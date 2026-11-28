@@ -15,7 +15,7 @@ import XCTest
 
     private func tap(_ id: String, timeout: TimeInterval = 15) {
         let button = app.buttons[id]
-        XCTAssertTrue(button.waitForExistence(timeout: timeout), id + "\n" + app.debugDescription)
+        XCTAssertTrue(button.waitUntilExists(timeout: timeout), id + "\n" + app.debugDescription)
         button.tapWhenSettled()
     }
     private func destination(_ id: String, title: String) {
@@ -29,7 +29,7 @@ import XCTest
     /// subscriptions, among them feed 4.
     private func showsServerLibrary(_ expected: Bool) {
         destination("SubscriptionFragment", title: "Subscriptions")
-        XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitUntilExists(timeout: 20), app.debugDescription)
         if expected { XCTAssertTrue(app.buttons["subscriptionFeed-4"].waitForExistence(timeout: 20), app.debugDescription) }
         else { XCTAssertFalse(app.buttons["subscriptionFeed-4"].exists, app.debugDescription) }
     }
@@ -43,13 +43,13 @@ import XCTest
 
         destination("QueueFragment", title: "Queue")
         let action = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "episode-action-")).firstMatch
-        XCTAssertTrue(action.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(action.waitUntilExists(timeout: 20), app.debugDescription)
         waitLabel(action, "Play"); action.tapWhenSettled()
-        XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["miniPlayerOpen"].waitUntilExists(timeout: 15))
         waitLabel(app.buttons["miniPlayerPlay"], "Pause")
         // Requested while playing: it waits, and playback goes on.
         let requested = app.windows.matching(NSPredicate(format: "label == %@", "librarySwitch: requested")).firstMatch
-        XCTAssertTrue(requested.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(requested.waitUntilExists(timeout: 20), app.debugDescription)
         waitLabel(app.buttons["miniPlayerPlay"], "Pause")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "episode-action-")).firstMatch.exists,
                       "the standalone library's queue is still shown")
@@ -73,6 +73,6 @@ import XCTest
         showsServerLibrary(false)
         destination("QueueFragment", title: "Queue")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "episode-action-")).firstMatch
-            .waitForExistence(timeout: 20), "the standalone library's queue and data are unchanged")
+            .waitUntilExists(timeout: 20), "the standalone library's queue and data are unchanged")
     }
 }

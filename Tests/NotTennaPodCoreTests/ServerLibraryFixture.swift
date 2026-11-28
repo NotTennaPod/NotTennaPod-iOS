@@ -20,11 +20,12 @@ struct ServerLibraryFixture {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("ServerLibrary-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         url = directory.appendingPathComponent("library.sqlite")
-        store = try FeedLibraryStore(url: url)
         identity = ServerLibraryIdentity(libraryID: ContractIdentity.randomUUID(), serverURL: "http://127.0.0.1:1", serverID: nil,
                                          accountID: accountID, namespace: namespace, username: "alice", installID: installID, deviceMarker: nil)
+        // Provisioned on the closed library, as first attachment provisions it (`initializeServerLibrary(at:)`).
+        if server { try FeedLibraryStore.initializeServerLibrary(at: url, identity) }
+        store = try FeedLibraryStore(url: url)
         _ = FeedAuthentication(store: store, vault: vault)
-        if server { try await store.initializeServerLibrary(identity) }
         await ChangeOracleRegistry.install(store)
     }
 
@@ -44,14 +45,14 @@ struct ServerLibraryFixture {
                             : ParsedMedia(url: "https://media.example.test/\(title)/\(number).mp3", size: 1_000, durationMilliseconds: 600_000))
         }
         return FetchedFeed(feed: ParsedFeed(format: atom ? .atom : .rss, title: title, episodes: items), source: source,
-                           responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil)
+                           responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil).cataloged
     }
 
     /// Subscribes (`podcast.subscribe`) and applies a `created` resolution derived from the registration's op ID,
     /// as the server's first registration of a URL resolves.
     @discardableResult
     func subscribeRegistered(_ fetched: FetchedFeed = fetched()) async throws -> (feed: LibraryFeed, podcast: String, generation: String) {
-        let feed = try await store.insert(fetched)
+        let feed = try await store.insert(fetched.cataloged)
         let op = try registrationOp(feedID: feed.id)
         let ids = try created(op)
         try await store.resolveRegistration(opID: op, .init(podcastID: ids.podcast, generationID: ids.generation, mode: "created", decisionID: nil))
@@ -101,10 +102,14 @@ struct ServerLibraryFixture {
         let opID: String, author: String, registration: String, type: String, template: ContractJSON
     }
 
-    func drafts() throws -> [Draft] {
-        try rowsData("SELECT op_id || char(9) || author_id || char(9) || registration_op || char(9) || kind, template FROM ntp_drafts ORDER BY author_id, author_seq").map {
-            let parts = $0.0.split(separator: "\t").map(String.init)
-            return Draft(opID: parts[0], author: parts[1], registration: parts[2], type: parts[3], template: try ContractJSON.decode($0.1))
+    func drafts() throws -> [Draft] { try Self.drafts(at: url) }
+
+    /// The drafts of the library at `url`, in author order.
+    static func drafts(at url: URL) throws -> [Draft] {
+        try read(url, "SELECT op_id || char(9) || author_id || char(9) || registration_op || char(9) || kind, template FROM ntp_drafts ORDER BY author_id, author_seq").map {
+            let parts = ($0[0] ?? "").split(separator: "\t").map(String.init)
+            return Draft(opID: parts[0], author: parts[1], registration: parts[2], type: parts[3],
+                         template: try ContractJSON.decode(Data(base64Encoded: $0[1] ?? "") ?? Data()))
         }
     }
 
@@ -130,7 +135,10 @@ struct ServerLibraryFixture {
         return result
     }
 
-    func rows(_ sql: String) throws -> [[String?]] {
+    func rows(_ sql: String) throws -> [[String?]] { try Self.rows(at: url, sql) }
+
+    /// Rows of any SQLite database at `url` (a library's or its archive's `sync.sqlite`), read-only.
+    static func rows(at url: URL, _ sql: String) throws -> [[String?]] {
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else { throw FeedLibraryError.invalidLocation }
         defer { sqlite3_close(db) }

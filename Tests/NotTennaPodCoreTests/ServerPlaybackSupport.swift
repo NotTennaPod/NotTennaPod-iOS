@@ -64,8 +64,11 @@ final class StorePlayer: @unchecked Sendable {
         engineLoaded = true
     }
 
-    /// The person presses play: the intentional-play hook, after the engine started.
+    /// The person presses play: the intentional-play hook, after the engine started. A player restored after a relaunch
+    /// has no engine: Play loads its episode first, at the stored position under a new baseline (`beginPlayback`), as the
+    /// coordinator's Play loads when it has no generation.
     func play() async throws {
+        if !engineLoaded, let restored = session?.episodeID { try await load(restored) }
         guard let session, !playing else { return }
         playing = true
         _ = try await store.recordPlaybackIntent(sessionID: session.id, positionMilliseconds: position, durationMilliseconds: duration,
@@ -177,7 +180,7 @@ extension FeedLibraryStore {
     /// for a pull, for unit tests without a server).
     func retireOutboxForTesting(records: [ServerRecord] = [], outcomes: [String: String] = [:], accepted: [ServerAcceptedEntry] = [],
                                 history: ServerHistoryOracle? = nil) throws -> ServerUnitResult {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+        let context = try serverLibraryContext()
         let live = try serverExchangeState().cursor
         let log = live?.logID ?? ContractIdentity.randomUUID()
         let seq = (live?.seq ?? 0) + 1
@@ -190,4 +193,21 @@ extension FeedLibraryStore {
         return try applyServerUnit(ServerUnitInput(commit: ServerCommit(epoch: 1, seq: seq, accepted: accepted, slots: slots, records: records),
                                                    cursor: cursor, watermark: nil, now: 1_760_000_000_000), history: history, maxWork: nil)
     }
+}
+
+extension FeedLibraryStore {
+    /// The disposition (`refused`, `kept`, `ended`) of the refused-work record of `subject` (`ntp_refused`), nil when it has
+    /// none.
+    func refusedDispositionForTesting(_ subject: String) throws -> String? {
+        try database.rows("SELECT disposition FROM ntp_refused WHERE subject = ?", [.text(subject)]).first?.first?.text
+    }
+
+    /// A due leave or finalization's state as the recorder reads it: its own record, else (a finalization) its session's.
+    func refusalStateForTesting(of fact: ServerTransitionFact) throws -> ServerRefusedDisposition? { try refusals().state(of: fact) }
+}
+
+extension ServerLibraryFixture {
+    /// Each draft's kind and whether it is refused (`ntp_refused`) or waits behind one; add `ORDER BY d.author_seq` or a
+    /// `WHERE` on `d.` columns.
+    static let draftStates = "SELECT d.kind, CASE WHEN r.subject IS NULL THEN 'waiting' ELSE 'refused' END FROM ntp_drafts d LEFT JOIN ntp_refused r ON r.kind = 'draft' AND r.subject = d.op_id"
 }

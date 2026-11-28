@@ -49,7 +49,8 @@ extension LibraryViewController {
     }
 
     /// The log as a text file, through the share sheet: a header naming the app, the server address and the library
-    /// (never what a server answered, such as the account's name), then every entry.
+    /// (never what a server answered, such as the account's name), then every entry, then the queue copies kept in the
+    /// last 30 days (their titles only).
     private func shareServerSyncLog() {
         guard presentedViewController == nil, let open = openServerLibrary,
               let url = LibraryLocation(root: open.accounts.root, reference: .server(open.library.entry.id)).syncDatabase else { return }
@@ -62,10 +63,12 @@ extension LibraryViewController {
         stamp.locale = Locale(identifier: "en_US_POSIX"); stamp.dateFormat = "yyyy-MM-dd"
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("nottennapod-sync-log-\(stamp.string(from: Date())).txt")
         Task { [weak self] in
-            let entries = await Task.detached(priority: .userInitiated) { (try? ServerSyncLog.entries(syncDatabase: url)) ?? [] }.value
+            let (entries, safeguards) = await Task.detached(priority: .userInitiated) {
+                ((try? ServerSyncLog.entries(syncDatabase: url)) ?? [], (try? ServerSyncLog.queueSafeguards(syncDatabase: url, now: Date())) ?? [])
+            }.value
             var labels: [String: String] = [:]
-            for kind in Set(entries.map(\.kind)) { labels[kind] = ServerSyncLogText.label(kind) }
-            let text = ServerSyncLog.shareText(entries, header: header, label: { labels[$0] ?? $0 })
+            for kind in Set(entries.map(\.kind) + ["queue_safeguard"]) { labels[kind] = ServerSyncLogText.label(kind) }
+            let text = ServerSyncLog.shareText(entries, safeguards: safeguards, header: header, label: { labels[$0] ?? $0 })
             do { try Data(text.utf8).write(to: file, options: [.atomic, .completeFileProtection]) }
             catch { self?.showError(error); return }
             guard let self, presentedViewController == nil, serverSyncScreenVisible else { return }
@@ -88,7 +91,7 @@ extension LibraryViewController {
         list.onSubscribeAgain = { [weak self] url in self?.openFeedPage(url, manual: false) }
         list.onShowLog = { [weak self] in self?.openSettingsPage(.synchronizationLog) }
         list.onDismiss = { [weak self] item in self?.dismissServerAttention(item) }
-        list.onTryAgain = { [weak self] _ in self?.retryRefusedListening() }
+        list.onTryAgain = { [weak self] _ in self?.retryRefusedWork() }
         list.onKeepOnDevice = { [weak self] item in self?.keepListeningOnDevice(item) }
         list.onResize = { [weak self, weak list] in
             guard let self, let list, list.superview === content else { return }
@@ -133,8 +136,9 @@ extension LibraryViewController {
         }
     }
 
-    /// "Try again": Synchronize now, which tries the refused listening once more (PROTOCOL §6.13); refused again, the item stays.
-    private func retryRefusedListening() {
+    /// "Try again": Synchronize now, which tries what the server refused as too large once more (PROTOCOL §6.13); refused
+    /// again, the item stays.
+    private func retryRefusedWork() {
         guard let sync = (UIApplication.shared.delegate as? AppDelegate)?.serverSync else { return }
         Task { [weak self] in
             await sync.synchronizeNow()
@@ -147,7 +151,7 @@ extension LibraryViewController {
     private func keepListeningOnDevice(_ item: ServerAttentionItem) {
         guard let library else { return }
         Task { [weak self] in
-            do { try await library.keepRefusedListeningOnThisDevice(item) } catch { self?.showError(error) }
+            do { try await library.keepRefusedWork(item) } catch { self?.showError(error) }
             self?.reloadServerAttention()
         }
     }
@@ -287,11 +291,11 @@ extension LibraryViewController {
             return (Appearance.text("ntp_server_attention_recovery_title"),
                     problems > 0 ? Appearance.plural("ntp_server_attention_recovery_sum", problems)
                         : Appearance.text("ntp_server_attention_recovery_unknown_sum"))
-        case .refusedListening(let title):
+        case .refusedWork(.listening, let title):
             return (title ?? Appearance.text("ntp_server_attention_listening_title"), Appearance.text("ntp_server_attention_listening_sum"))
-        case .refusedTooLarge(let title):
+        case .refusedWork(.podcastChange, let title):
             return (title ?? Appearance.text("ntp_server_attention_too_large_title"), Appearance.text("ntp_server_attention_too_large_sum"))
-        case .refusedQueueAdd(let title):
+        case .refusedWork(.queueAddition, let title):
             return (title ?? Appearance.text("ntp_server_attention_queue_add_title"), Appearance.text("ntp_server_attention_queue_add_sum"))
         }
     }
@@ -362,11 +366,11 @@ extension LibraryViewController {
         }
         // What waits on this device is never dismissed: it is sent ("Try again") or, where it can be, kept here for good.
         switch item.kind {
-        case .refusedListening, .refusedQueueAdd:
+        case .refusedWork(let work, _) where work.keepable:
             actions.append(button("ntp_server_attention_keep_local", identifier: "serverAttentionKeep-\(item.identifier)") { [weak self] in
                 self?.onKeepOnDevice?(item)
             })
-        case .refusedTooLarge:
+        case .refusedWork:
             actions.append(log())
         default:
             actions.append(button("dismiss_label", identifier: "serverAttentionDismiss-\(item.identifier)") { [weak self] in self?.onDismiss?(item) })
@@ -378,7 +382,7 @@ extension LibraryViewController {
             })
         case .refusedChanges, .incompleteRecovery:
             actions.append(log())
-        case .refusedListening, .refusedQueueAdd, .refusedTooLarge:
+        case .refusedWork:
             actions.append(tryAgain())
         case .staleSubscription, .refusedURL:
             break

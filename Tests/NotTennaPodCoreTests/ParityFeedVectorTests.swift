@@ -85,7 +85,7 @@ import Testing
     @Test func feedCorpus() throws {
         let lines = try String(contentsOf: Self.vectors.appendingPathComponent("feeds/expected.jsonl"), encoding: .utf8)
             .split(separator: "\n")
-        #expect(lines.count == 2115)
+        #expect(lines.count == 2947)
         var failed: [String] = []
         for line in lines {
             let row = try Self.decode(Data(line.utf8))

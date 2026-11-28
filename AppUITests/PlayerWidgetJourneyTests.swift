@@ -38,41 +38,66 @@ import XCTest
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot)
     }
 
-    /// Subscribes to the fixture feed, downloads its episode, plays it and pauses it at about 20 s.
-    private func preparePausedEpisode() {
+    /// Subscribes to the fixture feed, downloads its episode, plays it until the player shows `seconds` and pauses it.
+    /// The buttons journey needs about 20 s to rewind from; the others only an episode paused after it played.
+    private func preparePausedEpisode(playedTo seconds: Int = 2) {
         app.launch()
-        XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["navigationMore"].waitUntilExists(timeout: 15))
         app.buttons["navigationMore"].tapWhenSettled(); app.buttons["Add podcast"].tapWhenSettled(); app.buttons["addRSS"].tapWhenSettled()
         let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tapWhenSettled()
+        XCTAssertTrue(address.waitUntilExists(timeout: 5)); address.tapWhenSettled()
         address.typeTextSettled("http://127.0.0.1:59431/feed.xml?format=mp3&run=widget-\(library)")
         app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tapWhenSettled()
+        XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 15)); app.buttons["subscribeFeed"].tapWhenSettled()
         let action = app.buttons["episode-action-1"]
-        XCTAssertTrue(action.waitForExistence(timeout: 10))
+        XCTAssertTrue(action.waitUntilExists(timeout: 10))
         XCTAssertEqual(action.label, "Download"); action.tapWhenSettled()
         label(action, "Play", timeout: 30); action.tapWhenSettled()
-        XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["miniPlayerOpen"].waitUntilExists(timeout: 15))
         label(app.buttons["miniPlayerPlay"], "Pause")
         app.buttons["miniPlayerOpen"].tapWhenSettled()
         let position = app.staticTexts["playerPosition"]
-        until("played to 20 s", timeout: 40) { self.seconds(position.label).map { $0 >= 20 } == true }
+        until("played to \(seconds) s", timeout: TimeInterval(seconds) + 20) { self.seconds(position.label).map { $0 >= seconds } == true }
         app.buttons["playerPlay"].tapWhenSettled(); label(app.buttons["playerPlay"], "Play")
     }
 
-    /// The Home Screen in edit mode, as a person gets there: long-press AntennaPod's icon, "Edit Home Screen".
+    /// The Home Screen in edit mode, as a person also gets there: a long press on an empty part of the Home Screen
+    /// (the app stays alive in the background). A long press on NotTennaPod's own icon while the app runs leaves
+    /// Springboard busy past XCTest's 60 s idle limit, twice (measured: 62.8 s against 1.9 s here). The empty place is
+    /// found among the icons on screen, not assumed.
     private func editHomeScreen(file: StaticString = #filePath, line: UInt = #line) {
         XCUIDevice.shared.leaveApp()
-        // AntennaPod's app icon, not its widget (also an "NotTennaPod" icon, valued "Widget").
+        // NotTennaPod's app icon, not its widget (also a "NotTennaPod" icon, valued "Widget"): the Home Screen is up.
         let icon = springboard.icons.matching(NSPredicate(format: "identifier == %@ AND NOT (value CONTAINS[c] %@)",
                                                           "NotTennaPod", "Widget")).firstMatch
         XCTAssertTrue(icon.waitForExistence(timeout: 10), springboard.debugDescription, file: file, line: line)
-        var pages = 0
-        while !icon.isHittable && pages < 6 { springboard.swipeLeft(); pages += 1 }
-        icon.press(forDuration: 1.5)
-        let edit = springboard.buttons["Edit Home Screen"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5), springboard.debugDescription, file: file, line: line)
-        edit.tapWhenSettled()
+        guard let empty = emptyHomeScreenPoint() else {
+            XCTFail("No empty place on the Home Screen to long-press\n\(springboard.debugDescription)", file: file, line: line)
+            return
+        }
+        springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: empty.x, dy: empty.y)).press(forDuration: 1.5)
+        XCTAssertTrue(springboard.buttons["Done"].waitForExistence(timeout: 5), "edit mode\n\(springboard.debugDescription)",
+                      file: file, line: line)
+    }
+
+    /// A point of the Home Screen at least 24 pt from every icon, widget and the dock, away from the status bar and
+    /// the home indicator, read from one snapshot of Springboard.
+    private func emptyHomeScreenPoint() -> CGPoint? {
+        guard let snapshot = try? springboard.snapshot() else { return nil }
+        var taken: [CGRect] = []
+        func walk(_ node: XCUIElementSnapshot) {
+            if node.elementType == .icon || node.identifier == "Dock" { taken.append(node.frame.insetBy(dx: -24, dy: -24)) }
+            node.children.forEach(walk)
+        }
+        walk(snapshot)
+        let screen = snapshot.frame
+        for y in stride(from: 0.2, through: 0.8, by: 0.05) {
+            for x in stride(from: 0.2, through: 0.8, by: 0.15) {
+                let point = CGPoint(x: screen.width * x, y: screen.height * y)
+                if !taken.contains(where: { $0.contains(point) }) { return point }
+            }
+        }
+        return nil
     }
 
     /// Edit → Add Widget → search "NotTennaPod" → the medium size → Add Widget. With `promptsForUserConfiguration`
@@ -84,16 +109,16 @@ import XCTest
     private func addWidget(size: String, file: StaticString = #filePath, line: UInt = #line) {
         editHomeScreen(file: file, line: line)
         let edit = springboard.buttons["Edit"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5), springboard.debugDescription, file: file, line: line)
+        XCTAssertTrue(edit.waitUntilExists(timeout: 5), springboard.debugDescription, file: file, line: line)
         edit.tapWhenSettled()
         let menuItem = springboard.buttons["Add Widget"]
-        XCTAssertTrue(menuItem.waitForExistence(timeout: 5), springboard.debugDescription, file: file, line: line)
+        XCTAssertTrue(menuItem.waitUntilExists(timeout: 5), springboard.debugDescription, file: file, line: line)
         menuItem.tapWhenSettled()
         let search = springboard.searchFields["Search Widgets"]
-        XCTAssertTrue(search.waitForExistence(timeout: 10), springboard.debugDescription, file: file, line: line)
+        XCTAssertTrue(search.waitUntilExists(timeout: 10), springboard.debugDescription, file: file, line: line)
         search.tapWhenSettled(); search.typeTextSettled("NotTennaPod")
         let result = springboard.cells["NotTennaPod"]
-        XCTAssertTrue(result.waitForExistence(timeout: 10), springboard.debugDescription, file: file, line: line)
+        XCTAssertTrue(result.waitUntilExists(timeout: 10), springboard.debugDescription, file: file, line: line)
         result.tapWhenSettled()
         let chosenSize = springboard.buttons.matching(NSPredicate(format: "value CONTAINS %@", size)).firstMatch
         var swipes = 0
@@ -101,7 +126,7 @@ import XCTest
         XCTAssertTrue(chosenSize.isHittable, springboard.debugDescription, file: file, line: line)
         // The size page's button reads " Add Widget" (a symbol, then the words).
         let add = springboard.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Add Widget")).firstMatch
-        XCTAssertTrue(add.waitForExistence(timeout: 5), springboard.debugDescription, file: file, line: line)
+        XCTAssertTrue(add.waitUntilExists(timeout: 5), springboard.debugDescription, file: file, line: line)
         add.tapWhenSettled()
         addTeardownBlock { @MainActor in self.removeWidget() }
     }
@@ -152,7 +177,7 @@ import XCTest
         // A failed step can leave "Widget settings" open and the Home Screen in edit mode.
         if springboard.sliders.firstMatch.exists || springboard.switches.firstMatch.exists {
             springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.09)).tap()
-            _ = springboard.switches.firstMatch.waitForNonExistence(timeout: 5)
+            _ = springboard.switches.firstMatch.waitUntilGone(timeout: 5)
         }
         if springboard.buttons["Done"].exists { springboard.buttons["Done"].tapWhenSettled() }
         XCUIDevice.shared.leaveApp()
@@ -167,11 +192,11 @@ import XCTest
             _ = settledFrame(of: widget)
             widget.press(forDuration: 0.8)
             let remove = springboard.buttons["com.apple.springboardhome.application-shortcut-item.remove-widget"]
-            XCTAssertTrue(remove.waitForExistence(timeout: 5), springboard.debugDescription)
+            XCTAssertTrue(remove.waitUntilExists(timeout: 5), springboard.debugDescription)
             remove.tapWhenSettled()
             let confirm = springboard.alerts.buttons["Remove"]
-            if confirm.waitForExistence(timeout: 5) { confirm.tapWhenSettled() }
-            if springboard.buttons["Done"].waitForExistence(timeout: 2) { springboard.buttons["Done"].tapWhenSettled() }
+            if confirm.waitUntilExists(timeout: 5) { confirm.tapWhenSettled() }
+            if springboard.buttons["Done"].waitUntilExists(timeout: 2) { springboard.buttons["Done"].tapWhenSettled() }
             removed += 1
         }
         XCTAssertFalse(widgets.firstMatch.exists, "NotTennaPod widget left on the Home Screen\n\(springboard.debugDescription)")
@@ -179,10 +204,10 @@ import XCTest
 
     private func closeSettingsAndEditing() {
         springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.09)).tap()
-        XCTAssertTrue(springboard.switches.firstMatch.waitForNonExistence(timeout: 5), springboard.debugDescription)
+        XCTAssertTrue(springboard.switches.firstMatch.waitUntilGone(timeout: 5), springboard.debugDescription)
         XCTAssertFalse(springboard.sliders.firstMatch.exists, springboard.debugDescription)
         let done = springboard.buttons["Done"]
-        if done.waitForExistence(timeout: 5) { done.tapWhenSettled() }
+        if done.waitUntilExists(timeout: 5) { done.tapWhenSettled() }
         XCTAssertTrue(done.waitForNonExistence(timeout: 5), springboard.debugDescription)
     }
 
@@ -191,7 +216,7 @@ import XCTest
         _ = settledFrame(of: anchor)
         anchor.press(forDuration: 1.5)
         let edit = springboard.buttons["Edit Widget"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5), springboard.debugDescription)
+        XCTAssertTrue(edit.waitUntilExists(timeout: 5), springboard.debugDescription)
         edit.tapWhenSettled()
     }
 
@@ -235,7 +260,7 @@ import XCTest
     /// the speed dialog, whose player agrees with the widget.
     func testWidgetShowsTheEpisodeAndItsButtonsControlThePlayer() throws {
         restoreHomeScreenAndControlCenter()
-        preparePausedEpisode()
+        preparePausedEpisode(playedTo: 20)
         addMediumWidget()
         // "Widget settings": Android's rows in its order, all off by default, Opacity 100 %.
         let opacity = springboard.sliders.firstMatch
@@ -260,7 +285,7 @@ import XCTest
 
         // The paused episode with the row in Android's order.
         let episode = springboard.staticTexts[title]
-        XCTAssertTrue(episode.waitForExistence(timeout: 15), springboard.debugDescription)
+        XCTAssertTrue(episode.waitUntilExists(timeout: 15), springboard.debugDescription)
         let play = springboard.buttons["Play"]
         XCTAssertTrue(play.waitForExistence(timeout: 5), springboard.debugDescription)
         let row = ["Playback speed", "Rewind", "Play", "Fast-forward", "Skip episode"].map { springboard.buttons[$0] }
@@ -330,9 +355,9 @@ import XCTest
         // Playback speed opens the app with its speed dialog; the app's player agrees with the widget.
         springboard.buttons["Playback speed"].tapWhenSettled()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
-        XCTAssertTrue(app.descendants(matching: .any)["speedDialog"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.descendants(matching: .any)["speedDialog"].waitUntilExists(timeout: 10), app.debugDescription)
         app.buttons["speedPreset-0"].tapWhenSettled()
-        XCTAssertTrue(app.descendants(matching: .any)["speedDialog"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["speedDialog"].waitUntilGone(timeout: 5))
         let appPlay = app.buttons["playerPlay"].exists ? app.buttons["playerPlay"] : app.buttons["miniPlayerPlay"]
         XCTAssertEqual(appPlay.label, "Play")
         if app.staticTexts["playerPosition"].exists {
@@ -350,12 +375,12 @@ import XCTest
         try widgetReadabilityMatrix(narrow: true)
         // The narrow widget keeps its real intent capability through the rendering change.
         springboard.buttons["Play"].tapWhenSettled()
-        XCTAssertTrue(springboard.buttons["Pause"].waitForExistence(timeout: 15), springboard.debugDescription)
+        XCTAssertTrue(springboard.buttons["Pause"].waitUntilExists(timeout: 15), springboard.debugDescription)
         app.activate()
         label(app.buttons["playerPlay"].exists ? app.buttons["playerPlay"] : app.buttons["miniPlayerPlay"], "Pause")
         XCUIDevice.shared.leaveApp()
         springboard.buttons["Pause"].tapWhenSettled()
-        XCTAssertTrue(springboard.buttons["Play"].waitForExistence(timeout: 15), springboard.debugDescription)
+        XCTAssertTrue(springboard.buttons["Play"].waitUntilExists(timeout: 15), springboard.debugDescription)
         app.activate()
         label(app.buttons["playerPlay"].exists ? app.buttons["playerPlay"] : app.buttons["miniPlayerPlay"], "Play")
     }
@@ -413,11 +438,17 @@ import XCTest
         let controls = narrow ? ["Play"] : ["Playback speed", "Rewind", "Play", "Fast-forward", "Skip episode"]
         XCTAssertTrue(springboard.buttons["Play"].waitForExistence(timeout: 15), springboard.debugDescription)
         _ = settledFrame(of: springboard.buttons["Play"])
+        if narrow {
+            // Android's small layout (`WidgetUpdater`): the extended row stays hidden though its four buttons are on.
+            for hidden in ["Playback speed", "Rewind", "Fast-forward", "Skip episode"] {
+                XCTAssertFalse(springboard.buttons[hidden].exists, "\(name): the small widget shows \(hidden)")
+            }
+        }
         let progress = springboard.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "^\\d\\d:\\d\\d:\\d\\d / \\d\\d:\\d\\d:\\d\\d$")).firstMatch
         var regions: [(String, CGRect, Double)] = []
         if !narrow {
             let episode = springboard.staticTexts[title]
-            XCTAssertTrue(episode.waitForExistence(timeout: 15), springboard.debugDescription)
+            XCTAssertTrue(episode.waitUntilExists(timeout: 15), springboard.debugDescription)
             XCTAssertTrue(progress.waitForExistence(timeout: 5), springboard.debugDescription)
             regions += [("title", episode.frame, 3), ("progress", progress.frame, 3)]
         }
@@ -474,7 +505,7 @@ import XCTest
         if springboard.collectionViews["add-sheet-collection-view"].exists { springboard.buttons["Close"].tap() }
         if addControl.exists {
             springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.86)).tap()
-            _ = addControl.waitForNonExistence(timeout: 5)
+            _ = addControl.waitUntilGone(timeout: 5)
         }
         if springboard.buttons["Add Controls"].exists { XCUIDevice.shared.press(.home) }
         XCTAssertTrue(springboard.buttons["Add Controls"].waitForNonExistence(timeout: 5), springboard.debugDescription)
@@ -532,7 +563,7 @@ import XCTest
         // the iOS 27.0 Simulator, so scroll to it; right after installation the list may not have it yet, so close
         // the gallery and open it again (about two minutes in all).
         let gallery = springboard.collectionViews["add-sheet-collection-view"]
-        XCTAssertTrue(gallery.waitForExistence(timeout: 10), springboard.debugDescription)
+        XCTAssertTrue(gallery.waitUntilExists(timeout: 10), springboard.debugDescription)
         var attempts = 0
         while !(control.waitForExistence(timeout: 2) && control.isHittable) && attempts < 40 {
             if attempts % 4 == 3 {
@@ -552,7 +583,7 @@ import XCTest
         // Leave Control Center's edit mode with a tap low on the screen.
         XCTAssertTrue(gallery.waitForNonExistence(timeout: 10), springboard.debugDescription)
         springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.86)).tap()
-        XCTAssertTrue(addControl.waitForNonExistence(timeout: 5), springboard.debugDescription)
+        XCTAssertTrue(addControl.waitUntilGone(timeout: 5), springboard.debugDescription)
         XCTAssertTrue(control.waitForExistence(timeout: 10), springboard.debugDescription)
         until("off while paused") { (control.value as? String) == "Off" }
         attach("control-off")

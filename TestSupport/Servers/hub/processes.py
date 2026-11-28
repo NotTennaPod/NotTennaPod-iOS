@@ -4,12 +4,21 @@ from __future__ import annotations
 import os
 import json
 import fcntl
+import importlib.util
 import signal
 import subprocess
 import threading
 import time
 import uuid
 from pathlib import Path
+
+# The group scan and the wait for a group to empty are Tools/process_groups.py's (shared with the validation lock);
+# whom to trust, when and how to signal, and what to keep stay here.
+_spec = importlib.util.spec_from_file_location("ntp_process_groups", Path(__file__).resolve().parents[3] / "Tools" / "process_groups.py")
+_process_groups = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_process_groups)
+group_members = _process_groups.group_members
+wait_until_gone = _process_groups.wait_until_gone
 
 
 def birth(pid: int, timeout: float = 5) -> str:
@@ -153,11 +162,8 @@ def finish_owned_group(entry: dict, timeout: float = 5) -> dict:
             _signal_group(pid, signal.SIGTERM)
         except OSError as error:
             raise RuntimeError(f"owned group {pid}: {operation} failed (errno {error.errno}); authenticated members {members}") from error
-    condition = threading.Event()
-    deadline = time.monotonic() + timeout
-    while members and time.monotonic() < deadline:
-        condition.wait(0.02)
-        members = group_members(pid)
+    if members:
+        members = wait_until_gone(lambda: group_members(pid), timeout)
     forced = bool(members)
     if members:
         members = verify_owned_group(entry)  # Re-authenticate; a group that has exited since needs no SIGKILL.
@@ -166,10 +172,7 @@ def finish_owned_group(entry: dict, timeout: float = 5) -> dict:
             _signal_group(pid, signal.SIGKILL)
         except OSError as error:
             raise RuntimeError(f"owned group {pid}: SIGKILL failed (errno {error.errno}); authenticated members {members}") from error
-        deadline = time.monotonic() + 10
-        while members and time.monotonic() < deadline:
-            condition.wait(0.02)
-            members = group_members(pid)
+        members = wait_until_gone(lambda: group_members(pid), 10)
     if members:
         raise RuntimeError(f"test-owned group {pid} did not exit: {members}")
     try:
@@ -237,13 +240,6 @@ def _signal_group(group: int, sig: int) -> None:
             raise
 
 
-def group_members(group: int, timeout: float = 5) -> list[int]:
-    # Zombies have exited and cannot write evidence. Never examine or signal unrelated process groups.
-    answer = subprocess.run(["ps", "-axo", "pid=,pgid=,stat="], capture_output=True, text=True, check=True, timeout=timeout)
-    return [int(parts[0]) for line in answer.stdout.splitlines()
-            if len(parts := line.split()) == 3 and int(parts[1]) == group and not parts[2].startswith("Z")]
-
-
 def finish_process(process: subprocess.Popen, timeout: float = 20, graceful: bool = False) -> dict:
     """Processes must have been spawned with start_new_session=True. Always reap after forced kill."""
     lock = getattr(process, "_ntp_finish_lock", None)
@@ -276,11 +272,7 @@ def _finish_process(process: subprocess.Popen, timeout: float, graceful: bool) -
     if members:
         forced = True
         _signal_group(group, signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        condition = threading.Event()
-        while members and time.monotonic() < deadline:
-            condition.wait(0.02)
-            members = group_members(group)
+        members = wait_until_gone(lambda: group_members(group), 10)
     process.wait(timeout=10)
     if members:
         raise RuntimeError(f"test-owned process group {group} did not exit: {members}")

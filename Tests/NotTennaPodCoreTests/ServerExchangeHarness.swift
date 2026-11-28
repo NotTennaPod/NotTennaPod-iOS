@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Testing
 @testable import NotTennaPodCore
 
@@ -96,9 +97,10 @@ final class FeedRegistry: @unchecked Sendable {
     }
 }
 
-/// The pinned server for exchange tests: like the recording harness's process, but it can be
-/// stopped and started again on the same data directory and port (an outage, a restart), or
-/// replaced by an empty server.
+/// The pinned server for the host tests: the NotTennaPod server pinned in `TestSupport/Server/server-version.txt`, built by
+/// `Tools/ntp-server.sh` from an archived copy of the sibling checkout, started with a fresh data directory on a free
+/// loopback port. It can be stopped and started again on the same data directory and port (an outage, a restart), or
+/// replaced by an empty server. A missing checkout or toolchain fails the test loudly; nothing is skipped.
 final class ExchangeServer: @unchecked Sendable {
     let port: UInt16
     let directory: URL
@@ -110,10 +112,53 @@ final class ExchangeServer: @unchecked Sendable {
 
     private init(port: UInt16, directory: URL) { self.port = port; self.directory = directory }
 
+    static var repositoryRoot: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+
+    /// Builds the pinned server once (the script caches it in `.work/ntp-server/<commit>/`). `NTP_SERVER_BINARY` names a
+    /// prebuilt one instead: PROTOCOL §16 release candidate (`Tools/acceptance.sh`), as the web's suites take it.
+    static func binary() throws -> URL {
+        if let candidate = ProcessInfo.processInfo.environment["NTP_SERVER_BINARY"], !candidate.isEmpty {
+            guard FileManager.default.isExecutableFile(atPath: candidate) else {
+                throw HarnessError.server("NTP_SERVER_BINARY=\(candidate) is not an executable server binary")
+            }
+            return URL(fileURLWithPath: candidate)
+        }
+        let script = Process()
+        script.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        script.arguments = [repositoryRoot.appendingPathComponent("Tools/ntp-server.sh").path]
+        let output = Pipe(), errors = Pipe()
+        script.standardOutput = output; script.standardError = errors
+        try script.run()
+        let path = output.fileHandleForReading.readDataToEndOfFile()
+        let failure = errors.fileHandleForReading.readDataToEndOfFile()
+        script.waitUntilExit()
+        guard script.terminationStatus == 0 else {
+            throw HarnessError.server("Tools/ntp-server.sh failed: " + String(decoding: failure, as: UTF8.self))
+        }
+        return URL(fileURLWithPath: String(decoding: path, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func freePort() throws -> UInt16 {
+        let socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard socket >= 0 else { throw HarnessError.server("no socket") }
+        defer { close(socket) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        address.sin_port = 0
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(socket, $0, length) } }
+        guard bound == 0 else { throw HarnessError.server("bind failed") }
+        _ = withUnsafeMutablePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(socket, $0, &length) } }
+        return UInt16(bigEndian: address.sin_port)
+    }
+
     static func start() async throws -> ExchangeServer {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ntp-exchange-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let server = ExchangeServer(port: try NTPServerProcess.freePort(), directory: directory)
+        let server = ExchangeServer(port: try freePort(), directory: directory)
         try await server.launch()
         return server
     }
@@ -121,7 +166,7 @@ final class ExchangeServer: @unchecked Sendable {
     /// Starts the process on the data directory (kept across `stop(keepingData: true)`).
     func launch() async throws {
         let process = Process()
-        process.executableURL = try NTPServerProcess.binary()
+        process.executableURL = try Self.binary()
         process.arguments = ["--listen", "127.0.0.1:\(port)", "--data-dir", data.path, "--dev-allow-loopback-feeds", "--refresh-interval", "24h"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -164,7 +209,7 @@ final class ExchangeServer: @unchecked Sendable {
     /// Runs the server binary's own command with the server stopped (`backup`, `restore`).
     func command(_ arguments: [String]) throws -> String {
         let process = Process()
-        process.executableURL = try NTPServerProcess.binary()
+        process.executableURL = try Self.binary()
         process.arguments = arguments
         let output = Pipe()
         process.standardOutput = output; process.standardError = output
@@ -262,26 +307,30 @@ final class ExchangePhone: @unchecked Sendable {
 
     static func attach(_ world: ExchangeWorld, name: String, recoverable: Bool = false,
                        network: (any ServerSyncNetworkGate)? = nil) async throws -> ExchangePhone {
+        try await attach(server: world.server, root: world.root, name: name, recoverable: recoverable, network: network)
+    }
+
+    /// A new phone of `username` on `server`, its library under `root`.
+    static func attach(server: ExchangeServer, root: URL, name: String, username: String = "alice", password: String = "alice-password-1",
+                       recoverable: Bool = false, network: (any ServerSyncNetworkGate)? = nil) async throws -> ExchangePhone {
         let secrets = recoverable ? MemoryServerSecrets() : nil
         let nonce = ContractIdentity.randomUUID()
-        let installation = try await world.server.signIn(nonce: nonce)
+        let installation = try await server.signIn(username: username, password: password, nonce: nonce)
         let token = installation.client.token ?? ""
         let libraryID = ContractIdentity.randomUUID()
-        let location = LibraryLocation(root: world.root, reference: .server(libraryID))
+        let location = LibraryLocation(root: root, reference: .server(libraryID))
         // Provisioning: the library's database as a server library, its store closed.
         try location.prepare()
-        let provisioning = try FeedLibraryStore(url: location.database)
-        try await provisioning.initializeServerLibrary(ServerLibraryIdentity(
-            libraryID: libraryID, serverURL: world.server.base.absoluteString, serverID: "test", accountID: installation.accountID,
-            namespace: installation.namespace, username: "alice", installID: installation.installID,
+        try FeedLibraryStore.initializeServerLibrary(at: location.database, ServerLibraryIdentity(
+            libraryID: libraryID, serverURL: server.base.absoluteString, serverID: "test", accountID: installation.accountID,
+            namespace: installation.namespace, username: username, installID: installation.installID,
             deviceMarker: try secrets?.deviceMarker() ?? ContractIdentity.randomUUID()))
-        try await provisioning.close()
         try secrets?.saveInstallation(.init(transportNonce: nonce, token: token, device: DevicePhone.device), library: libraryID, install: installation.installID)
-        let client = ServerClient(address: ServerAddress(entered: world.server.base.absoluteString)!)
+        let client = ServerClient(address: ServerAddress(entered: server.base.absoluteString)!)
         let snapshot = try await ServerAttachSnapshotDownload(client: client, token: token, installID: installation.installID,
                                                               folder: location.staging!.appendingPathComponent("attach")).run()
         let box = TokenBox(token)
-        let transport = ProxyTransport(HTTPServerExchangeTransport(base: world.server.base, network: network,
+        let transport = ProxyTransport(HTTPServerExchangeTransport(base: server.base, network: network,
                                                                    token: { try await box.current() }))
         let vault = MemoryCredentialVault()
         try await ServerExchangeAttachApplier(vault: { vault }, transport: { _ in transport })
@@ -539,10 +588,10 @@ extension FeedLibraryStore {
     @discardableResult
     func appendFactForTesting(type: String, targets: [ServerFactTarget], payload: ContractObject, dependencies: [String] = [],
                               overlays: [ServerOverlay] = [], now: Date = Date()) throws -> String {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+        let context = try serverLibraryContext()
         let time = try milliseconds(now)
         return try database.transaction {
-            try ServerOutboxWriter(database: database, context: context, failAfter: nil)
+            try ServerOutboxWriter(database: database, context: context)
                 .appendFact(type: type, targets: targets, payload: payload, dependencies: dependencies, overlays: overlays,
                             clientTime: time, now: time)
         }

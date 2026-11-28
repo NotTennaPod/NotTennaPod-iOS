@@ -80,6 +80,10 @@ import Testing
         }
     }
 
+    /// Through the app's selection (`processedIfSupported`, as `ApplicationPlaybackEngine` calls it) and the coordinator:
+    /// Media3 admits no audio for these files, so none is presented, and the episode ends normally and is saved as
+    /// played, paused or playing. While playing, presentation is advanced through whatever is written, so a source
+    /// that wrongly plays audio is told apart from one that fails to end.
     @MainActor @Test(arguments: 0..<9, [false, true])
     func coordinatorCompletesAndPersistsWithoutPresentingAudio(index: Int, play: Bool) async throws {
         let (_, bytes) = try reference(index * 2)
@@ -105,18 +109,27 @@ import Testing
             let output = SampleBufferPCMOutputTests.Transport(); outputs.append(output); return output
         })
         let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), resolveFactory: { _, selected in
-            try await factory.make(.remote(selected, proxy: proxy, credentials: credentials))
+            try #require(try await factory.processedIfSupported(url: selected, proxy: proxy, credentials: credentials,
+                userAgent: HTTPUserAgent.unversioned))
         }, positionTicker: PCMPlaybackEngineTests.Ticker(), now: { 5000 })
         let player = PlaybackCoordinator(store: store, engine: engine, preferences: { _ in
             var result = PlaybackPreferences(); result.end.smartMarkAsPlayedSeconds = 0; return result
         }, clock: { Date(timeIntervalSince1970: 5) })
         do {
             try await player.select(episodeID: 1, play: play)
-            let deadline = ContinuousClock.now + .seconds(5)
-            while player.phase != .idle, ContinuousClock.now < deadline { await Task.yield() }
-            try #require(player.phase == .idle, "Empty source must end normally: \(player.phase)")
+            let deadline = ContinuousClock.now + .seconds(10)
+            while player.phase != .idle, ContinuousClock.now < deadline {
+                // Present whatever was written, as the renderer would.
+                for output in outputs where output.playing {
+                    let written = output.buffers.reduce(Int64(0)) { $0 + Int64($1.sampleCount) }
+                    if output.currentTime.value < written { output.advance(written) }
+                }
+                await Task.yield()
+            }
             try #require(outputs.count == 1)
-            #expect(outputs[0].buffers.isEmpty && !outputs[0].playing)
+            #expect(outputs[0].buffers.isEmpty, "\(outputs[0].buffers.count) buffers of audio presented where Media3 admits none")
+            try #require(player.phase == .idle, "Empty source must end normally: \(player.phase)")
+            #expect(!outputs[0].playing)
             #expect(try await store.episode(id: 1)?.userState.playState == .played)
             engine.unload(); try await store.close()
             let reopened = try FeedLibraryStore(url: database)
@@ -135,7 +148,8 @@ import Testing
         let directory = URL.temporaryDirectory.appendingPathComponent("empty-native-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let factory = PCMPlaybackFactory(cacheDirectory: directory, makeTransport: { NativeSampleBufferTransport(muted: true) })
-        let source = try await factory.make(.remote(server.url, proxy: PodcastProxy()))
+        let source = try #require(try await factory.processedIfSupported(url: server.url, proxy: PodcastProxy(), credentials: nil,
+            userAgent: HTTPUserAgent.unversioned))
         for start: Int64 in [0, 1500] {
             let session = try await source.make(positionMilliseconds: start,
                 parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))

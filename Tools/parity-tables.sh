@@ -9,10 +9,9 @@
 # Tools/ntp-server.sh.
 set -euo pipefail
 root=${0:A:h:h}
-top=${root%%/.work/*}
 commit=$(grep -v '^#' $root/TestSupport/Server/server-version.txt | head -1 | tr -d '[:space:]')
-checkout=${NTP_SERVER_CHECKOUT:-${top:h}/NotTennaPod-Server}
-go=${NTP_GO:-$checkout/.work/toolchains/go/bin/go}
+checkout=$(sh $root/Tools/checkouts.sh server)
+go=$(sh $root/Tools/checkouts.sh go)
 [[ -x $go ]] || { print -u2 "parity-tables: no Go toolchain at $go (set NTP_GO)"; exit 1 }
 mkdir -p $root/.work
 tmp=$(mktemp -d $root/.work/parity-tables.XXXXXX)

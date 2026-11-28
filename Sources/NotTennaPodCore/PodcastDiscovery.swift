@@ -208,7 +208,6 @@ public struct DiscoveryCountries: Sendable {
         names = codes.keys.sorted(by: JavaString.precedes)
     }
     public func name(for code: String) -> String? { displayNames[code] }
-    public func code(for name: String) -> String? { codes[name] }
 
     /// ArrayAdapter's filter: case-insensitive prefix of the name or of one of its words.
     public func matches(_ typed: String) -> [String] {

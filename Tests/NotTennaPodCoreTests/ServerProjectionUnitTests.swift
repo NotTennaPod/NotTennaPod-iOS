@@ -325,7 +325,7 @@ extension ServerProjectionUnitTests {
             ServerRecord(entity: "account", id: account, fieldGroup: "discovery_policy", value: ["new_episodes_action": "queue"]),
             ServerRecord(entity: "account", id: account, fieldGroup: "queue_policy", value: ["enqueue_location": "front", "keep_sorted": true, "sort_order": "episode_title_a_z"])])
         #expect(result.accountPoliciesChanged)
-        let policies = try #require(try await fixture.store.serverAccountPolicies())
+        let policies = try await fixture.store.serverAccountPolicies()
         #expect(policies.newEpisodesAction == .queue && policies.enqueueLocation == .front && policies.keepSorted)
         await fixture.close()
     }

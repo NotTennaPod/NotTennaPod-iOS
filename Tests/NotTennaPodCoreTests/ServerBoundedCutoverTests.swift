@@ -442,9 +442,9 @@ import Testing
         #expect(try await store.search(query: "Arriving 250").episodes.count == 1, "the new episodes are found")
         #expect(try await store.statistics().feeds.first { $0.feedID == podcast.id }?.episodes == 301)
         let unit = try #require(report.units.first)
-        // The reveal's derived writes, exactly: each revealed episode's key row and its podcast's counts once (schema 21).
+        // The reveal's derived writes, exactly: each revealed episode's key row once.
         let derived = try await DerivedWriteBudgetTests.take(store)
-        #expect(derived.keyUpdates == Array(repeating: "hidden", count: 300) && derived.countWrites == 300 && derived.keyInserts == 0, "\(derived)")
+        #expect(derived.keyUpdates == Array(repeating: "hidden", count: 300) && derived.keyInserts == 0 && derived.keyDeletes == 0, "\(derived)")
         // Besides clearing the 300 episodes' hidden marks, the unit writes only the rest (its rows written less the derived
         // rows and the test log's own rows).
         let canonical = unit.rowsWritten - derived.derivedWrites - derived.entries

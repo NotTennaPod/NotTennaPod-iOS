@@ -61,11 +61,11 @@ struct ArtworkCacheTests {
         let environment = ProxyNetworkEnvironment(configuration: .init())
         let access = MobileImageAccess(preferences: preferences, network: network,
             proxyConfiguration: { environment.newClientConfiguration() }, cache: URLCache(memoryCapacity: 0, diskCapacity: 0))
-        let previous = (EpisodeArtworkView.remoteLoader, ArtworkImageCache.fetchAllowance, ArtworkImageCache.unrestrictedNetwork)
+        let previous = (EpisodeArtworkView.remoteLoader, ArtworkImageCache.admittedFetch, ArtworkImageCache.unrestrictedNetwork)
         EpisodeArtworkView.remoteLoader = { try await access.load($0) }
-        ArtworkImageCache.fetchAllowance = { try await access.fetchAllowance() }
+        ArtworkImageCache.admittedFetch = { fetch in try await access.admitted(fetch) ?? nil }
         ArtworkImageCache.unrestrictedNetwork = { try await access.waitUntilUnrestricted() }
-        defer { (EpisodeArtworkView.remoteLoader, ArtworkImageCache.fetchAllowance, ArtworkImageCache.unrestrictedNetwork) = previous }
+        defer { (EpisodeArtworkView.remoteLoader, ArtworkImageCache.admittedFetch, ArtworkImageCache.unrestrictedNetwork) = previous }
         try await body(network, preferences)
     }
 

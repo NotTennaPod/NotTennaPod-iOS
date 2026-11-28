@@ -182,8 +182,13 @@ targets:
     platform: iOS
     sources:
       - AppTests
+      # The widget extension's configuration intent, so its saved-data identifiers are pinned where it is declared.
+      - Widget/PlayerWidgetConfigurationIntent.swift
       - Tests/NotTennaPodCoreTests/OPMLReaderTests.swift
       - Tests/NotTennaPodCoreTests/LargeAndroidLibrary.swift
+      # The frozen full reads the incremental screens are compared with (the drawer's order and counters).
+      - Tests/NotTennaPodCoreTests/Reference/FullReloadReference.swift
+      - Tests/NotTennaPodCoreTests/Reference/ScreenReference.swift
       - Tests/NotTennaPodCoreTests/OPMLImportTests.swift
       - path: Tests/NotTennaPodCoreTests/Fixtures/OPMLFixtures
         type: folder
@@ -217,6 +222,8 @@ targets:
       - Tests/NotTennaPodCoreTests/PlaybackTimelineResetTests.swift
       - Tests/NotTennaPodCoreTests/SharedStreamingCacheTests.swift
       - Tests/NotTennaPodCoreTests/MediaStreamingTimeoutTests.swift
+      - Tests/NotTennaPodCoreTests/TestSeeds.swift
+      - Tests/NotTennaPodCoreTests/HandBuiltFetch.swift
       - Tests/NotTennaPodCoreTests/ProgressiveStreamingRecoveryTests.swift
       - Tests/NotTennaPodCoreTests/UnknownDurationStreamingRecoveryTests.swift
       - Tests/NotTennaPodCoreTests/MP3XingMetadataTests.swift
@@ -289,13 +296,18 @@ targets:
       - Tests/NotTennaPodCoreTests/PCMLocalSourceSelectionTests.swift
       # Heard speed and skip-silence on the iOS renderer.
       - Tests/NotTennaPodCoreTests/HeardPlaybackRateTests.swift
+      # Elementary MP3, ADTS and FLAC that AudioFileStream refuses, identified as Android does, and played.
+      - Tests/NotTennaPodCoreTests/ElementaryIdentificationTests.swift
+      - Tests/NotTennaPodCoreTests/PrefixedElementaryRouteTests.swift
+      # An HLS episode through the app's routing: one detection, AVPlayer on the playlist's address.
+      - Tests/NotTennaPodCoreTests/HLSRouteTests.swift
       - path: Tests/NotTennaPodCoreTests/Fixtures/HeardRate
         type: folder
         buildPhase: resources
       - Tests/NotTennaPodCoreTests/NativeLocalAudioSourceTests.swift
       - Tests/NotTennaPodCoreTests/MP4StartupSourceTests.swift
       - Tests/NotTennaPodCoreTests/MP4EditedStartupTests.swift
-      - Tests/NotTennaPodCoreTests/NativePCMDecoderTests.swift
+      - Tests/NotTennaPodCoreTests/PCMReferenceDecoderTests.swift
       - path: Tests/NotTennaPodCoreTests/Fixtures/silence-processor-oracle.json
         buildPhase: resources
       - Tests/NotTennaPodCoreTests/PCMInputTimelineTests.swift
@@ -367,6 +379,8 @@ targets:
       - Tests/NotTennaPodCoreTests/PCMParameterTransitionTests.swift
       - Tests/NotTennaPodCoreTests/NativePCMFileEndTests.swift
       - Tests/NotTennaPodCoreTests/PCMTestFixture.swift
+      - Tests/NotTennaPodCoreTests/PCMTestSources.swift
+      - Tests/NotTennaPodCoreTests/PlaybackTestWaits.swift
       - Tests/NotTennaPodCoreTests/NativeMP3PCMDecoderTests.swift
       - Tests/NotTennaPodCoreTests/NativeMP3PacketParserTests.swift
       - Tests/NotTennaPodCoreTests/MP3SeekAdmissionTests.swift
@@ -475,9 +489,10 @@ targets:
     type: bundle.ui-testing
     platform: iOS
     sources:
-      # The video fixture server's Python cache is local build output, not a test resource.
+      # The fixture servers in AppUITests/Fixtures run on the Mac (Tools/test-fixtures.sh), so neither they, their media
+      # nor their Python cache belong in the runner's bundle.
       - path: AppUITests
-        excludes: ["**/__pycache__"]
+        excludes: ["**/__pycache__", "Fixtures/**"]
       # Journeys that need a server whose responses the test controls while the app is terminated.
       - Tests/NotTennaPodCoreTests/LoopbackHTTPServer.swift
     dependencies:
@@ -510,13 +525,29 @@ schemes:
       preActions:
         - name: Start UI-test fixture servers
           settingsTarget: NotTennaPod
+          # Xcode ignores a pre-action's exit status, so the start leaves a receipt the UI test bundle checks before
+          # any test runs (AppUITests/FixtureRunGate.swift). The run is named by the command that runs xcodebuild:
+          # TEST_RUNNER_NTP_FIXTURE_RUN, a new value for every invocation, which this script inherits and xcodebuild
+          # passes to the test runner as NTP_FIXTURE_RUN. Any earlier receipt for this Simulator is removed first; a
+          # run without a value, or with one already used here, starts nothing; only a verified start publishes a
+          # receipt, naming this run and the process running it (this script's parent).
           script: |
-            mkdir -p "$SRCROOT/.work/test-fixtures"
-            "$SRCROOT/Tools/test-fixtures.sh" start "$TARGET_DEVICE_IDENTIFIER" > "$SRCROOT/.work/test-fixtures/pre-action.log" 2>&1
+            runs="$SRCROOT/.work/test-fixtures/runs"; log="$SRCROOT/.work/test-fixtures/pre-action.log"; run="${TEST_RUNNER_NTP_FIXTURE_RUN:-}"
+            if ! { mkdir -p "$runs" && rm -f "$runs/$TARGET_DEVICE_IDENTIFIER.receipt.json"; }; then
+              echo "test-fixtures: the pre-action could not remove the earlier receipt in $runs" > "$log"; exit 1
+            fi
+            if [ -z "$run" ]; then
+              echo "test-fixtures: this test invocation names no run; start it as TEST_RUNNER_NTP_FIXTURE_RUN=\$(uuidgen) xcodebuild test ... (docs/TESTING.md). A run from Xcode's Test action names none, so the journeys do not run from it." > "$log"; exit 1
+            fi
+            if grep -qxF "$run" "$runs/$TARGET_DEVICE_IDENTIFIER.used" 2>/dev/null || ! echo "$run" >> "$runs/$TARGET_DEVICE_IDENTIFIER.used"; then
+              echo "test-fixtures: the run $run was used before on this Simulator, or cannot be recorded; give every invocation a new TEST_RUNNER_NTP_FIXTURE_RUN" > "$log"; exit 1
+            fi
+            NTP_FIXTURE_INVOCATION="$run" NTP_FIXTURE_INVOKER=$PPID "$SRCROOT/Tools/test-fixtures.sh" start "$TARGET_DEVICE_IDENTIFIER" > "$log" 2>&1
       postActions:
         - name: Stop UI-test fixture servers
           settingsTarget: NotTennaPod
           script: |
+            rm -f "$SRCROOT/.work/test-fixtures/runs/$TARGET_DEVICE_IDENTIFIER.receipt.json"
             "$SRCROOT/Tools/test-fixtures.sh" stop "$TARGET_DEVICE_IDENTIFIER" > "$SRCROOT/.work/test-fixtures/post-action.log" 2>&1
       environmentVariables:
         PLAYBACK_VIDEO_FIXTURE_URL: http://127.0.0.1:59421

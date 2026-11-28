@@ -7,11 +7,7 @@ final class DownloadLogTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18776/feed.xml?session=\(session)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 10)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18776/feed.xml?session=\(session)")
         let download = app.buttons["episode-action-1"]
         XCTAssertTrue(download.waitForExistence(timeout: 10)); XCTAssertEqual(download.label, "Download"); download.tap()
         // Android reports the failed download with its message ("Download of "…" failed." with Details),
@@ -54,7 +50,7 @@ final class DownloadLogTests: XCTestCase {
         XCTAssertTrue(app.buttons["downloadLogClear"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["No download log"].exists)
         app.terminate(); app.launch(); openLog(app)
-        XCTAssertTrue(app.staticTexts["No download log"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["No download log"].waitUntilExists(timeout: 5))
     }
     @MainActor private func openLog(_ app: XCUIApplication) {
         app.buttons["navigationMore"].tap(); app.otherElements["morePopup"].buttons["Downloads"].tap()

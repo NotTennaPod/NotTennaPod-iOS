@@ -163,6 +163,50 @@
       }
     },
     {
+      "name": "ticks.mov",
+      "sha256": "0bbe12151a2e608920e2295fdead4ad9cf79e767245f2f79941bad8a2555995e",
+      "sampleRate": 44100,
+      "channels": 2,
+      "contentSeconds": 30.0,
+      "remuxedFrom": "ticks.m4a",
+      "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+      "arguments": [
+        "-i",
+        "ticks.m4a",
+        "-map",
+        "0:a",
+        "-c",
+        "copy",
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-f",
+        "mov",
+        "-movflags",
+        "+faststart"
+      ],
+      "probe": {
+        "programs": [],
+        "stream_groups": [],
+        "streams": [
+          {
+            "codec_name": "aac",
+            "sample_rate": "44100",
+            "channels": 2,
+            "duration": "30.000000"
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "duration": "30.000000",
+          "size": "228862"
+        }
+      }
+    },
+    {
       "name": "gaps.mp3",
       "sha256": "5473d089344de92f62d985d3a0af08d6bd956b776fc080377146686cc9f46c10",
       "sampleRate": 44100,
@@ -200,6 +244,52 @@
           "size": "102210"
         }
       }
+    },
+    {
+      "name": "ticks.flac",
+      "sha256": "a5226e6cac9985b8ce770fff50ff24e2b2c8a57d3adfa86a16f2aa91ab2cf1cc",
+      "sampleRate": 48000,
+      "channels": 1,
+      "contentSeconds": 30.0,
+      "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+      "arguments": [
+        "-i",
+        "<synthesized wav>",
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-c:a",
+        "flac",
+        "-compression_level",
+        "5"
+      ]
+    },
+    {
+      "name": "ticks.opus",
+      "sha256": "203988bc974ec1bd18a0f40f61ca94fd5bf67ff7793feed6402baa146a7d35c8",
+      "sampleRate": 48000,
+      "channels": 1,
+      "contentSeconds": 30.0,
+      "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+      "arguments": [
+        "-i",
+        "<synthesized wav>",
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "64k",
+        "-f",
+        "ogg"
+      ]
     }
   ]
 }

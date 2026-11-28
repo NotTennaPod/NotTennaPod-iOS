@@ -1,7 +1,7 @@
 import UIKit
 import NotTennaPodCore
 
-// List (Queue, Inbox, Episodes, History, Favorites, a podcast) and Downloads swipe actions.
+// List swipe actions: Queue, Inbox, Episodes, History, Favorites, a podcast and Downloads (Android's one `SwipeActions`).
 extension LibraryViewController {
     private var inboxSwipeScreen: SwipeScreen? {
         guard !isPreview else { return nil }
@@ -11,6 +11,7 @@ extension LibraryViewController {
         case .destination(.inbox): .inbox
         case .destination(.episodes): .episodes
         case .destination(.favorites): .favorites
+        case .destination(.downloads): .downloads
         case .feed: .feed
         default: nil
         }
@@ -48,23 +49,20 @@ extension LibraryViewController {
                 await self?.performOrdinaryInboxSwipe(decision, model: model, target: target)?.value
             })
     }
-    /// The screen whose swipe configuration a row uses; Home's See what's new rows use the Inbox's (source
-    /// `SwipeActions(this, InboxFragment.TAG)`). `home`: the Home section the row is in (an episode can have a row in
-    /// New and one in Downloads, each with its section's settings).
+    /// The screen whose swipe configuration a row uses; Home's See what's new rows use the Inbox's and its Downloads rows
+    /// Downloads' (source `SwipeActions(this, InboxFragment.TAG)`, `DownloadsSection`). `home`: the Home section the row
+    /// is in (an episode can have a row in New and one in Downloads, each with its section's settings).
     func swipeScreen(for episodeID: Int64, home: EpisodeSelectionScope? = nil) -> SwipeScreen? {
-        inboxSwipeScreen ?? (home == .inbox ? .inbox : nil)
+        inboxSwipeScreen ?? (home == .inbox ? .inbox : home == .downloads ? .downloads : nil)
     }
     private func swipeFilter(for episodeID: Int64, home: EpisodeSelectionScope?) -> FeedEpisodeFilter {
-        inboxSwipeScreen == nil && home == .inbox ? .init(values: ["new"]) : inboxSwipeFilter
+        guard inboxSwipeScreen == nil, let screen = swipeScreen(for: episodeID, home: home) else { return inboxSwipeFilter }
+        return screen.fixedSwipeFilter ?? .init()
     }
-    func isDownloadsRow(_ episodeID: Int64, home: EpisodeSelectionScope? = nil) -> Bool {
-        if case .destination(.downloads) = path.last { return true }
-        return home == .downloads
-    }
-    /// A podcast's list and the Queue detach swiping during selection (`FeedItemlistFragment`, `QueueFragment:560`);
-    /// the other lists keep it (`EpisodesListFragment`).
+    /// A podcast's list, the Queue and Downloads detach swiping during selection (`FeedItemlistFragment`,
+    /// `QueueFragment:560`, `CompletedDownloadsFragment`); the other lists keep it (`EpisodesListFragment`).
     private func swipeDetached(_ screen: SwipeScreen) -> Bool {
-        (screen == .feed || screen == .queue) && feedSelection.active
+        (screen == .feed || screen == .queue || screen == .downloads) && feedSelection.active
     }
     func inboxSwipeConfiguration(_ direction: EpisodeSwipeDirection, episodeID: Int64,
                                  home: EpisodeSelectionScope? = nil) -> EpisodeRowSwipe.Configuration? {
@@ -149,59 +147,5 @@ extension LibraryViewController {
         case .none, .markWithUndo, .removeHistory: break
         }
         return nil
-    }
-
-    func showDownloadsSwipeSettings() {
-        guard let downloadPreferences else { return }
-        present(DownloadsSwipeSettingsController.make(value: downloadPreferences.value.swipe) { [weak self] draft in
-            do { var value = downloadPreferences.value; value.swipe = draft; try downloadPreferences.update(value) }
-            catch { self?.showError(error) }
-        }, animated: true)
-    }
-    func downloadsSwipeConfiguration(_ direction: EpisodeSwipeDirection, episodeID: Int64,
-                                     home: EpisodeSelectionScope? = nil) -> EpisodeRowSwipe.Configuration? {
-        guard isDownloadsRow(episodeID, home: home), !feedSelection.active, presentedViewController == nil,
-              let preferences = downloadPreferences, preferences.value.swipe?.enabled != false,
-              let item = episodeListItems([episodeID]).first else { return nil }
-        let action = preferences.value.swipe?.action(direction)
-        return .init(action: action, removes: action?.removesFromDownloads(item) ?? false)
-    }
-    func performDownloadsSwipe(_ direction: EpisodeSwipeDirection, episodeID: Int64, home: EpisodeSelectionScope? = nil) {
-        _ = acceptDownloadsSwipe(direction, episodeID: episodeID, home: home)?()
-    }
-    /// A Downloads swipe settled as the finger lifts (`acceptInboxSwipe`).
-    func acceptDownloadsSwipe(_ direction: EpisodeSwipeDirection, episodeID: Int64,
-                              home: EpisodeSelectionScope? = nil) -> EpisodeRowSwipe.Accepted? {
-        guard downloadsSwipeConfiguration(direction, episodeID: episodeID, home: home) != nil else { return nil }
-        guard let action = downloadPreferences?.value.swipe?.action(direction) else {
-            return { [weak self] in self?.showDownloadsSwipeSettings(); return nil }
-        }
-        // The row's model, its deletion target and the operation are settled now, as on the other lists: a later change
-        // to the episode (a sync, replaced media) neither reverses the operation nor redirects a deletion.
-        guard let captured = captureAction(episodeID) else { return nil }
-        let item = contextItem(captured.model)
-        // Toggle played is the lists' swipe mark (`TogglePlaybackStateSwipeAction`): it keeps the position, sends no
-        // manual sync action and offers no Undo on Downloads, whose filter it never leaves.
-        if action == .played {
-            guard let coordinator = inboxSwipeCoordinator else { return nil }
-            let mark: EpisodeSwipeMark = item.episode.userState.playState == .unplayed ? .markPlayed : .markUnplayed
-            return { [weak self] in
-                guard let self else { return nil }
-                return Task { [weak self] in
-                    _ = await coordinator.perform(model: captured.model, action: mark, target: captured.deletionTarget, offersUndo: false)
-                    await self?.settleLibraryChanges()
-                }
-            }
-        }
-        let operation = action.action(for: item)
-        return { [weak self] in
-            guard let self, let operation else { return nil }
-            // Delete removes only the captured file, also after a local folder's warning.
-            let performed = performEpisodeListAction(operation, ids: [episodeID], captured: captured, guardedSwipe: true)
-            return Task { [weak self] in
-                await performed?.value
-                await self?.settleLibraryChanges()
-            }
-        }
     }
 }

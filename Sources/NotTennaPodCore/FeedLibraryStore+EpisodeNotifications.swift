@@ -72,7 +72,7 @@ extension FeedLibraryStore {
 
     private func writeEpisodeNotification(_ feed: LibraryFeed, baseline: NewEpisodeNotificationBaseline) throws -> PendingEpisodeNotification? {
         // A server library notifies once per release of its discovery ledger instead (PROTOCOL §9.9, `deliverServerReleases`).
-        guard serverContext == nil else { return nil }
+        guard !isServerLibrary else { return nil }
         if let pending = try loadEpisodeNotification(feedID: feed.id, requestID: baseline.requestID) { return pending }
         guard feed.keepUpdated && feed.showEpisodeNotification, baseline.counted(feed.id),
               try database.scalar("SELECT count(*) FROM feeds WHERE id = ?", [.integer(feed.id)]) == 1, try !isHiddenFeed(feed.id) else { return nil }
@@ -160,7 +160,7 @@ extension FeedLibraryStore {
     /// Feeds with episode notifications on (`keepUpdated && showEpisodeNotification`), in any subscription state.
     private func notifyingFeedIDs() throws -> Set<Int64> {
         var ids: Set<Int64> = []
-        for row in try database.rows("SELECT f.id, f.record FROM feeds f" + (hiddenFeedsCondition("f.id").map { " WHERE " + $0 } ?? "")) {
+        for row in try database.rows("SELECT f.id, f.record FROM feeds f WHERE " + LibraryVisibility.feedShown("f.id")) {
             let feed: CounterFeed = try decode(row[1])
             guard row[0].integer == feed.id else { throw FeedLibraryError.corruptRecord }
             if feed.keepUpdatedValue ?? true, feed.showEpisodeNotificationValue ?? false { ids.insert(feed.id) }
@@ -180,9 +180,9 @@ extension FeedLibraryStore {
         var counts: [Int64: Int] = [:]
         // Count from a projection: avoid retaining every feed's full episode
         // metadata/artwork/chapters in memory for a single notification baseline.
-        // A server library counts only what the screens show: no hidden podcast, no staged episode.
-        let hiddenEpisodes = serverContext != nil ? " AND id NOT IN (SELECT episode_id FROM ntp_hidden_episodes)" : ""
-        for row in try database.rows("SELECT f.id, f.record FROM feeds f" + (hiddenFeedsCondition("f.id").map { " WHERE " + $0 } ?? "")) {
+        // Only what the screens show counts: no hidden podcast, no staged episode (`LibraryVisibility`).
+        let hiddenEpisodes = " AND " + LibraryVisibility.episodeShown("episodes.id")
+        for row in try database.rows("SELECT f.id, f.record FROM feeds f WHERE " + LibraryVisibility.feedShown("f.id")) {
             try Task.checkCancellation()
             guard let id = row[0].integer else { throw FeedLibraryError.corruptRecord }
             if !selected.isEmpty && !selected.contains(id) { continue }

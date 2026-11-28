@@ -698,9 +698,9 @@ struct ServerSynchronizationSettingsViewTests {
             .init(kind: .refusedURL(url: "https://example.test/other.xml", podcastTitle: "Pea", ownerTitle: "Queue"), ids: ["u-1"], createdAt: 3),
             .init(kind: .refusedChanges(count: 2), ids: ["x-1", "x-2"], createdAt: 2),
             .init(kind: .incompleteRecovery(problems: 3), ids: ["r-1"], createdAt: 1),
-            .init(kind: .refusedListening(episodeTitle: "An episode whose listening could not be synchronized"), ids: ["l-1"], createdAt: 0),
-            .init(kind: .refusedTooLarge(podcastTitle: "Pea"), ids: ["d-1"], createdAt: 0),
-            .init(kind: .refusedQueueAdd(episodeTitle: "An episode added to the queue"), ids: ["q-1"], createdAt: 0),
+            .init(kind: .refusedWork(.listening, title: "An episode whose listening could not be synchronized"), ids: ["l-1"], createdAt: 0),
+            .init(kind: .refusedWork(.podcastChange, title: "Pea"), ids: ["d-1"], createdAt: 0),
+            .init(kind: .refusedWork(.queueAddition, title: "An episode added to the queue"), ids: ["q-1"], createdAt: 0),
         ]
         let words: [String: (String, String)] = [
             "s-1": ("A podcast with a long title that needs two lines on a phone",
@@ -748,16 +748,16 @@ struct ServerSynchronizationSettingsViewTests {
                     #expect(frame.minX >= inset - 0.5 && frame.maxX <= width - inset + 0.5 && frame.maxY <= list.bounds.height + 0.5)
                     // What waits on this device is never dismissed: "Keep only on this device" (or the log) takes Dismiss's place.
                     let leadingID = switch item.kind {
-                    case .refusedListening, .refusedQueueAdd: "serverAttentionKeep-\(id)"
-                    case .refusedTooLarge: "serverAttentionLog-\(id)"
+                    case .refusedWork(let work, _) where work.keepable: "serverAttentionKeep-\(id)"
+                    case .refusedWork: "serverAttentionLog-\(id)"
                     default: "serverAttentionDismiss-\(id)"
                     }
                     let dismiss: UIButton = try #require(find(leadingID, in: list))
-                    if item.waits { #expect(find("serverAttentionDismiss-\(id)", in: list, as: UIButton.self) == nil) }
+                    if case .refusedWork = item.kind { #expect(find("serverAttentionDismiss-\(id)", in: list, as: UIButton.self) == nil) }
                     let primaryID: String? = switch item.kind {
                     case .staleSubscription: "serverAttentionSubscribe-\(id)"
                     case .refusedChanges, .incompleteRecovery: "serverAttentionLog-\(id)"
-                    case .refusedListening, .refusedQueueAdd, .refusedTooLarge: "serverAttentionRetry-\(id)"
+                    case .refusedWork: "serverAttentionRetry-\(id)"
                     case .refusedURL: nil
                     }
                     #expect(find("serverAttentionSubscribe-\(id)", in: list, as: UIButton.self) == nil || primaryID?.hasPrefix("serverAttentionSubscribe") == true)

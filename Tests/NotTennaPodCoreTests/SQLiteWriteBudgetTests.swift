@@ -279,11 +279,9 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let location = LibraryLocation(root: root, reference: .server(ContractIdentity.randomUUID()))
         try location.prepare()
-        let store = try FeedLibraryStore(url: location.database)
-        try await store.initializeServerLibrary(ServerLibraryIdentity(libraryID: ContractIdentity.randomUUID(), serverURL: "http://127.0.0.1:1",
+        try FeedLibraryStore.initializeServerLibrary(at: location.database, ServerLibraryIdentity(libraryID: ContractIdentity.randomUUID(), serverURL: "http://127.0.0.1:1",
             serverID: nil, accountID: ContractIdentity.randomUUID(), namespace: ContractIdentity.randomUUID(), username: "alice",
             installID: ContractIdentity.randomUUID(), deviceMarker: nil))
-        try await store.close()
         let seed = try LibrarySQLite(url: location.database)
         try seed.transaction {
             for index in 0..<20_000 {

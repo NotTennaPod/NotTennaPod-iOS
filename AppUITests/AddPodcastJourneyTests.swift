@@ -16,7 +16,7 @@ import XCTest
     private func openAddPodcast() {
         app.buttons["navigationMore"].tapWhenSettled()
         let item = app.otherElements["morePopup"].buttons["Add podcast"]
-        XCTAssertTrue(item.waitForExistence(timeout: 5)); item.tapWhenSettled()
+        XCTAssertTrue(item.waitUntilExists(timeout: 5)); item.tapWhenSettled()
         XCTAssertTrue(app.buttons["addRSS"].waitForExistence(timeout: 10))
     }
     private func waitForLabel(_ element: XCUIElement, _ label: String, timeout: TimeInterval = 15) {
@@ -27,7 +27,7 @@ import XCTest
     private func discoverMenu(_ item: String) {
         app.buttons["discoverOverflow"].tapWhenSettled()
         let button = app.buttons[item]
-        XCTAssertTrue(button.waitForExistence(timeout: 5)); button.tapWhenSettled()
+        XCTAssertTrue(button.waitUntilExists(timeout: 5)); button.tapWhenSettled()
     }
     private func focused(_ field: XCUIElement) {
         let focus = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasKeyboardFocus == true"), object: field)
@@ -36,7 +36,7 @@ import XCTest
     private func addByAddress(_ address: String) {
         app.buttons["addRSS"].tapWhenSettled()
         let field = app.textFields["rssAddress"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5)); field.tapWhenSettled(); field.typeTextSettled(address)
+        XCTAssertTrue(field.waitUntilExists(timeout: 5)); field.tapWhenSettled(); field.typeTextSettled(address)
         app.buttons["Confirm"].tapWhenSettled()
     }
 
@@ -59,13 +59,13 @@ import XCTest
 
         discoverMenu("discoverSelectCountry")
         let field = app.textFields["selectCountryField"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.waitUntilExists(timeout: 5))
         XCTAssertEqual(field.value as? String, "United States") // the current (device) country
         field.tapWhenSettled()
         // Focusing clears the field, so typing filters from scratch.
         field.typeTextSettled("Germ")
         let germany = app.buttons["Germany"]
-        XCTAssertTrue(germany.waitForExistence(timeout: 5)); germany.tapWhenSettled()
+        XCTAssertTrue(germany.waitUntilExists(timeout: 5)); germany.tapWhenSettled()
         app.buttons["selectCountryOK"].tapWhenSettled()
         waitForLabel(app.buttons["discoverResult-0"], "Deutsch Show 01, Artist 01")
 
@@ -85,11 +85,11 @@ import XCTest
         waitForLabel(app.staticTexts["discoverMessage"], "You selected to hide suggestions.")
         app.buttons["discoverOverflow"].tapWhenSettled()
         let hide = app.buttons["discoverHide"]
-        XCTAssertTrue(hide.waitForExistence(timeout: 5)); XCTAssertTrue(hide.isSelected)
+        XCTAssertTrue(hide.waitUntilExists(timeout: 5)); XCTAssertTrue(hide.isSelected)
         hide.tapWhenSettled()
         waitForLabel(app.buttons["discoverResult-0"], "Deutsch Show 01, Artist 01")
         app.buttons["toolbarBack"].tapWhenSettled()
-        XCTAssertTrue(app.otherElements["discoverScreen"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.otherElements["discoverScreen"].waitUntilGone(timeout: 5))
         waitForLabel(app.staticTexts["screenTitle"], "Home")
     }
 
@@ -100,7 +100,7 @@ import XCTest
         waitForLabel(first, "Top Show 01")
         first.tapWhenSettled()
         let subscribe = app.buttons["subscribeFeed"]
-        XCTAssertTrue(subscribe.waitForExistence(timeout: 15), app.debugDescription); subscribe.tapWhenSettled()
+        XCTAssertTrue(subscribe.waitUntilExists(timeout: 15), app.debugDescription); subscribe.tapWhenSettled()
         XCTAssertTrue(app.buttons["feedInformation"].waitForExistence(timeout: 10))
         openAddPodcast()
         waitForLabel(app.buttons["quickDiscoveryItem-0"], "Top Show 02")
@@ -113,7 +113,7 @@ import XCTest
         let box = app.textFields["addPodcastSearchField"]
         box.tapWhenSettled(); box.typeTextSettled("shared\n")
         let first = app.buttons["onlineSearchResult-0"]
-        XCTAssertTrue(first.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(first.waitUntilExists(timeout: 15), app.debugDescription)
         // Oracle small_both: score order, ties in the source's HashMap order.
         let titles = ["Alpha (PI)", "PI Result 01", "Shared One (PI)", "Shared Two (PI)", "PI Result 04",
                       "Apple Result 04", "PI Result 06", "Apple Result 06"]
@@ -124,13 +124,13 @@ import XCTest
         XCTAssertEqual(app.staticTexts["onlineSearchProvider"].label, "Results by Apple, Podcast Index")
         XCTAssertEqual(app.textFields["onlineSearchQuery"].value as? String, "shared")
         app.buttons["toolbarBack"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["addSearchFyyd"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["addSearchFyyd"].waitUntilExists(timeout: 5))
         // performSearch cleared the box.
         XCTAssertNotEqual(box.value as? String, "shared")
 
         app.buttons["addSearchFyyd"].tapWhenSettled()
         let query = app.textFields["onlineSearchQuery"]
-        XCTAssertTrue(query.waitForExistence(timeout: 5))
+        XCTAssertTrue(query.waitUntilExists(timeout: 5))
         XCTAssertNotEqual(query.value as? String, "shared") // the Add-box text is not carried over
         query.typeTextSettled("fyyd\n")
         waitForLabel(app.buttons["onlineSearchResult-0"], "fyyd One, F1")
@@ -138,7 +138,7 @@ import XCTest
         XCTAssertTrue(app.buttons["onlineSearchResult-3"].label.hasPrefix("fyyd Four"))
         XCTAssertEqual(app.staticTexts["onlineSearchProvider"].label, "Results by fyyd")
         app.buttons["onlineSearchResult-0"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 15), app.debugDescription)
     }
 
     /// Add by RSS address: validation, a website with several feeds (chooser in Android order), and a
@@ -152,21 +152,21 @@ import XCTest
         focused(field)
         field.typeTextSettled(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 9) + "http://127.0.0.1:18820/pages/website-many-links.html")
         app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.otherElements["feedChooser"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.otherElements["feedChooser"].waitUntilExists(timeout: 15), app.debugDescription)
         XCTAssertEqual(app.staticTexts["feedChooserTitle"].label, "Subscriptions")
         let labels = ["MP3 Feed (renamed)", "Comments", "AAC Feed", "http://127.0.0.1:18820/feeds/atom.xml"]
         for (index, label) in labels.enumerated() { XCTAssertEqual(app.buttons["feedChooserRow-\(index)"].label, label) }
         XCTAssertFalse(app.buttons["feedChooserRow-4"].exists)
         app.buttons["feedChooserRow-2"].tapWhenSettled()
         let subscribe = app.buttons["subscribeFeed"]
-        XCTAssertTrue(subscribe.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(subscribe.waitUntilExists(timeout: 15), app.debugDescription)
         XCTAssertTrue(app.staticTexts["AAC Feed"].exists || app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "AAC Feed")).count > 0)
         app.otherElements["feedPreviewCard"].buttons["toolbarBack"].firstMatch.tapWhenSettled()
         XCTAssertTrue(app.otherElements["feedPreviewCard"].waitForNonExistence(timeout: 5))
 
         addByAddress("http://127.0.0.1:18820/pages/website-no-links.html")
         let ok = app.buttons["feedPreviewErrorConfirm"]
-        XCTAssertTrue(ok.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(ok.waitUntilExists(timeout: 15), app.debugDescription)
         XCTAssertEqual(app.staticTexts["sourceMessageTitle"].label, "Error")
         let message = app.staticTexts["sourceMessage"].label
         XCTAssertTrue(message.hasPrefix("The address you entered is a website address, not a podcast RSS address."), message)
@@ -175,14 +175,14 @@ import XCTest
         XCTAssertFalse(app.buttons["Retry"].exists)
         app.buttons["feedErrorEditURL"].tapWhenSettled()
         let edit = app.textFields["editFeedURLField"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        XCTAssertTrue(edit.waitUntilExists(timeout: 5))
         XCTAssertEqual(edit.value as? String, "http://127.0.0.1:18820/pages/website-no-links.html")
         // The field is focused with the caret after the address (a tap would move the caret).
         focused(edit)
         edit.typeTextSettled(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "no-links.html".count) + "one-link.html")
         app.buttons["feedErrorEditConfirm"].tapWhenSettled()
         // One feed link opens that feed directly.
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 15), app.debugDescription)
         XCTAssertFalse(app.otherElements["feedChooser"].exists)
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Only Feed")).count > 0
                       || app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Only Feed")).count > 0, app.debugDescription)

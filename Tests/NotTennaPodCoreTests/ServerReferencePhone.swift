@@ -461,15 +461,30 @@ extension ServerChangeSetCaptureTests.Run {
         try expectFact(side, wire, Self.playStateFacts, before: before, made: true, "a mark")
     }
 
-    /// A favorite set to what the episode shows already is no change and no fact.
+    /// An explicit Add or Remove favorite is the person's latest word on the episode (PROTOCOL §7.1: among explicit
+    /// writes the last in order wins): for an episode of a podcast the account knows (registered, or its registration
+    /// pending) it is a fact with the value asked for, also when the episode shows that value already, since another
+    /// device may have changed it meanwhile. Elsewhere a favorite set to what the episode shows already is no change and
+    /// no fact.
     func favorite(_ side: Side, _ episode: Int64, _ value: Bool) async throws {
         guard let wire = try await wire(side, episode) else { return try await side.store.setFavorite(episodeID: episode, favorite: value) }
         let shownBefore = try await shown(side, episode)?.isFavorite
+        let known = try await knownToAccount(side, episode)
         let before = try facts(side, wire, ["favorite.set"])
         try await side.store.setFavorite(episodeID: episode, favorite: value)
-        let made = shownBefore != value
+        let made = shownBefore != value || known
         if made { reference.favorite(wire, value, side: side.name) }
         try expectFact(side, wire, ["favorite.set"], before: before, made: made, "a favorite")
+    }
+
+    /// Whether an episode's podcast is known to the account on this phone: registered, or its registration pending.
+    func knownToAccount(_ side: Side, _ episode: Int64) async throws -> Bool {
+        let feedID = try await side.store.feedID(forEpisode: episode)
+        let local = try await side.store.feed(id: feedID)?.source.isLocalFeedSource ?? false
+        switch try await side.store.storedBinding(feedID, isLocalFolder: local) {
+        case .registered, .pending: return true
+        case .localFolder, .unregistered: return false
+        }
     }
 
     /// Toggle played (a swipe, Android's `TogglePlaybackStateSwipeAction`): unplayed becomes played (a write), played becomes
@@ -618,10 +633,11 @@ extension ServerChangeSetCaptureTests.Run {
     }
 
     /// Staging, shown ahead and hidden removal (PROTOCOL §6.8): A subscribes a large podcast (more episodes than a removal
-    /// batch) and the publisher renames a podcast B shows. B takes both in a shadow publication: its new podcast staged and
-    /// the renamed rows shown ahead in bounded transactions. Before each batch, every row B shows is either what it showed
-    /// before or exactly the commit's result (only the shown rows' content replaced). A then unsubscribes the large podcast:
-    /// B's unit hides it at once and deletes its rows in bounded transactions.
+    /// batch) and the publisher renames a podcast B shows. B takes them unit by unit (A's subscription and the server's
+    /// catalog are two commits), each in a shadow publication: the new podcast's episodes staged and the renamed rows shown
+    /// ahead in bounded transactions. Before each batch, every row B shows is either what it showed when the batch's unit
+    /// began (after the unit before it published) or exactly that unit's result (only the shown rows' content replaced).
+    /// A then unsubscribes the large podcast: B's unit hides it at once and deletes its rows in bounded transactions.
     func stagingAndRemoval() async throws -> Bool {
         let count = FeedLibraryStore.removalBatch + 10
         world.setFeed("/five.xml", ("Five", "five", count))
@@ -643,9 +659,9 @@ extension ServerChangeSetCaptureTests.Run {
               try await reader.send("GET", "v1/read/podcasts/\(podcast)")["podcast"]?["title"]?.stringValue != feed.title {
             try await Task.sleep(for: .milliseconds(100))
         }
-        // B's shadow publication, each batch's state kept.
+        // B's shadow publications: the state before each staging batch and after each unit's publication, in order.
         let before = try image(b)
-        let states = Mutex<[ChangeSetOracle.Model]>([]), hidden = Mutex<[String]>([])
+        let events = Mutex<[StagingEvent]>([])
         let location = b.phone.location.database
         await b.phone.engine.setBudgets(direct: 0)
         await b.phone.engine.setBeforeStagingBatch {
@@ -654,34 +670,27 @@ extension ServerChangeSetCaptureTests.Run {
             var cache: [Data: Data] = [:]
             let model = try ChangeSetOracle.read(reader, cache: &cache).semantic
             let rows = try reader.rows("SELECT feed_id, state FROM ntp_hidden_feeds").map { "\($0[0].integer ?? -1) \($0[1].text ?? "-")" }
-            states.withLock { $0.append(model) }
-            hidden.withLock { $0.append(rows.joined(separator: ",")) }
+            let staged = try reader.scalar("SELECT count(*) FROM ntp_hidden_episodes")
+            events.withLock { $0.append(.batch(model, hiddenFeeds: rows.joined(separator: ","), hiddenEpisodes: staged)) }
+        }
+        // A unit's publication (direct or shadow) is a named step; nothing crashes there.
+        await b.phone.engine.setCrashPoint { point in
+            guard ["apply.after", "shadow.published"].contains(point) else { return }
+            let reader = try LibrarySQLite(readingOnly: location)
+            defer { try? reader.close() }
+            var cache: [Data: Data] = [:]
+            let model = try ChangeSetOracle.read(reader, cache: &cache).semantic
+            events.withLock { $0.append(.published(model)) }
         }
         let report = await b.phone.exchange()
+        await b.phone.engine.setCrashPoint(nil)
         await b.phone.engine.setBeforeStagingBatch(nil)
         await b.phone.engine.setBudgets(direct: 250)
         notePaths(report)
         try await observe(b)
         let after = try image(b)
-        var shownAhead = 0
-        // A state that is neither is reported as a finding (the seed goes on): a podcast row shown before its staging, for
-        // example, would be one a person sees half-made.
-        for (index, state) in states.withLock({ $0 }).enumerated() {
-            for id in Set(state.episodes.keys).union(before.episodes.keys) {
-                let now = state.episodes[id]
-                if now == before.episodes[id] { continue }
-                if now == after.episodes[id] { shownAhead += 1; continue }
-                stagingFindings.append("B before staging batch \(index) at step \(steps): episode \(id) shows neither its earlier state nor the commit's")
-            }
-            for id in Set(state.feeds.keys).union(before.feeds.keys) where state.feeds[id] != before.feeds[id] && state.feeds[id] != after.feeds[id] {
-                func keys(_ data: Data?) -> NSDictionary { data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? NSDictionary } ?? [:] }
-                let now = keys(state.feedRows[id]?.record), final = keys(after.feedRows[id]?.record)
-                let differing = Set((now.allKeys + final.allKeys).compactMap { $0 as? String }).filter { !((now[$0] as AnyObject?)?.isEqual(final[$0]) ?? (final[$0] == nil)) }.sorted()
-                stagingFindings.append("B before staging batch \(index) at step \(steps) (hidden feeds: \(hidden.withLock { $0[index] }.isEmpty ? "none" : hidden.withLock { $0[index] })): feed \(id) shows neither its earlier state (\(before.feeds[id] == nil ? "none" : "one")) nor the commit's; title \(String(describing: state.feedRows[id]?.title)) vs \(String(describing: after.feedRows[id]?.title)); record differs in \(differing)")
-            }
-        }
-        if shownAhead > 0 { note("shown ahead checked") }
-        trace.append("staging \(report.stagingBatches) batches, \(report.shownAhead) shown ahead, \(states.withLock { $0.count }) states checked")
+        let checked = checkStaging(events.withLock { $0 }, before: before, after: after)
+        trace.append("staging \(report.stagingBatches) batches, \(report.shownAhead) shown ahead, \(checked) states checked")
         // A unsubscribes the large podcast; B's unit hides it and deletes its rows afterwards.
         for phone in sides {
             for episode in try await phone.store.feeds().flatMap(\.episodes) where (episode.details.identifier ?? "").hasPrefix("five-") {
@@ -692,5 +701,57 @@ extension ServerChangeSetCaptureTests.Run {
         notePaths(await a.phone.exchange()); try await observe(a)
         notePaths(await b.phone.exchange()); try await observe(b)
         return true
+    }
+
+    enum StagingEvent {
+        case batch(ChangeSetOracle.Model, hiddenFeeds: String, hiddenEpisodes: Int64)
+        case published(ChangeSetOracle.Model)
+    }
+
+    /// Each staging batch's state against its own unit: every row shown is the unit's starting state (what the unit
+    /// before it published, or the state before the exchange) or, for a row shown then, exactly the unit's result (shown
+    /// ahead: what it published, or the state after the exchange when it waits). A row the unit adds appears only with
+    /// its publication, and none goes before it (staged rows stay hidden). Anything else is a staging failure: a row a
+    /// person sees half-made, or before its unit. Returns the states checked.
+    func checkStaging(_ events: [StagingEvent], before: ChangeSetOracle.Model, after: ChangeSetOracle.Model) -> Int {
+        var start = before, unit = 0, index = 0, checked = 0, shownAhead = 0
+        var pending: [(model: ChangeSetOracle.Model, hiddenFeeds: String, hiddenEpisodes: Int64)] = []
+        func check(_ result: ChangeSetOracle.Model) {
+            for state in pending {
+                checked += 1
+                if state.hiddenEpisodes > 0 { note("staged episodes checked") }
+                for id in Set(state.model.episodes.keys).union(start.episodes.keys) {
+                    let now = state.model.episodes[id]
+                    if now == start.episodes[id] { continue }
+                    if now != nil, start.episodes[id] != nil, now == result.episodes[id] { shownAhead += 1; continue }
+                    stagingFindings.append("B before staging batch \(index) of unit \(unit) at step \(steps): episode \(id) shows \(now == nil ? "nothing" : "a row") where the unit began with \(start.episodes[id] == nil ? "none" : "one") and publishes \(result.episodes[id] == nil ? "none" : now == result.episodes[id] ? "this one" : "another")")
+                }
+                for id in Set(state.model.feeds.keys).union(start.feeds.keys)
+                where state.model.feeds[id] != start.feeds[id] && !(state.model.feeds[id] != nil && start.feeds[id] != nil && state.model.feeds[id] == result.feeds[id]) {
+                    func keys(_ data: Data?) -> NSDictionary { data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? NSDictionary } ?? [:] }
+                    let now = keys(state.model.feedRows[id]?.record), final = keys(result.feedRows[id]?.record)
+                    let differing = Set((now.allKeys + final.allKeys).compactMap { $0 as? String }).filter { !((now[$0] as AnyObject?)?.isEqual(final[$0]) ?? (final[$0] == nil)) }.sorted()
+                    stagingFindings.append("B before staging batch \(index) of unit \(unit) at step \(steps) (hidden feeds: \(state.hiddenFeeds.isEmpty ? "none" : state.hiddenFeeds)): feed \(id) shows neither its state when the unit began (\(start.feeds[id] == nil ? "none" : "one")) nor the unit's; title \(String(describing: state.model.feedRows[id]?.title)) vs \(String(describing: result.feedRows[id]?.title)); record differs in \(differing)")
+                }
+                index += 1
+            }
+            pending = []
+        }
+        for event in events {
+            switch event {
+            case let .batch(model, hiddenFeeds, hiddenEpisodes):
+                pending.append((model, hiddenFeeds, hiddenEpisodes))
+            case let .published(model):
+                check(model)
+                start = model
+                unit += 1
+                index = 0
+            }
+        }
+        // A unit still waiting when the exchange ended: its result is what B shows afterwards.
+        check(after)
+        if checked > 0 { note("staging states checked") }
+        if shownAhead > 0 { note("shown ahead checked") }
+        return checked
     }
 }

@@ -98,11 +98,11 @@ import XCTest
 
         _ = openInSafari("http://127.0.0.1:18820/pages/website-one-link.html?run=" + run)
         let menu = safari.buttons["MoreMenuButton"]
-        XCTAssertTrue(menu.waitForExistence(timeout: 15), safari.debugDescription); menu.tapWhenSettled()
+        XCTAssertTrue(menu.waitUntilExists(timeout: 15), safari.debugDescription); menu.tapWhenSettled()
         let share = safari.buttons["ShareButton"]
-        XCTAssertTrue(share.waitForExistence(timeout: 5), safari.debugDescription); share.tapWhenSettled()
+        XCTAssertTrue(share.waitUntilExists(timeout: 5), safari.debugDescription); share.tapWhenSettled()
         let target = safari.cells.matching(identifier: "shareCell").matching(NSPredicate(format: "label == %@", "NotTennaPod")).firstMatch
-        XCTAssertTrue(target.waitForExistence(timeout: 10), safari.debugDescription); target.tapWhenSettled()
+        XCTAssertTrue(target.waitUntilExists(timeout: 10), safari.debugDescription); target.tapWhenSettled()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
         XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 20), app.debugDescription)
         let onlyFeed = NSPredicate(format: "label CONTAINS %@", "Only Feed")
@@ -148,12 +148,12 @@ import XCTest
 
         openSharedText("Listen to this podcast, it is great")
         let ok = app.buttons["feedPreviewErrorConfirm"]
-        XCTAssertTrue(ok.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(ok.waitUntilExists(timeout: 15), app.debugDescription)
         XCTAssertEqual(app.staticTexts["sourceMessageTitle"].label, "Error")
         XCTAssertTrue(app.staticTexts["sourceMessage"].label.hasPrefix("The link you tapped does not contain a valid podcast URL."),
                       app.staticTexts["sourceMessage"].label)
         ok.tapWhenSettled()
-        XCTAssertTrue(app.otherElements["feedPreviewCard"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.otherElements["feedPreviewCard"].waitUntilGone(timeout: 5))
         screenTitle("Queue")
     }
 
@@ -165,7 +165,7 @@ import XCTest
         let proceed = shortcuts.buttons["Continue"]
         if proceed.waitForExistence(timeout: 10) { proceed.tap() }
         let entry = shortcuts.buttons["NotTennaPod"]
-        if !entry.waitForExistence(timeout: 5) {
+        if !entry.waitUntilExists(timeout: 5) {
             let library = shortcuts.buttons["BackButton"]
             if library.waitForExistence(timeout: 5) { library.tap() }
         }
@@ -183,7 +183,7 @@ import XCTest
         launch()
         app.buttons["navigationMore"].tapWhenSettled()
         let settings = app.otherElements["morePopup"].buttons["Settings"]
-        XCTAssertTrue(settings.waitForExistence(timeout: 5)); settings.tapWhenSettled()
+        XCTAssertTrue(settings.waitUntilExists(timeout: 5)); settings.tapWhenSettled()
         screenTitle("Settings")
         let shortcuts = appShortcuts()
         let pages = ["Queue", "Episodes", "Downloads", "Subscriptions", "Playback history"]
@@ -204,27 +204,14 @@ import XCTest
         XCTAssertFalse(app.buttons["toolbarBack"].exists)
     }
 
-    /// The four quick actions in Android's order; Queue opens its page and closes Settings;
-    /// Refresh opens the startup page (Home) and refreshes the subscribed podcast; a quick action also
-    /// starts the app (cold).
-    func testQuickActionsRouteAndRefreshRefreshes() async throws {
+    /// The four quick actions in Android's order; Queue, delivered to the running app, opens its page and closes
+    /// Settings; a quick action also starts the app (cold). The quick actions' types in `Info.plist`, every page they
+    /// open and Refresh (the startup page and one refresh of every podcast) are `EntryPointsViewTests`'; that a
+    /// refresh of every podcast downloads the podcast exactly once is `DownloadsControlsTests`' (the same request).
+    /// Each long press on the icon of the running app costs Springboard's 60 s idle wait (none once it is closed).
+    func testQuickActionsRouteWarmAndCold() async throws {
         launch()
-        // A subscribed podcast to refresh, subscribed through a link.
-        let feed = path("refresh")
-        XCUIDevice.shared.leaveApp()
-        openFromSystem("itpc://127.0.0.1:18774" + feed)
-        waitForPreview()
-        app.buttons["subscribeFeed"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["feedInformation"].waitForExistence(timeout: 15), app.debugDescription)
-        // Subscribing downloads the feed once for the preview and once for its refresh.
-        var before = try await requestCount(feed)
-        let settle = ContinuousClock.now + .seconds(10)
-        while before < 2 && ContinuousClock.now < settle { before = try await requestCount(feed) }
-        XCTAssertEqual(before, 2)
-
         // Settings is open when the quick action arrives; Queue closes it and opens as a top-level page.
-        // (Each Home Screen long press costs Springboard's 60 s idle wait, so the journey uses three;
-        // Episodes/Subscriptions routing is covered by EntryPointsViewTests.)
         app.buttons["navigationMore"].tapWhenSettled()
         let settings = app.otherElements["morePopup"].buttons["Settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 5)); settings.tapWhenSettled()
@@ -243,14 +230,6 @@ import XCTest
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         screenTitle("Queue")
         XCTAssertFalse(app.buttons["toolbarBack"].exists, "Queue opens as a top-level page")
-
-        let refresh = quickActionMenu()["Refresh"]
-        XCTAssertTrue(refresh.waitForExistence(timeout: 5)); refresh.tap()
-        screenTitle("Home")
-        var after = before
-        let deadline = ContinuousClock.now + .seconds(15)
-        while after <= before && ContinuousClock.now < deadline { after = try await requestCount(feed) }
-        XCTAssertEqual(after, before + 1, "Refresh downloads the subscribed podcast once")
 
         // Cold: the quick action starts the app.
         app.terminate()

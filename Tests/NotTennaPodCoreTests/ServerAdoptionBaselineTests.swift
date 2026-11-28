@@ -43,7 +43,7 @@ import Testing
     /// that does not depend on P. While P is pending nothing is decided or written; once P is accepted (C still owns the
     /// position, the record unchanged) the retirement is a knowledge event, and the check adopts C: Play then starts at 0
     /// observing C. A rebaseline under pending intent would never adopt.
-    @Test(arguments: [false, true]) func aForeignResetSeenWhileTheOwnStartIsPendingIsAdoptedOnceItRetires(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aForeignResetSeenWhileTheOwnStartIsPendingIsAdoptedOnceItRetires(mutated: Bool) async throws {
         let (fixture, store, one, log) = try await Self.library()
         if mutated { await store.setAdoptionFaultsForTesting([.rebaselineWhilePending]) }
         let player = StorePlayer(store)
@@ -121,7 +121,7 @@ import Testing
     /// lineage L2 shows claim C at 0 with later listening. While P is pending the check is `none` and nothing moves; once
     /// P retires, C (newer than everything known) is adopted. A high-water mark moving on
     /// `none` rebaselines it instead and keeps the stale position, as does a rule that never adopts another lineage.
-    @Test(arguments: [nil, FeedLibraryStore.AdoptionFault.highWaterOnNone, .neverAdopt])
+    @Test(arguments: TestSeeds.faults([FeedLibraryStore.AdoptionFault.highWaterOnNone, .neverAdopt]))
     func aCrossLineageVersionSeenWhilePendingIsAdoptedOnceItRetires(fault: FeedLibraryStore.AdoptionFault?) async throws {
         let (fixture, store, one, _) = try await Self.library()
         let mutated = fault != nil
@@ -150,7 +150,7 @@ import Testing
 
     /// Listening known up to T; a restore L2 shows an older last played (T − 200 s): rebaselined, the mark stays
     /// T; a second restore L3 shows T − 100 s, newer than L2's but older than T: rebaselined too, never adopted.
-    @Test(arguments: [false, true]) func olderListeningOfRestoredLineagesIsNeverAdopted(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func olderListeningOfRestoredLineagesIsNeverAdopted(mutated: Bool) async throws {
         let (fixture, store, one, _) = try await Self.library()
         if mutated { await store.setAdoptionFaultsForTesting([.alwaysAdopt]) }
         let player = StorePlayer(store)
@@ -172,7 +172,7 @@ import Testing
     /// A transition persisted before baselines (only the claim and its position): the same claim at the same number is
     /// rebaselined and the baseline persists; a paused seek to 120 s stands; another device's completion under the same
     /// claim back to 0 (a new provenance) is adopted, and Play starts at 0. Ignoring the provenance keeps the 120 s.
-    @Test(arguments: [false, true]) func aTransitionFromBeforeBaselinesMigratesOnce(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aTransitionFromBeforeBaselinesMigratesOnce(mutated: Bool) async throws {
         let claim = ContractIdentity.randomUUID()
         let (fixture, store, one, _) = try await Self.library(claim: claim, at: 0)
         if mutated { await store.setAdoptionFaultsForTesting([.ignoreProvenance]) }
@@ -198,7 +198,7 @@ import Testing
 
     /// The settled baseline's version again is nothing, with nothing written; this device's own claim is a rebaseline;
     /// a rebaseline decided but not written (a mutation) leaves the old baseline in place.
-    @Test(arguments: [false, true]) func repeatedChecksAreIdempotentAndARebaselineIsWritten(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func repeatedChecksAreIdempotentAndARebaselineIsWritten(mutated: Bool) async throws {
         let (fixture, store, one, log) = try await Self.library()
         if mutated { await store.setAdoptionFaultsForTesting([.skipRebaselineWrite]) }
         let player = StorePlayer(store)
@@ -229,7 +229,7 @@ import Testing
     /// Loaded at another device's 30 s (claim O) and moved to 120 s while paused; another session that does not own the
     /// position then moves only the episode's last played. The position record did not change: nothing is adopted and the
     /// 120 s stand, through Play. Treating last played as part of the record's version rolls the choice back to 30 s.
-    @Test(arguments: [false, true]) func aLastPlayedOnlyChangeNeverRollsBackAPausedSeek(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aLastPlayedOnlyChangeNeverRollsBackAPausedSeek(mutated: Bool) async throws {
         let (fixture, store, one, _) = try await Self.library(at: 30_000)
         if mutated { await store.setAdoptionFaultsForTesting([.lastPlayedIsVersion]) }
         let player = StorePlayer(store)
@@ -249,7 +249,7 @@ import Testing
     /// adopted at +600 s, which seals the paused session passively at that time. An accepted restore then shows listening
     /// at +500 s at 150 s: newer than any listening known (+120 s), so it is adopted. Counting the seal's time as listening
     /// (a mutation) puts the mark at +600 s and keeps the stale 90 s.
-    @Test(arguments: [false, true]) func aPassiveSealIsNotListeningSoNewerRestoredListeningIsAdopted(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aPassiveSealIsNotListeningSoNewerRestoredListeningIsAdopted(mutated: Bool) async throws {
         let (fixture, store, one, _) = try await Self.library()
         if mutated { await store.setAdoptionFaultsForTesting([.endsAreListening]) }
         let player = StorePlayer(store)
@@ -274,7 +274,7 @@ import Testing
     /// A recovery holds the episode's position at O's 30 s while its base already has another device's C at 45 s (newer
     /// listening). Loaded under the hold, the player is at 30 s: C is not its settled baseline. Once the hold ends, C is
     /// adopted and Play starts at 45 s. Settling the raw base version at the load (a mutation) never adopts it.
-    @Test(arguments: [false, true]) func aLoadUnderAHoldLeavesTheBaseVersionToDecideWhenItEnds(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aLoadUnderAHoldLeavesTheBaseVersionToDecideWhenItEnds(mutated: Bool) async throws {
         let (fixture, store, one, _) = try await Self.library(at: 30_000)
         if mutated { await store.setAdoptionFaultsForTesting([.settleFencedLoad]) }
         let newer = ContractIdentity.randomUUID()
@@ -298,7 +298,7 @@ import Testing
     /// Another device's 45 s is already here (its adoption still queued) when the person moves the paused player to
     /// 120 s: that choice was made against it, so it settles it, and the queued adoption finds nothing. Leaving the known
     /// version undecided (a mutation) lets the adoption undo the choice.
-    @Test(arguments: [false, true]) func aPausedSeekSettlesTheVersionAlreadyKnown(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func aPausedSeekSettlesTheVersionAlreadyKnown(mutated: Bool) async throws {
         let (fixture, store, one, _) = try await Self.library()
         if mutated { await store.setAdoptionFaultsForTesting([.ignoreChosenSeek]) }
         let player = StorePlayer(store)
@@ -318,7 +318,7 @@ import Testing
     /// a restore shows listening at +80 s, newer than this phone's (+61 s) and than anything settled. Once the intent
     /// retires, it is adopted. Taking the unsettled record's +100 s into the high-water mark at the load (a mutation)
     /// refuses it.
-    @Test(arguments: [false, true]) func anUnsettledLoadMovesNoHighWaterMark(mutated: Bool) async throws {
+    @Test(arguments: TestSeeds.mutated) func anUnsettledLoadMovesNoHighWaterMark(mutated: Bool) async throws {
         let (fixture, store, one, two) = try await { () async throws -> (ServerLibraryFixture, FeedLibraryStore, Int64, Int64) in
             let (fixture, _, one, two) = try await Local.library()
             _ = try await fixture.store.applyRecordsForTesting(Self.position(ContractIdentity.randomUUID(), 0, lastPlayed: Self.now - 3_600_000))

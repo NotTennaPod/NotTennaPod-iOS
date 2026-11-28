@@ -25,14 +25,13 @@ public enum SwipeActionsSettingsRow: String, CaseIterable, Sendable {
         }
     }
     /// The `SwipeActions` tag whose configuration the row edits.
-    public var tag: String { screen?.rawValue ?? "DownloadsFragment" }
-    /// Nil for Downloads, which keeps its own configuration model.
-    public var screen: SwipeScreen? {
+    public var tag: String { screen.rawValue }
+    public var screen: SwipeScreen {
         switch self {
         case .queue: .queue
         case .inbox: .inbox
         case .episodes: .episodes
-        case .downloads: nil
+        case .downloads: .downloads
         case .history: .history
         case .favorites: .favorites
         case .feed: .feed

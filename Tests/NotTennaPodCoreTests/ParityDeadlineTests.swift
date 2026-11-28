@@ -113,9 +113,9 @@ struct ParityDeadlineTests {
         #expect(named.rawToken() == nil && named.failure == .cancelled)
     }
 
-    /// Entity declarations were read and their character references replaced without a check, and an expired parse
-    /// with a malformed declaration reported parser_exception. Reading the prolog, scanning the declarations and
-    /// replacing their references ask now.
+    /// Reading the prolog, scanning the declarations and replacing their references ask for cancellation, so an expired
+    /// parse with a malformed declaration is cancelled, not refused. (With the malformed tail the document is a website: TypeGetter's pull parser refuses
+    /// the reference in the declaration, as Android does, rule-t03-entity-invalid-char-reference.)
     @Test func aLongEntityDeclarationStopsAtCancellation() throws {
         let value = String(repeating: "&#65;", count: 1 << 20)
         for (name, tail) in [("valid", ""), ("invalid tail", "&#invalid;")] {
@@ -123,7 +123,9 @@ struct ParityDeadlineTests {
             if tail.isEmpty {
                 #expect(try Parse.parse(doc).title == "T")
             } else {
-                #expect(Parse.isParserException { _ = try Parse.parse(doc) }, "\(name)")
+                #expect(throws: ParityParseError(label: "unsupported_type_html", detail: "Server returned html"), "\(name)") {
+                    try Parse.parse(doc)
+                }
             }
             #expect(throws: CancellationError.self, "\(name)") {
                 try ParitySAX.expandDocument(Array(doc.utf8), cancellation: Self.cancelled)
@@ -142,11 +144,12 @@ struct ParityDeadlineTests {
         }
     }
 
-    /// An already-cancelled parse of a document whose entity declaration is malformed reported parser_exception
-    /// without asking: it is cancelled.
+    /// An already-cancelled parse of a document whose entity declaration is malformed is cancelled, not refused. (Not
+    /// cancelled, it is a website: TypeGetter's pull parser refuses the unterminated
+    /// reference, as Android does, rule-t04-entity-unterminated-reference.)
     @Test func anAlreadyCancelledParseWithABadDeclarationIsCancelled() {
         let doc = "<!DOCTYPE rss [<!ENTITY e \"&oops\">]><rss><channel><title>T</title></channel></rss>"
-        #expect(Parse.isParserException { _ = try Parse.parse(doc) })
+        #expect(throws: ParityParseError(label: "unsupported_type_html", detail: "Server returned html")) { try Parse.parse(doc) }
         #expect(throws: CancellationError.self) { try Parse.parse(doc, isCancelled: { true }) }
     }
 

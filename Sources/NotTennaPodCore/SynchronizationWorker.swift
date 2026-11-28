@@ -128,7 +128,12 @@ public struct SynchronizationWorker: Sendable {
             try await store.finishSynchronization(request, epoch: epoch, successful: false, retry: retry, now: clock(), releaseExecution: false)
             try await emit(.status(.error), epoch: epoch)
             if !retry || request.attempts % 3 == 2 {
-                try await emit(.reportError(message: String(describing: error)), epoch: epoch)
+                // Android's wording for the account's provider (`SynchronizationErrorMessage`); the account is the one
+                // this pass began with, so a message never names another provider or host.
+                let message = initial.account.flatMap {
+                    SynchronizationErrorMessage.text(for: error, backend: $0.backend, host: $0.host, context: .sync)
+                } ?? URLError(.unknown).localizedDescription
+                try await emit(.reportError(message: message), epoch: epoch)
             }
             return retry ? .retry : .failed
         }

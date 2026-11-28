@@ -42,7 +42,8 @@ final class ServerArchive {
         // A large commit's compressed body in parts, each written in its own transaction (`parts` above counts them).
         "CREATE TABLE IF NOT EXISTS pending_commit_parts (seq INTEGER NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(seq, idx)) WITHOUT ROWID",
         "CREATE TABLE IF NOT EXISTS sync_log (id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT)",
-        "CREATE TABLE IF NOT EXISTS queue_safeguards (id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, record BLOB NOT NULL)",
+        // `safeguard_id` is the copy's own `id` (a UUID in its record), by which a copy saved again is found.
+        "CREATE TABLE IF NOT EXISTS queue_safeguards (id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, record BLOB NOT NULL, safeguard_id TEXT)",
         "CREATE TABLE IF NOT EXISTS recovery_progress (key TEXT PRIMARY KEY, value BLOB)",
     ]
 
@@ -56,6 +57,12 @@ final class ServerArchive {
             if try !database.rows("PRAGMA table_info(pending_commits)").contains(where: { $0[1].text == "parts" }) {
                 try database.execute("ALTER TABLE pending_commits ADD COLUMN parts INTEGER NOT NULL DEFAULT 0")
             }
+            // An archive made before safeguards were found by their own id: each copy's id from its record.
+            if try !database.rows("PRAGMA table_info(queue_safeguards)").contains(where: { $0[1].text == "safeguard_id" }) {
+                try database.execute("ALTER TABLE queue_safeguards ADD COLUMN safeguard_id TEXT")
+                try database.execute("UPDATE queue_safeguards SET safeguard_id = json_extract(CAST(record AS TEXT), '$.id') WHERE json_valid(CAST(record AS TEXT))")
+            }
+            try database.execute("CREATE INDEX IF NOT EXISTS queue_safeguards_by_id ON queue_safeguards(safeguard_id)")
         }
     }
 
@@ -72,25 +79,6 @@ final class ServerArchive {
     }
 
     // MARK: - Archiving
-
-    /// Archives verified commits in one transaction (PROTOCOL §6.6): their accepted entries and decisions (idempotent by
-    /// ID; a different receipt for a known op ID replaces it and the old one is kept, PROTOCOL §6.11), the edges, the
-    /// history index, and the commits themselves until they are applied.
-    func archive(commits: [(commit: ServerCommit, body: ContractJSON, cursor: SyncCursor)], now: Int64) throws {
-        try database.transaction {
-            for item in commits { try insertCommit(item.commit, body: item.body, cursor: item.cursor, now: now) }
-        }
-    }
-
-    /// One verified commit, inside the caller's archive transaction.
-    func insertCommit(_ commit: ServerCommit, body: ContractJSON, cursor: SyncCursor, now: Int64) throws {
-        try insert(entries: commit.accepted, now: now)
-        try insert(decisions: commit.decisions)
-        try database.execute("DELETE FROM pending_commit_parts WHERE seq = ?", [.integer(commit.seq)])
-        try database.execute("INSERT OR REPLACE INTO pending_commits(seq, epoch, log_id, digest, body, parts) VALUES (?, ?, ?, ?, ?, 0)",
-                             [.integer(commit.seq), .integer(commit.epoch), .text(cursor.logID),
-                              .text(cursor.digest), .blob(try Self.compress(try body.canonicalBytes()))])
-    }
 
     /// What one archive transaction of a pull writes at most: a playback save, and a tap queued behind it, never
     /// waits behind a long archive write. Compressed bytes of a commit body, and accepted entries or decisions.
@@ -304,9 +292,6 @@ final class ServerArchive {
         return try ContractJSON.decode(bytes)
     }
 
-    func entryCount() throws -> Int { Int(try database.scalar("SELECT count(*) FROM archive_entries")) }
-    func decisionCount() throws -> Int { Int(try database.scalar("SELECT count(*) FROM archive_decisions")) }
-
     /// An archived history entry or cut of one episode.
     struct HistoryItem: Equatable, Sendable {
         var node: String
@@ -351,6 +336,8 @@ final class ServerArchive {
     }
 
     // MARK: - Sync log (PROTOCOL §15.5: the last 30 days or 5,000 entries; never payloads)
+    //
+    // The queue safeguards share its retention: kept 30 days (PROTOCOL §15), then pruned with the log's own old entries.
 
     static let logLimit = 5_000
     static let logAge: Int64 = 30 * 86_400_000
@@ -361,6 +348,7 @@ final class ServerArchive {
                              [.integer(now), .text(ServerSyncLog.redacted(kind)), .text(ServerSyncLog.redacted(detail))])
         try database.execute("DELETE FROM sync_log WHERE time < ? OR id <= (SELECT max(id) FROM sync_log) - ?",
                              [.integer(now - Self.logAge), .integer(Int64(Self.logLimit))])
+        try database.execute("DELETE FROM queue_safeguards WHERE time < ?", [.integer(now - Self.logAge)])
     }
 
     /// One entry from outside the sync engine (a refused export, PROTOCOL §11.5) into a server library's existing
@@ -386,15 +374,14 @@ final class ServerArchive {
 
     // MARK: - Queue safeguards (PROTOCOL §15: copies kept before a commit removes more than 75% of the queue)
 
-    func saveQueueSafeguard(_ record: ContractJSON, now: Int64) throws { try saveQueueSafeguards([record], now: now) }
-
-    /// Saves safeguard copies in one durable transaction; one the archive already holds is skipped.
+    /// Saves safeguard copies in one durable transaction; one the archive already holds (by its own `id`) is skipped.
     func saveQueueSafeguards(_ records: [ContractJSON], now: Int64) throws {
         try database.transaction {
             for record in records {
-                let data = try record.canonicalData()
-                guard try database.scalar("SELECT count(*) FROM queue_safeguards WHERE record = ?", [.blob(data)]) == 0 else { continue }
-                try database.execute("INSERT INTO queue_safeguards(time, record) VALUES (?, ?)", [.integer(now), .blob(data)])
+                let id: LibrarySQLValue = record["id"]?.stringValue.map(LibrarySQLValue.text) ?? .null
+                guard try database.scalar("SELECT count(*) FROM queue_safeguards WHERE safeguard_id = ?", [id]) == 0 else { continue }
+                try database.execute("INSERT INTO queue_safeguards(time, record, safeguard_id) VALUES (?, ?, ?)",
+                                     [.integer(now), .blob(try record.canonicalData()), id])
             }
         }
     }

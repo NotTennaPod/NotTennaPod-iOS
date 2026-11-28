@@ -682,7 +682,7 @@ extension FeedLibraryStore {
                              dependencies: try queueProvenance(s) + queueProvenance(members: unqueued, s))
         for id in removed { s.account(.queueOut(id)) }
         if let receipt = s.capture.queueRemovalReceipt, let key = s.removedKeys[receipt.episodeID] {
-            s.capture.afterCommit.append { store in store.queueRemovalKeys[receipt.operationID] = key }
+            s.capture.afterCommit.append { store in store.serverState.keepUndo(receipt.operationID, .queueKey(key)) }
         }
     }
 
@@ -840,17 +840,16 @@ extension FeedLibraryStore {
         // Listening kept on this device is covered here (PROTOCOL §8.8), and given back by the Undo.
         let local = try noteLocalHistoryCut(s, episode: id, time: s.clientTime)
         let operation = removal.operationID
-        s.capture.afterCommit.append { store in
-            store.historyRemovalCuts[operation] = cuts
-            if !local.isEmpty { store.historyRemovalLocalCuts[operation] = local }
-        }
+        s.capture.afterCommit.append { store in store.serverState.keepUndo(operation, .historyCuts(facts: cuts, local: local)) }
     }
 
     /// One `history.restore {removal, time}` per cut of the removal, each depending on its removal (PROTOCOL §15.2).
     private func mapHistoryRestore(_ s: RecordingSession) throws {
         guard let restore = s.capture.historyRestore else { return }
-        try restoreLocalHistoryCuts(s, historyRemovalLocalCuts[restore.operationID] ?? [])
-        for cut in historyRemovalCuts[restore.operationID] ?? [] {
+        var facts: [RecordedFact] = [], local: [(session: String, previous: Int64?)] = []
+        if case .historyCuts(let kept, let keptLocal)? = serverState.undo(for: restore.operationID) { (facts, local) = (kept, keptLocal) }
+        try restoreLocalHistoryCuts(s, local)
+        for cut in facts {
             guard let feed = try feedOf(restore.episodeID, s) else { continue }
             let binding: PodcastBinding
             if let registration = cut.registrationOp {

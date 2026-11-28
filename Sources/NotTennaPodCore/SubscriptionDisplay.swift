@@ -74,7 +74,7 @@ public struct SubscriptionsFilter: Equatable, Sendable {
 
     /// The string SubscriptionsFilterDialog saves: a `HashSet` built in row order, joined with ",".
     public static func serialized(_ selection: Set<String>) -> String {
-        var set = FeedTagOrder.Builder(capacity: 16)
+        var set = JavaHashOrder(capacity: 16)
         for row in rows { for button in row where selection.contains(button.token) { set.insert(button.token) } }
         return set.values.joined(separator: ",")
     }

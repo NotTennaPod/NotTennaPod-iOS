@@ -91,7 +91,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         public var stopPlayback: @MainActor () async -> Void = {}
         /// The feed-credential Keychain store, for removing a previous library's credentials.
         public var feedVault: @Sendable () -> any SynchronizationCredentialStore = {
-            KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds")
+            KeychainSynchronizationCredentials.feeds
         }
         public var gate: LibraryGate = .shared
         /// The network rule of the attach download (the "Synchronization" mobile-data preference, with Low Data Mode
@@ -130,8 +130,12 @@ public enum ServerAccountQuestion: Equatable, Sendable {
     private var attachAgain: Set<String> = []
     /// Requests to run an attachment so far (tests).
     private(set) var startAttachmentRequests = 0
+#if NTP_TEST_SEAMS
     /// Test hook: runs when an attempt has said it waits for space, before the attempt ends.
     var afterAttachSpaceWaitForTesting: (@MainActor () async -> Void)?
+#else
+    var afterAttachSpaceWaitForTesting: (@MainActor () async -> Void)? { nil }
+#endif
     /// Attaching libraries whose snapshot needs projection.
     public private(set) var waitingForProjection: Set<String> = []
     public private(set) var question: ServerAccountQuestion?

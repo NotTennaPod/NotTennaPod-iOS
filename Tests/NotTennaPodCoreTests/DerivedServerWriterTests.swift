@@ -29,11 +29,12 @@ import Testing
         #expect(try DerivedDataOracle.storedKeys(fixture.url).count == 302, "the staged podcast's rows are keyed")
         let readers = try await fixture.store.readers()
         let hidden = try #require(try RawLibrary.rows(fixture.url, "SELECT feed_id FROM ntp_hidden_feeds").first?.first ?? nil)
-        #expect(try await !readers.quick.counts().keys.map(String.init).contains(hidden), "and no list shows it")
+        #expect(try await !readers.bulk.listFeedHeaders().map { String($0.id) }.contains(hidden), "and no list shows it")
         let report = await engine.exchange()
         #expect(report.completed, "\(report)")
         try EpisodeListKeysTests.expectExact(fixture.url, "revealed")
-        #expect(try await readers.quick.counts().values.map(\.total).sorted() == [2, 300])
+        let visible = Dictionary(grouping: try DerivedDataOracle.storedKeys(fixture.url).values.filter { !$0.hidden }, by: \.feedID).mapValues(\.count)
+        #expect(visible.values.sorted() == [2, 300], "\(visible)")
         await fixture.store.closeReaders()
         await engine.close()
         await fixture.close()
@@ -62,33 +63,31 @@ import Testing
         }
         #expect(try RawLibrary.rows(fixture.url, "SELECT count(*) FROM episode_list_keys WHERE hidden = 1") == [["2000"]])
         let feed = try #require(try await Cutover.arrived(store))
-        #expect(try DerivedDataOracle.storedCounts(fixture.url)[feed.id]?.total == 600, "hidden rows never count")
+        #expect(try DerivedDataOracle.storedKeys(fixture.url).values.count { $0.feedID == feed.id && !$0.hidden } == 600, "the staged rows are hidden")
         let staged = try await DerivedWriteBudgetTests.take(store)
-        #expect(staged.keyInserts == 2_000 && staged.countWrites == 0, "staging hidden rows writes no counts: \(staged)")
+        #expect(staged.keyInserts == 2_000 && staged.keyUpdates.isEmpty, "staging writes each hidden row once: \(staged)")
         let log = await store.recordCommitsForTesting()
         let result = try await store.publishServerShadow(shadow, input: input, history: nil)
         #expect(result.published, "\(result)")
         let keys = Int64(log.sets.reduce(0) { $0 + $1.keyCount })
         try EpisodeListKeysTests.expectExact(fixture.url, "published")
-        // The publication's actual writes: each revealed row's hidden flag and each favorite once, and the podcast's counts
-        // once for each of them (contributions change).
+        // The publication's actual writes: each revealed row's hidden flag and each favorite once.
         let published = try await DerivedWriteBudgetTests.take(store)
         let groups = Dictionary(published.keyUpdates.map { ($0, 1) }, uniquingKeysWith: +)
         #expect(groups == ["hidden": 2_000, "state": 600] && published.keyInserts == 0 && published.keyDeletes == 0, "\(published)")
-        #expect(published.countWrites == 2_600 && published.countRows == [feed.id], "\(published)")
         print("DERIVED shadow publication: staging \(staged); publication \(published); lock \(result.lockMilliseconds) ms, \(result.lockSteps) VM steps, \(result.rowsWritten) rows written, \(keys) keys in its change set")
         // The lock's work, whatever the machine's speed or load: VM steps inside the transaction (the test's write log
         // included), calibrated on this publication with a margin, and the capture's per key of its set. The time is
         // reported above.
         #expect(keys >= 2_600, "the set reports every revealed and favorited episode: \(keys)")
         #expect(result.lockSteps <= Self.publicationLockSteps + Self.captureStepsPerKey * keys, "\(result.lockSteps) VM steps inside the lock, \(keys) keys")
-        let counts = try #require(try DerivedDataOracle.storedCounts(fixture.url)[feed.id])
-        #expect(counts.total == 2_600 && counts.favorite == 600, "\(counts)")
+        let shown = try DerivedDataOracle.storedKeys(fixture.url).values.filter { $0.feedID == feed.id && !$0.hidden }
+        #expect(shown.count == 2_600 && shown.count(where: \.isFavorite) == 600, "\(shown.count) shown")
         await fixture.close()
     }
 
     /// A remote removal published while the player moves into the podcast: its other episodes go, the playing one stays
-    /// as a pinned removal, left out of every list (the counts read).
+    /// as a pinned removal, left out of every list (the feeds read).
     @Test func aPinnedRemovalStaysExact() async throws {
         let fixture = try await ServerLibraryFixture()
         let store = fixture.store
@@ -106,7 +105,7 @@ import Testing
         let keys = try #require(try DerivedDataOracle.storedKeys(fixture.url)[playing])
         #expect(!keys.isFavorite, "its shared state is cleared")
         let readers = try await store.readers()
-        #expect(try await readers.quick.counts()[removed.feed.id] == nil, "a pinned removal has no counts in lists")
+        #expect(try await !readers.bulk.listFeedHeaders().map(\.id).contains(removed.feed.id), "a pinned removal is in no list")
         await store.closeReaders()
         await fixture.close()
     }
@@ -147,7 +146,7 @@ import Testing
             #expect(report.reprojected && report.error == nil, "\(String(describing: report.error))")
             try EpisodeListKeysTests.expectExact(a.location.database, "re-projected")
             let log = try await DerivedWriteBudgetTests.take(a.store)
-            #expect(log.keyRows.count <= episodes && log.countRows.count <= 2, "\(log)")
+            #expect(log.keyRows.count <= episodes, "\(log)")
             print("DERIVED full re-projection of \(episodes) episodes: \(log)")
         }
     }

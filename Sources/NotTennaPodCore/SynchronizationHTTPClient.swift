@@ -28,17 +28,16 @@ public final class URLSessionSynchronizationTransport: SynchronizationHTTPTransp
                 parts.user = nil; parts.password = nil
                 next.url = parts.url
             }
-            let sameOrigin = response.url.flatMap { source in next.url.map { HTTPOrigin.matches(source, $0) } } ?? false
-            let value = authentication.withLock { state in
-                let previous = state?.value ?? (state == nil ? task.originalRequest?.value(forHTTPHeaderField: "Authorization") : nil)
-                let value = sameOrigin ? previous : nil
-                state = Authentication(value: value)
-                return value
+            guard let source = response.url, let target = next.url else { return next }
+            // URLSession may remove the login even for a same-origin redirect: the hop carries the last one it had, and
+            // the app's one follow-up rule (`HTTPFollowUp.redirect`) drops it at another origin, for good.
+            return authentication.withLock { state in
+                next.setValue(state?.value ?? (state == nil ? task.originalRequest?.value(forHTTPHeaderField: "Authorization") : nil),
+                              forHTTPHeaderField: "Authorization")
+                HTTPFollowUp.redirect(&next, to: target, status: response.statusCode, from: source)
+                state = Authentication(value: next.value(forHTTPHeaderField: "Authorization"))
+                return next
             }
-            // URLSession may remove this even for a same-origin redirect. Keep
-            // source behavior, without restoring it after crossing an origin.
-            next.setValue(value, forHTTPHeaderField: "Authorization")
-            return next
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -94,16 +93,7 @@ public actor SynchronizationHTTPClient: SynchronizationProvider {
                 userAgent: String = HTTPUserAgent.unversioned,
                 transport: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport(),
                 clock: @escaping @Sendable () -> Date = { Date() }) throws {
-        let explicitScheme = host.contains("://")
-        guard var components = URLComponents(string: explicitScheme ? host : "https://" + host),
-              let hostName = components.host, !hostName.isEmpty, ["http", "https"].contains(components.scheme),
-              components.user == nil, components.password == nil, components.query == nil, components.fragment == nil,
-              components.port.map({ (1...65_535).contains($0) }) ?? true else { throw SynchronizationError.invalidHost }
-        // URLComponents reports nil for a numeric port larger than Int.max;
-        // distinguish that malformed explicit port from an omitted port.
-        guard components.rangeOfPort == nil || components.port != nil else { throw SynchronizationError.invalidHost }
-        if !explicitScheme, components.port == 80 { components.scheme = "http" }
-        guard let url = components.url else { throw SynchronizationError.invalidHost }
+        guard let url = try SynchronizationHost.components(host).url else { throw SynchronizationError.invalidHost }
         base = url; self.backend = backend; self.username = username; self.password = password
         self.device = device; self.userAgent = userAgent; self.transport = transport; self.clock = clock
     }

@@ -11,17 +11,13 @@ final class EpisodeDetailsScrollTests: XCTestCase {
                                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/episode-constrained.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/episode-constrained.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         let notes = app.webViews["episodeShownotes"]
-        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        XCTAssertTrue(notes.waitUntilExists(timeout: 10))
         XCUIDevice.shared.orientation = .landscapeLeft
         let header = app.scrollViews["episodeHeaderScroll"]
-        XCTAssertTrue(header.waitForExistence(timeout: 5))
+        XCTAssertTrue(header.waitUntilExists(timeout: 5))
         let title = app.staticTexts["episodeTitle"], secondary = app.buttons["episodeSecondaryAction"]
         let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             MainActor.assumeIsolated { app.frame.width > app.frame.height } }, object: nil)
@@ -73,6 +69,6 @@ final class EpisodeDetailsScrollTests: XCTestCase {
         }, object: nil)], timeout: 10), .completed)
         XCTAssertTrue(app.buttons["toolbarBack"].isHittable)
         app.buttons["toolbarBack"].tap()
-        XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["episode-1"].waitUntilExists(timeout: 5))
     }
 }

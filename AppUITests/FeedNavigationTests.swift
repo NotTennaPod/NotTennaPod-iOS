@@ -8,12 +8,7 @@ final class FeedNavigationTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/navigation.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35))
-        app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/navigation.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 10))
         let list = app.scrollViews["libraryContent"]
         for _ in 0..<3 { list.swipeUp() }
@@ -50,19 +45,19 @@ final class FeedNavigationTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
-        XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["welcomeTitle"].waitUntilExists(timeout: 10))
         app.buttons["navigationMore"].tapWhenSettled(); app.buttons["Add podcast"].tapWhenSettled(); app.buttons["addRSS"].tapWhenSettled()
         let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
+        XCTAssertTrue(address.waitUntilExists(timeout: 3))
         address.tapWhenSettled(); address.typeTextSettled("http://127.0.0.1:18765/episode-header.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 10)); app.buttons["episode-1"].tapWhenSettled()
+        XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 35)); app.buttons["subscribeFeed"].tapWhenSettled()
+        XCTAssertTrue(app.buttons["episode-1"].waitUntilExists(timeout: 10)); app.buttons["episode-1"].tapWhenSettled()
         let primary = app.buttons["episodePrimaryAction"]
         func label(_ element: XCUIElement, _ expected: String) {
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected),
                                                                           object: element)], timeout: 10), .completed, app.debugDescription)
         }
-        XCTAssertTrue(primary.waitForExistence(timeout: 10))
+        XCTAssertTrue(primary.waitUntilExists(timeout: 10))
         primary.tapWhenSettled(); label(primary, "Pause")
         primary.tapWhenSettled(); label(primary, "Stream")
         app.buttons["miniPlayerOpen"].tapWhenSettled()
@@ -76,16 +71,16 @@ final class FeedNavigationTests: XCTestCase {
         app.launch()
 
         // The player, expanded and paused on the episode.
-        XCTAssertTrue(collapse.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(collapse.waitUntilExists(timeout: 15), app.debugDescription)
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: collapse)],
                                       timeout: 10), .completed, app.debugDescription)
         XCTAssertFalse(app.staticTexts["welcomeTitle"].exists)
         collapse.tapWhenSettled()
         // Under it, the episode, then its podcast.
-        XCTAssertTrue(primary.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(primary.waitUntilExists(timeout: 10), app.debugDescription)
         label(primary, "Stream")
         app.buttons["toolbarBack"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["episode-1"].waitUntilExists(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.buttons["feedInformation"].exists, "the podcast's page")
         app.terminate()
     }

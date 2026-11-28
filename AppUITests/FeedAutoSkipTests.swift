@@ -7,11 +7,7 @@ final class FeedAutoSkipTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         XCTAssertTrue(app.buttons["feedSettings"].waitForExistence(timeout: 5)); app.buttons["feedSettings"].tap()
         let row = app.buttons["feedSettingsAutoSkip"]
         XCTAssertTrue(row.waitForExistence(timeout: 5)); row.tap()
@@ -20,12 +16,12 @@ final class FeedAutoSkipTests: XCTestCase {
         replace(intro, "5"); replace(ending, "10")
         app.buttons["feedSkipConfirm"].tapWhenSettled()
         // On iPad the number field's floating keypad is a popover: the first tap outside only closes it.
-        if !app.buttons["feedSkipConfirm"].waitForNonExistence(timeout: 2) { app.buttons["feedSkipConfirm"].tapWhenSettled() }
+        if !app.buttons["feedSkipConfirm"].waitUntilGone(timeout: 2) { app.buttons["feedSkipConfirm"].tapWhenSettled() }
         XCTAssertTrue(app.buttons["feedSkipConfirm"].waitForNonExistence(timeout: 5), app.debugDescription); row.tap()
         XCTAssertTrue(intro.waitForExistence(timeout: 5)); XCTAssertEqual(intro.value as? String, "5")
         XCTAssertEqual(ending.value as? String, "10")
         replace(intro, "99"); app.buttons["feedSkipCancel"].tapWhenSettled()
-        if !app.buttons["feedSkipCancel"].waitForNonExistence(timeout: 2) { app.buttons["feedSkipCancel"].tapWhenSettled() }
+        if !app.buttons["feedSkipCancel"].waitUntilGone(timeout: 2) { app.buttons["feedSkipCancel"].tapWhenSettled() }
         app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["SubscriptionFragment"].waitForExistence(timeout: 10)); app.buttons["SubscriptionFragment"].tap()
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 5)); app.buttons["subscriptionFeed-1"].tap()
@@ -43,7 +39,7 @@ final class FeedAutoSkipTests: XCTestCase {
         XCTAssertEqual(notice.label, "Skipped first 5 seconds")
         app.buttons["miniPlayerOpen"].tap()
         let position = app.staticTexts["playerPosition"]
-        XCTAssertTrue(position.waitForExistence(timeout: 5))
+        XCTAssertTrue(position.waitUntilExists(timeout: 5))
         let seconds = Int(position.label.split(separator: ":").last ?? "") ?? -1
         XCTAssertGreaterThanOrEqual(seconds, 5); XCTAssertLessThan(seconds, 20)
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(

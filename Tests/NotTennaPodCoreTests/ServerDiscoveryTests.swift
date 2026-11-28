@@ -29,7 +29,7 @@ struct ServerDiscoveryTests {
                           media: item.media.map { ParsedMedia(url: $0, size: 1_000, durationMilliseconds: 600_000) })
         }
         return FetchedFeed(feed: ParsedFeed(format: .rss, title: title, link: "https://example.test/", episodes: episodes), source: source,
-                           responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil)
+                           responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil).cataloged
     }
 
     static let base = [Item("g1", "One", day: 1), Item("g2", "Two", day: 2), Item("g3", "Three", day: 3)]
@@ -112,6 +112,24 @@ struct ServerDiscoveryTests {
         #expect(occurrence("https://h/a.mp3", nil) == .existing(1))
     }
 
+    /// A provisional release of rotating enclosures (PROTOCOL §9.7), as the recorder and the projector both decide it
+    /// (`ServerEpisodeIdentity.isProvisionalRelease`): another local item of its feed with the same `rss-guid+enclosure`
+    /// identity published more than seven days earlier. Exactly seven days later is the same release.
+    @Test func aProvisionalReleaseIsMoreThanSevenDaysAfterAnotherWithItsIdentity() async throws {
+        try await withFixture { fixture in
+            let ids = try await fixture.subscribeRegistered(Self.fetched(Self.base)).feed.episodes.map(\.id).sorted()
+            let start: Int64 = 1_760_000_000_000, window = ServerEpisodeIdentity.releaseWindow
+            for (id, time) in [(ids[0], start), (ids[1], start + window), (ids[2], start + window + 1)] {
+                try await fixture.store.executeForTesting("UPDATE ntp_local_items SET kind = ?, value = ?, publication_time = ? WHERE local_id = ?",
+                                                          [.text(ContractIdentity.EpisodeKind.rssGUIDEnclosure.rawValue),
+                                                           .text("rot\u{1F}https://media.example.test/rotating.mp3"), .integer(time), .integer(id)])
+            }
+            #expect(try await !fixture.store.isProvisionalLocal(ids[0]), "the earliest holds the identity")
+            #expect(try await !fixture.store.isProvisionalLocal(ids[1]), "exactly seven days later: the same release")
+            #expect(try await fixture.store.isProvisionalLocal(ids[2]), "more than seven days later: a provisional release")
+        }
+    }
+
     @Test func probableGUIDChangesMatchOneToOneByTitleAndDate() {
         let t: Int64 = 1_700_000_000_000
         let vanished: [(title: String?, publicationTime: Int64?)] = [("A", t), ("B", t + 1_000), ("Same", t + 5_000), ("Same", t + 5_000)]
@@ -138,7 +156,7 @@ struct ServerDiscoveryTests {
             let facts = try fixture.newFacts(after: before)
             #expect(facts.map(\.type) == ["catalog.observe", "discovery.propose"])
             let observe = facts[0].payload
-            #expect(observe["podcast_id"] == .string(podcast) && observe["parser_version"] == "ntp-ios/1")
+            #expect(observe["podcast_id"] == .string(podcast) && observe["parser_version"] == "ntp-ios/2")
             #expect(observe["feed"] != nil, "first observation of the feed record")
             let observed = (observe["items"]?.arrayValue ?? []).compactMap { $0["fields"]?["title"]?.stringValue }
             #expect(Set(observed) == ["One", "Two, corrected", "Three", "Four", "Zero"], "every record new to this replica's observations")
@@ -306,7 +324,7 @@ struct ServerDiscoveryTests {
             _ = try await refresh(fixture, feed, Self.base)
             let two = try await episode(fixture, guid: "g2")
             let wire = try #require(try fixture.wireID(two.id))
-            let parse = ServerCatalogRecords.interim(Self.fetched(Self.base).feed)
+            let parse = HandBuiltFetch.catalog(for: Self.fetched(Self.base).feed)
             guard case .object(var episodeFields) = parse.items[1].fields, case .object(var podcastFields) = parse.feedFields else { return }
             episodeFields["title"] = "Two (canonical)"; episodeFields["revision"] = .string(ContractIdentity.randomUUID())
             podcastFields["title"] = "Canonical Show"; podcastFields["revision"] = .string(ContractIdentity.randomUUID())
@@ -516,7 +534,7 @@ struct ServerDiscoveryTests {
         try await withFixture { fixture in
             let (feed, _, _) = try await registered(fixture)
             let before = try fixture.outboxCount()
-            // Android cuts the title at the `<` (TagSoup); the app's own parser keeps it.
+            // Android cuts the title at the `<` (TagSoup).
             let extra = "<item><guid>g4</guid><title>Tom &amp; Jerry &lt;3</title><pubDate>\(Self.rfc822(Self.date(4)))</pubDate>"
                 + "<enclosure url=\"https://media.example.test/g4.mp3\" length=\"1000\" type=\"audio/mpeg\"/></item>"
             let body = Self.rss(extra)
@@ -524,8 +542,7 @@ struct ServerDiscoveryTests {
             guard case .updated = try await service.refresh(feedID: feed.id, force: true) else { Issue.record("not updated"); return }
             let parity = try ParityFeedParser.parse(body, source: feed.source, now: Self.ms(10))
             let four = try await episode(fixture, guid: "g4")
-            let appTitle = try FeedParser().parse(body, now: Self.date(10)).episodes[3].title
-            #expect(four.details.title == parity.items[3].title && four.details.title != appTitle, "the row shows the parity parse")
+            #expect(four.details.title == parity.items[3].title && four.details.title == "Tom & Jerry ", "the row shows the parse")
             let observe = try #require(try fixture.newFacts(after: before).first { $0.type == "catalog.observe" })
             let observed = try #require(observe.payload["items"]?.arrayValue?.first { $0["episode"]?["occurrence"]?["guid"] == "g4" })
             #expect(observed["fields"] == .object(parity.items[3].episodeFields))
@@ -554,13 +571,16 @@ struct ServerDiscoveryTests {
         }
     }
 
-    /// A refusal the app's parser cannot place (it reads the bytes) says so plainly; one with a detail keeps it.
-    @Test func aRefusalTheAppsParserCannotPlaceIsWordedPlainly() throws {
-        let readable = ParityParseError.parserException.readable(body: Self.rss(""))
+    /// A refusal the parse that refused could not place (no location: a budget or a handler's refusal) says so plainly;
+    /// one with a location says where; one with a detail keeps it.
+    @Test func aRefusalTheParseCannotPlaceIsWordedPlainly() throws {
+        let readable = ParityParseError.parserException.readable(location: nil)
         #expect(readable.detail == ParityParseError.unreadableFeed && readable.error == .parsing(.limitExceeded(ParityParseError.unreadableFeed)))
-        let detailed = ParityParseError(label: "parser_exception", detail: "Feed has no title").readable(body: Data())
+        let located = ParityParseError.parserException.readable(location: (line: 3, column: 7))
+        #expect(located.detail == "Malformed XML at line 3, column 7." && located.error == .parsing(.malformedXML(line: 3, column: 7)))
+        let detailed = ParityParseError(label: "parser_exception", detail: "Feed has no title").readable(location: (line: 1, column: 1))
         #expect(detailed.detail == "Feed has no title" && detailed.error == .missingFeedTitle)
-        let website = ParityParseError(label: "unsupported_type_html", detail: "Server returned html").readable(body: Data())
+        let website = ParityParseError(label: "unsupported_type_html", detail: "Server returned html").readable(location: nil)
         #expect(website.detail == "Server returned html" && website.error == .websiteInsteadOfFeed)
     }
 
@@ -626,7 +646,7 @@ struct ServerDiscoveryTests {
             #expect(try fixture.rows("SELECT count(*) FROM ntp_observation_work") == [["453"]])
             let listed = try fixture.outboxCount()
             // One bounded transaction: 200 recorded and unlisted together.
-            let parse = ServerCatalogRecords.interim(Self.fetched(Self.large).feed)
+            let parse = HandBuiltFetch.catalog(for: Self.fetched(Self.large).feed)
             var inputs: [Int64: ServerCatalogParse.Item] = [:]
             for (local, index) in result.serverItems { inputs[local] = parse.items[index] }
             #expect(try await fixture.store.recordDeferredObservations(feedID: feed.id, inputs: inputs))
@@ -677,7 +697,7 @@ struct ServerDiscoveryTests {
             let listed = try fixture.outboxCount()
             #expect(try await fixture.store.recordDeferredObservations(feedID: feed.id), "one chunk, more left")
             // Canonical metadata arrives for two listed episodes: one differs from the parse, one equals it.
-            let parse = ServerCatalogRecords.interim(Self.fetched(Self.large).feed)
+            let parse = HandBuiltFetch.catalog(for: Self.fetched(Self.large).feed)
             var records: [ServerRecord] = []
             for (guid, title) in [("b300", "Back 300 (canonical)"), ("b301", "Back 301")] {
                 let wire = try #require(try fixture.wireID(try await episode(fixture, guid: guid).id))
@@ -718,7 +738,7 @@ struct ServerDiscoveryTests {
         do {
             let (feed, podcast, _) = try await fixture.subscribeRegistered(Self.fetched(Self.base))
             let wire = try fixture.expectedEpisodeID(podcast: podcast, guid: "g2")
-            let parse = ServerCatalogRecords.interim(Self.fetched(Self.base).feed)
+            let parse = HandBuiltFetch.catalog(for: Self.fetched(Self.base).feed)
             guard case .object(var episodeFields) = parse.items[1].fields, case .object(var podcastFields) = parse.feedFields else { return }
             episodeFields["title"] = "Canonical Two"; episodeFields["revision"] = .string(ContractIdentity.randomUUID())
             podcastFields["title"] = "Canonical show"; podcastFields["revision"] = .string(ContractIdentity.randomUUID())
@@ -895,7 +915,7 @@ struct ServerDiscoveryTests {
             #expect(downloads.isEmpty)
             #expect(try await fixture.store.serverReleaseCandidates()?.count == 2, "a blocked attempt keeps its releases pending")
             let admitted = AutomaticDownloadCoordinator(store: fixture.store, preferences: { selected },
-                environment: { .init(connection: .ethernet, allowMobile: false, charging: true) },
+                environment: { .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true) },
                 cleanup: { _ in }, download: { downloads.append($0) })
             try await admitted.run()
             let four = try await episode(fixture, guid: "g4").id
@@ -1067,5 +1087,14 @@ extension ServerDiscoveryTests {
             let lines = await fixture.store.takeServerDiagnostics().filter { $0.kind == "too_large" }.map(\.detail)
             #expect(lines.count == 1 && lines[0].hasPrefix("catalog.observe") && lines[0].hasSuffix("not observed"), "\(lines)")
         }
+    }
+}
+
+extension FeedLibraryStore {
+    /// Tests: the local episodes of releases the automatic download takes in place of NEW episodes (PROTOCOL §9.9, §9.10),
+    /// the pending entries of episodes that are here, not played; nil in a standalone library.
+    func serverReleaseCandidates() throws -> Set<Int64>? {
+        guard isServerLibrary else { return nil }
+        return try database.transaction(write: false) { Set(try serverLedgerEntries(.pending).map(\.localID)) }
     }
 }

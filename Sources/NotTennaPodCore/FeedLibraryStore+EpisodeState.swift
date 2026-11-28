@@ -58,25 +58,13 @@ extension FeedLibraryStore {
         try Task.checkCancellation()
         return try write(.dismissAll) {
             var changed: [Int64] = []
-            if keyedReads {
-                // Only the NEW episodes are read, by the derived keys, in the same order.
-                for (id, feedID) in try keyedVisibleEpisodes("k.state = -1") {
-                    guard var episode = try loadEpisode(id) else { throw FeedLibraryError.corruptRecord }
-                    guard episode.userState.playState == .new else { continue }
-                    episode.userState.playState = .unplayed
-                    try saveEpisode(episode, feedID: feedID)
-                    changed.append(id)
-                }
-                try Task.checkCancellation()
-                return changed
-            }
-            for row in try database.rows("SELECT id FROM feeds f\(hiddenFeedsCondition("f.id").map { " WHERE " + $0 } ?? "") ORDER BY id") {
-                guard let id = row[0].integer, let feed = try loadFeed(id) else { throw FeedLibraryError.corruptRecord }
-                for var episode in feed.episodes where episode.userState.playState == .new {
-                    episode.userState.playState = .unplayed
-                    try saveEpisode(episode, feedID: feed.id)
-                    changed.append(episode.id)
-                }
+            // Only the NEW episodes are read, by their keys, in a feed-by-feed read's order.
+            for (id, feedID) in try keyedVisibleEpisodes("k.state = -1") {
+                guard var episode = try loadEpisode(id) else { throw FeedLibraryError.corruptRecord }
+                guard episode.userState.playState == .new else { continue }
+                episode.userState.playState = .unplayed
+                try saveEpisode(episode, feedID: feedID)
+                changed.append(id)
             }
             try Task.checkCancellation()
             return changed
@@ -90,29 +78,18 @@ extension FeedLibraryStore {
         try Task.checkCancellation()
         return try write(.historyClear) {
             var changed: [Int64] = []
-            if keyedReads {
-                // Only the episodes with a history entry (zero and negative included) are read, by the derived keys,
-                // in the same order.
-                for (id, feedID) in try keyedVisibleEpisodes("k.history_ms IS NOT NULL") {
-                    guard var episode = try loadEpisode(id) else { throw FeedLibraryError.corruptRecord }
-                    guard episode.userState.lastPlayedHistoryMilliseconds != nil else { continue }
-                    episode.userState.lastPlayedHistoryMilliseconds = nil
-                    try saveEpisode(episode, feedID: feedID)
-                    changed.append(id)
-                }
-            } else {
-                for row in try database.rows("SELECT id FROM feeds f\(hiddenFeedsCondition("f.id").map { " WHERE " + $0 } ?? "") ORDER BY id") {
-                    guard let id = row[0].integer, let feed = try loadFeed(id) else { throw FeedLibraryError.corruptRecord }
-                    for var episode in feed.episodes where episode.userState.lastPlayedHistoryMilliseconds != nil {
-                        episode.userState.lastPlayedHistoryMilliseconds = nil
-                        try saveEpisode(episode, feedID: feed.id)
-                        changed.append(episode.id)
-                    }
-                }
+            // Only the episodes with a history entry (zero and negative included) are read, by their keys, in a
+            // feed-by-feed read's order.
+            for (id, feedID) in try keyedVisibleEpisodes("k.history_ms IS NOT NULL") {
+                guard var episode = try loadEpisode(id) else { throw FeedLibraryError.corruptRecord }
+                guard episode.userState.lastPlayedHistoryMilliseconds != nil else { continue }
+                episode.userState.lastPlayedHistoryMilliseconds = nil
+                try saveEpisode(episode, feedID: feedID)
+                changed.append(id)
             }
             // A standalone library's statistics units are rows to Android's `clearPlaybackHistory` too (schema 20). In
             // a server library they are the server's records and follow its fold of the clear.
-            if serverContext == nil { try database.execute("UPDATE statistics_units SET history = NULL WHERE history IS NOT NULL") }
+            if !isServerLibrary { try database.execute("UPDATE statistics_units SET history = NULL WHERE history IS NOT NULL") }
             try Task.checkCancellation()
             return changed
         }
@@ -120,10 +97,12 @@ extension FeedLibraryStore {
 
     /// The episodes matching `condition` (over the derived keys `k`) of the feeds library-wide reads show, staged ones
     /// left out, in the order a feed-by-feed read visits them: feed ID, then each feed's stored order (`pubdate DESC, id`).
-    /// Reads only the matching keys (each condition is a partial index); needs the derived data complete.
+    /// Reads only the matching keys (each condition is a partial index), also while the background fill runs
+    /// (`LibrarySchema21.keys`).
     func keyedVisibleEpisodes(_ condition: String) throws -> [(id: Int64, feedID: Int64)] {
-        let shown = hiddenFeedsCondition("k.feed_id").map { " AND " + $0 } ?? ""
-        return try database.rows("SELECT k.id, k.feed_id FROM episode_list_keys k JOIN episodes e ON e.id = k.id WHERE \(condition) AND k.hidden = 0\(shown) ORDER BY k.feed_id, e.pubdate DESC, k.id").map { row in
+        let shown = " AND " + LibraryVisibility.feedShown("k.feed_id")
+        let matching = LibrarySchema21.keys { "SELECT k.id, k.feed_id, e.pubdate FROM \($0) k JOIN episodes e ON e.id = k.id WHERE \(condition) AND k.hidden = 0\(shown)" }
+        return try database.rows(matching + " ORDER BY 2, 3 DESC, 1").map { row in
             guard let id = row[0].integer, let feed = row[1].integer else { throw FeedLibraryError.corruptRecord }
             return (id, feed)
         }
@@ -257,14 +236,11 @@ extension FeedLibraryStore {
         return true
     }
 
-    public func markEpisodePlayed(episodeID: Int64, played: Bool, resetPosition: Bool = true,
-                                  syncProviderConnected: Bool? = nil, now: Date = Date()) throws {
+    public func markEpisodePlayed(episodeID: Int64, played: Bool, resetPosition: Bool = true, now: Date = Date()) throws {
         try Task.checkCancellation()
         try write(.mark(played: played, resetPosition: resetPosition), now: now) {
             var headers: [Int64: LibraryFeed] = [:]
-            let connected = try syncProviderConnected ?? (synchronizationState().accountID != nil)
-            guard try markPlayedInTransaction(episodeID, played: played, resetPosition: resetPosition,
-                                              providerConnected: connected, now: now, headers: &headers) else {
+            guard try markPlayedInTransaction(episodeID, played: played, resetPosition: resetPosition, now: now, headers: &headers) else {
                 throw FeedLibraryError.missingEpisode(episodeID)
             }
             try Task.checkCancellation()
@@ -274,21 +250,18 @@ extension FeedLibraryStore {
     /// Multi-select Mark played/unplayed: `markEpisodePlayed` for each episode in the given order, with the same
     /// sync actions and statistics-session handling, in one transaction (source `DBWriter.markItemPlayed(state,
     /// ids…)` is one statement). An episode that no longer exists is skipped, as that statement skips it.
-    public func markEpisodesPlayed(episodeIDs: [Int64], played: Bool, resetPosition: Bool = true,
-                                   syncProviderConnected: Bool? = nil, now: Date = Date()) throws {
+    public func markEpisodesPlayed(episodeIDs: [Int64], played: Bool, resetPosition: Bool = true, now: Date = Date()) throws {
         try Task.checkCancellation()
         try write(.mark(played: played, resetPosition: resetPosition), now: now) {
             var headers: [Int64: LibraryFeed] = [:]
-            let connected = try syncProviderConnected ?? (synchronizationState().accountID != nil)
             for id in episodeIDs {
-                _ = try markPlayedInTransaction(id, played: played, resetPosition: resetPosition,
-                                                providerConnected: connected, now: now, headers: &headers)
+                _ = try markPlayedInTransaction(id, played: played, resetPosition: resetPosition, now: now, headers: &headers)
             }
             try Task.checkCancellation()
         }
     }
 
-    private func markPlayedInTransaction(_ episodeID: Int64, played: Bool, resetPosition: Bool, providerConnected: Bool,
+    private func markPlayedInTransaction(_ episodeID: Int64, played: Bool, resetPosition: Bool,
                                          now: Date, headers: inout [Int64: LibraryFeed]) throws -> Bool {
         guard var episode = try loadEpisode(episodeID) else { return false }
         let feedID = try feedID(forEpisode: episodeID)
@@ -297,7 +270,8 @@ extension FeedLibraryStore {
             guard let header = try loadFeedHeader(feedID) else { throw FeedLibraryError.missingFeed(feedID) }
             headers[feedID] = header; feed = header
         }
-        if let action = EpisodeStateSyncAction(episode: episode, feed: feed, played: played, providerConnected: providerConnected) {
+        // Queued only for a connected account (`queueSynchronizationEffect`), as Android's `enqueueEpisodeAction`.
+        if let action = EpisodeStateSyncAction(episode: episode, feed: feed, played: played) {
             try appendEffect(.init(feedID: feedID, date: now, kind: .episodeStateChanged(action)))
         }
         episode.userState.playState = played ? .played : .unplayed

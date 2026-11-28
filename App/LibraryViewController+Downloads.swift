@@ -26,19 +26,7 @@ extension LibraryViewController {
         [search, history, more].forEach(toolbar.addSubview)
     }
     private func downloadsEmpty() {
-        let icon = UIImageView(image: UIImage(named: "ic_download")); icon.tintColor = Appearance.foreground
-        let title = Appearance.label(Appearance.text("no_comp_downloads_head_label"), size: 16)
-        let message = Appearance.label(Appearance.text("no_comp_downloads_label"), size: 14)
-        message.textColor = Appearance.secondary
-        title.textAlignment = .center; message.textAlignment = .center
-        let width = max(0, content.bounds.width - 80)
-        let titleHeight = title.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height + 3
-        let messageHeight = message.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height + 3
-        let y = max(0, (content.bounds.height - 32 - titleHeight - messageHeight) / 2)
-        icon.frame = CGRect(x: (content.bounds.width - 32) / 2, y: y, width: 32, height: 32)
-        title.frame = CGRect(x: 40, y: icon.frame.maxY, width: width, height: titleHeight)
-        message.frame = CGRect(x: 40, y: title.frame.maxY, width: width, height: messageHeight)
-        [icon, title, message].forEach(content.addSubview)
+        listEmpty(icon: "ic_download", title: "no_comp_downloads_head_label", message: "no_comp_downloads_label", identifier: "downloads")
     }
     private func showDownloadsMenu() {
         showFeedMenu([

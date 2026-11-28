@@ -92,8 +92,8 @@ import Testing
         await #expect(throws: CancellationError.self) { try await decoder.next() }
     }
 
-    @MainActor @Test(arguments: names, [false, true])
-    func localFactoryCompletesAndPersistsPlayedState(name: String, automatic: Bool) async throws {
+    @MainActor @Test(arguments: names)
+    func localFactoryCompletesAndPersistsPlayedState(name: String) async throws {
         let root = URL.temporaryDirectory.appendingPathComponent("startup-local-player-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -108,7 +108,7 @@ import Testing
             let output = SampleBufferPCMOutputTests.Transport(); outputs.append(output); return output
         })
         let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(), resolveFactory: { _, _ in
-            try await factory.make(automatic ? .local(url) : .nativeLocal(url))
+            try await factory.selected(url)
         }, positionTicker: PCMPlaybackEngineTests.Ticker(), now: { 5000 })
         let player = PlaybackCoordinator(store: store, engine: engine, preferences: { _ in
             var result = PlaybackPreferences(); result.end.smartMarkAsPlayedSeconds = 0; return result
@@ -137,13 +137,12 @@ import Testing
         } catch { engine.unload(); try? await store.close(); throw error }
     }
 
-    @MainActor @Test(arguments: ["lc-gapless.m4a", "he-gapless.m4a", "hev2-gapless.m4a"], [false, true])
-    func localNativeTransportCompletesProcessedSeekAndRestart(name: String, automatic: Bool) async throws {
+    @MainActor @Test(arguments: ["lc-gapless.m4a", "he-gapless.m4a", "hev2-gapless.m4a"])
+    func localNativeTransportCompletesProcessedSeekAndRestart(name: String) async throws {
         let cache = URL.temporaryDirectory.appendingPathComponent("startup-native-unused-\(UUID())")
         defer { try? FileManager.default.removeItem(at: cache) }
         let owner = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: { NativeSampleBufferTransport(muted: true) })
-        let factory = try await owner.make(automatic ? .local(fixture(name)) : .nativeLocal(fixture(name)))
-        #expect(factory.providesSourceDuration)
+        let factory = try await owner.selected(fixture(name))
         for start: Int64 in [1500, 0] {
             let session = try await factory.make(positionMilliseconds: start,
                 parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))

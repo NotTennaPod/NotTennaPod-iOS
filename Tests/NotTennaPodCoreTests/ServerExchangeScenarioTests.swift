@@ -265,11 +265,9 @@ extension ServerExchangeScenarioTests {
             let libraryID = ContractIdentity.randomUUID()
             let location = LibraryLocation(root: world.root, reference: .server(libraryID))
             try location.prepare()
-            let provisioning = try FeedLibraryStore(url: location.database)
-            try await provisioning.initializeServerLibrary(ServerLibraryIdentity(
+            try FeedLibraryStore.initializeServerLibrary(at: location.database, ServerLibraryIdentity(
                 libraryID: libraryID, serverURL: world.server.base.absoluteString, serverID: "test", accountID: installation.accountID,
                 namespace: installation.namespace, username: "alice", installID: installation.installID, deviceMarker: nil))
-            try await provisioning.close()
             let client = ServerClient(address: ServerAddress(entered: world.server.base.absoluteString)!)
             let transport = ProxyTransport(HTTPServerExchangeTransport(base: world.server.base, token: { token }))
             transport.handler = { method, path, body, server in

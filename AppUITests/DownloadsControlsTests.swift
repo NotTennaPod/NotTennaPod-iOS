@@ -7,11 +7,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18771/feed.xml?session=\(session)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 10)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
         var ids: [String: String] = [:]
         for title in ["Unplayed", "Zulu", "Alpha"] {
             let row = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
@@ -43,7 +39,8 @@ final class DownloadsControlsTests: XCTestCase {
         let deadline = Date().addingTimeInterval(15)
         var after = before
         while after <= before && Date() < deadline { try await Task.sleep(for: .milliseconds(100)); after = try await count(session) }
-        XCTAssertGreaterThan(after, before)
+        // A refresh of every podcast (the request the Refresh quick action makes too) downloads the podcast once.
+        XCTAssertEqual(after, before + 1, "Refresh downloads the subscribed podcast exactly once")
         app.buttons["downloadsMore"].tap(); app.buttons["downloadsDeletePlayed"].tap()
         XCTAssertTrue(app.buttons["downloadsDeletePlayedCancel"].waitForExistence(timeout: 5))
         app.buttons["downloadsDeletePlayedCancel"].tap()
@@ -78,11 +75,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18771/feed.xml?session=\(session)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 10)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
         var ids: [String: String] = [:]
         for title in ["Unplayed", "Zulu", "Alpha"] {
             let row = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
@@ -140,11 +133,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18771/feed.xml?session=\(session)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 10)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
         let row = app.buttons.matching(NSPredicate(format: "label == %@", "Unplayed")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 8))
         let id = String(row.identifier.dropFirst("episode-".count)), action = app.buttons["episode-action-" + String(row.identifier.dropFirst("episode-".count))]
@@ -194,7 +183,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.buttons["downloadsSwipeChange-left"].tap(); app.buttons["downloadsSwipeChoice-DELETE"].tap()
         app.buttons["downloadsSwipeConfirm"].tap(); closeSettings(app)
         swipeEpisode(downloaded, left: true)
-        XCTAssertTrue(app.staticTexts["No downloaded episodes"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["No downloaded episodes"].waitUntilExists(timeout: 10))
     }
     @MainActor func testGlobalDownloadSettingsPersistAndMarkedEpisodeIsDeletedByPolicy() async throws {
         continueAfterFailure = false
@@ -202,11 +191,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18771/feed.xml?session=\(session)")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 10)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
         let episode = app.buttons.matching(NSPredicate(format: "label == %@", "Unplayed")).firstMatch
         XCTAssertTrue(episode.waitForExistence(timeout: 8))
         let id = String(episode.identifier.dropFirst("episode-".count)), action = app.buttons["episode-action-" + String(episode.identifier.dropFirst("episode-".count))]
@@ -260,7 +245,7 @@ final class DownloadsControlsTests: XCTestCase {
         XCTAssertTrue(app.buttons["downloadsSwipeChange-left"].waitForExistence(timeout: 5))
         app.buttons["downloadsSwipeChange-left"].tap(); app.buttons["downloadsSwipeChoice-MARK_PLAYED"].tap(); app.buttons["downloadsSwipeConfirm"].tap()
         swipeEpisode(downloaded, left: true)
-        XCTAssertTrue(app.staticTexts["No downloaded episodes"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["No downloaded episodes"].waitUntilExists(timeout: 10))
     }
     @MainActor func testPeriodicRefreshIntervalCancelNeverMobileRestartAndRelaunch() async throws {
         continueAfterFailure = false
@@ -299,10 +284,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback", "-test-restricted-streaming"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18771/feed.xml?session=\(session)")
-        app.buttons["Confirm"].tapWhenSettled(); XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
         let row = app.buttons.matching(NSPredicate(format: "label == %@", "Unplayed")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         let action = app.buttons["episode-action-" + String(row.identifier.dropFirst("episode-".count))]
@@ -327,7 +309,7 @@ final class DownloadsControlsTests: XCTestCase {
         XCTAssertFalse(app.buttons["streamingCancel"].exists)
         app.buttons["miniPlayerOpen"].tap()
         let position = app.staticTexts["playerPosition"]
-        XCTAssertTrue(position.waitForExistence(timeout: 5))
+        XCTAssertTrue(position.waitUntilExists(timeout: 5))
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", "00:00:00"), object: position)], timeout: 15)
         XCTAssertEqual(app.buttons["playerPlay"].label, "Pause"); app.buttons["playerPlay"].tap(); app.buttons["playerCollapse"].tap()
         app.terminate(); app.launch()

@@ -253,7 +253,9 @@ import Testing
         server.stop()
         try await wait { replacement.sourceFailure?.error != nil }
         let expected = try #require(input.sourceFailure?.error) as NSError
-        #expect((expected as? URLError)?.code == .networkConnectionLost)
+        // The server went away: the request waiting is lost, or the next one is refused (the Cues' request
+        // replaced the first transfer, as Media3's extractor seek opens a new request).
+        #expect((expected as? URLError).map { [URLError.Code.networkConnectionLost, .cannotConnectToHost].contains($0.code) } == true)
         do { _ = try await replacement.next(); Issue.record("Delivered prepared PCM after source failure") }
         catch { #expect((error as NSError).isEqual(expected)) }
         do { _ = try await source.makeDecoder(start: .zero); Issue.record("A new decoder hid the terminal source error") }

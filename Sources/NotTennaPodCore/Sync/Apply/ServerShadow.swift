@@ -26,7 +26,7 @@ struct ServerShadowStaging: Sendable {
     var created: [(feedID: Int64, podcast: String)]
     /// New episodes of podcasts the library shows, each hidden until the unit (a new podcast's are hidden with it).
     var episodes: Int
-    /// The feeds whose rows staging writes: their change generations are checked between transactions.
+    /// The feeds whose rows staging writes: each staging transaction checks that they are still there.
     var feeds: [Int64]
     /// Row writes staged ahead of the unit.
     var work: Int
@@ -399,10 +399,12 @@ extension FeedLibraryStore {
     /// match, a download job), or a switch whose work is over its limit (`workLimit`, else the `ticket`'s background
     /// budget), throws `ServerApplyError.deferred`, nothing written, and the engine keeps it for the pause; there (no
     /// limit) it is published as a whole instead, correctly: its staging taken out and the unit applied from the intact
-    /// local rows. Rows are written with keyed statements only.
+    /// local rows. A shadow whose staging stopped before it completed (`stagingStopped`) holds only part of what its
+    /// switch reveals: it is deferred the same way whatever its rebase finds now, and only ever published as a whole.
+    /// Rows are written with keyed statements only.
     func publishServerShadow(_ shadow: ServerShadowBuild, input: ServerUnitInput, history: ServerHistoryOracle?,
-                             ticket: ServerPublicationTicket? = nil, workLimit: Int? = nil) throws -> ServerUnitResult {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+                             ticket: ServerPublicationTicket? = nil, workLimit: Int? = nil, stagingStopped: Bool = false) throws -> ServerUnitResult {
+        let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         try database.execute("ATTACH DATABASE ? AS shadow", [.text(shadow.url.path)])
         defer { try? database.execute("DETACH DATABASE shadow") }
@@ -427,10 +429,13 @@ extension FeedLibraryStore {
             // with no scene in the foreground, or none.
             let limit = Self.publicationLimit(workLimit: workLimit, ticket: ticket)
             do {
+                // Its switch copies only what staging left to it: after an incomplete staging, staged rows, mappings or records
+                // would be missing, however the counts below or the rebase look now.
+                guard !stagingStopped else { throw ServerApplyError.deferred("its staging stopped before it completed") }
                 guard staged == Int64(shadow.staging?.created.count ?? 0), hidden == Int64(shadow.staging?.episodes ?? 0) else {
                     throw ServerApplyError.deferred("its staged rows changed")
                 }
-                // Rows to show ahead that staging did not show (a local change touched them, or it stopped) are the switch's.
+                // Rows to show ahead that staging did not show (a local change touched them) are the switch's.
                 let unshown = (shadow.staging?.ahead ?? 0) > 0 ? Int(try database.scalar("SELECT count(*) FROM shadow.episodes WHERE stage = 2")) : 0
                 rebase = try self.rebase(shadow.revisions, stagedWork: shadow.switchWork + unshown, workLimit: limit, plan: shadow.plan)
             } catch ServerApplyError.deferred(let reason) {
@@ -505,6 +510,9 @@ struct ServerKeptShadow: Sendable {
     var large: Bool
     /// Its new rows are staged (a unit over the budget is staged only when it may run).
     var staged: Bool
+    /// Its staging stopped before it completed (a feed it writes gone, a local change its switch deferred for): only ever
+    /// published as a whole. Engine memory: after a relaunch the staging is taken out and the shadow built again.
+    var stagingStopped = false
 }
 
 extension ServerSyncEngine {
@@ -562,8 +570,11 @@ extension ServerSyncEngine {
                     do {
                         kept.build = try await stage(kept.build, seq: input.commit.seq, report: &report)
                     } catch ServerApplyError.stale {
-                        // A feed it stages into went away: what is staged is taken out with the whole publication.
-                        log("apply", "commit \(input.commit.seq): a podcast it stages into went away during its staging")
+                        // A feed it stages into went away, or a local change since its build defers its switch (a refresh of a
+                        // podcast it stages into): remembered with it, so it is published only as a whole, its staging taken
+                        // out, even once that change no longer defers its switch (the player back on its episode).
+                        kept.stagingStopped = true
+                        log("apply", "commit \(input.commit.seq): a local change since its build stops its staging; it is published as a whole")
                     } catch {
                         // Stopped mid-staging (a crash, a cancellation): the next exchange takes the staging out and
                         // builds it again, as after a relaunch.
@@ -590,7 +601,8 @@ extension ServerSyncEngine {
                 // a local change since its staging needs it.
                 let busy = await isPlaying() ? true : await isForeground()
                 let result = try await store.publishServerShadow(kept.build, input: input, history: history, ticket: ticket,
-                                                                 workLimit: ticket == nil && busy ? publishWorkLimit : nil)
+                                                                 workLimit: ticket == nil && busy ? publishWorkLimit : nil,
+                                                                 stagingStopped: kept.stagingStopped)
                 try await dropKeptShadow()
                 report.publishedUnits += 1
                 report.rebasedEntities += result.rebased

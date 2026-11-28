@@ -40,7 +40,7 @@ import Testing
         return AudibleMatch.matches(pcm(actual), pcm(expected), channels: 1, sampleRate: 44100)
     }
     private func samples() async throws -> Data {
-        let decoder = try NativePCMDecoder(url: fixture())
+        let decoder = try PCMReferenceDecoder(url: fixture())
         var result = Data()
         while let packet = try await decoder.next() { result.append(packet.samples.withUnsafeBytes { Data($0) }) }
         await decoder.cancel()
@@ -68,14 +68,14 @@ import Testing
         }
         var graph: PCMPlaybackFactory? = owner()
         for url in urls {
-            let factory = try await graph!.make(.mp3(url, proxy: proxy, credentials: credentials))
+            let factory = try await graph!.selected(url, proxy: proxy, credentials: credentials)
             let decoded = try await play(factory, outputs: outputs)
             #expect(sounds(decoded, like: expected))
         }
         // Offline: both episodes replay from the loaded data.
         server.stop()
         for url in urls {
-            let factory = try await graph!.make(.mp3(url, proxy: proxy, credentials: credentials))
+            let factory = try await graph!.selected(url, proxy: proxy, credentials: credentials)
             let decoded = try await play(factory, outputs: outputs)
             #expect(sounds(decoded, like: expected))
         }
@@ -84,7 +84,7 @@ import Testing
         try await wait { (try? SharedStreamingCache(directory: root)) != nil }
         let reopened = owner()
         for url in urls {
-            let factory = try await reopened.make(.mp3(url, proxy: proxy, credentials: credentials))
+            let factory = try await reopened.selected(url, proxy: proxy, credentials: credentials)
             let decoded = try await play(factory, outputs: outputs)
             #expect(sounds(decoded, like: expected))
         }
@@ -115,7 +115,7 @@ import Testing
                 let output = Transport(); outputs.values.append(output); return output
             })
             let engine = PCMPlaybackEngine(driver: PCMPlaybackEngineTests.Driver(),
-                resolveFactory: { _, url in try await owner.make(.mp3(url, proxy: PodcastProxy())) }, positionTicker: outputs.ticker)
+                resolveFactory: { _, url in try await owner.selected(url, proxy: PodcastProxy()) }, positionTicker: outputs.ticker)
             let player = PlaybackCoordinator(store: store, engine: engine, preferences: { _ in
                 var value = PlaybackPreferences(); value.end.smartMarkAsPlayedSeconds = 0; return value
             })
@@ -168,17 +168,20 @@ import Testing
         var graph: PCMPlaybackFactory? = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: {
             let value = Transport(); outputs.values.append(value); return value
         })
-        let source = PCMPlaybackFactory.Source.mp3(URL(string: "http://unused.invalid/audio.mp3")!, proxy: PodcastProxy())
-        await #expect(throws: (any Error).self) { try await graph!.make(source) }
-        let local = try await graph!.make(.local(fixture()))
+        let remote = URL(string: "http://unused.invalid/audio.mp3")!
+        await #expect(throws: (any Error).self) { try await graph!.selected(remote) }
+        let local = try await graph!.selected(fixture())
         let actual = try await play(local, outputs: outputs)
         #expect(sounds(actual, like: try await samples()))
         // Once the obstruction is gone, a new player can stream again.
         try FileManager.default.removeItem(at: cache)
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         graph = nil
+        let media = try Data(contentsOf: fixture())
+        let server = try await LoopbackHTTPServer.start { _ in .init(headers: ["Content-Type": "audio/mpeg"], body: media) }
+        defer { server.stop() }
         let replacement = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: { Transport() })
-        _ = try await replacement.make(source)
+        _ = try await replacement.selected(server.url)
     }
 }
 private final class PlaybackFactoryFixtures: NSObject {}

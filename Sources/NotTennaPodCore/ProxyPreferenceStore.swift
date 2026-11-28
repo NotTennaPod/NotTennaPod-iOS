@@ -9,11 +9,13 @@ public protocol ProxyPreferencePersistence: Sendable {
 /// Atomically stores the complete configuration in the app's Keychain namespace;
 /// the password is never copied into a preferences JSON file or diagnostic log.
 public struct KeychainProxyPreferences: ProxyPreferencePersistence {
+    /// A saved-data identifier, never renamed.
+    public static let service = "org.nottennapod.app.proxy"
     private let account: String
     public init(account: String = "default") { self.account = account }
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.nottennapod.app.proxy", kSecAttrAccount as String: account,
+         kSecAttrService as String: Self.service, kSecAttrAccount as String: account,
          kSecAttrSynchronizable as String: false, kSecUseDataProtectionKeychain as String: true]
     }
     public func load() throws -> PodcastProxy? {

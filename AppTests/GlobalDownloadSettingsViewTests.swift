@@ -53,6 +53,11 @@ struct GlobalDownloadSettingsViewTests {
                 #expect(try control("prefAutoUpdateIntervall-720", modal: true).accessibilityTraits.contains(.selected))
                 try tap("prefAutoUpdateIntervallCancel", modal: true); try await wait { controller.presentedViewController == nil }
                 #expect(downloads.value.refreshIntervalMinutes == nil && intervalChanges == 0)
+                // That round trip was presented as a person sees it; every later one checks its choice, saved value,
+                // reopened selection and notification without the animations' time (restored when the test ends).
+                let animations = UIView.areAnimationsEnabled
+                UIView.setAnimationsEnabled(false)
+                defer { UIView.setAnimationsEnabled(animations) }
                 for interval in PeriodicFeedRefreshSchedule.intervals {
                     try tap("prefAutoUpdateIntervall")
                     try await wait { controller.presentedViewController?.isBeingPresented == false }

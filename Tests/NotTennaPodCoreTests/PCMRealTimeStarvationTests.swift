@@ -5,7 +5,8 @@ import Testing
 @testable import NotTennaPodCore
 
 /// Real-time sufficiency of the production processed-PCM path (a device report: constant skipping at
-/// 1.75× on a downloaded MP3). A long MP3 plays through the application's factory settings and Apple's renderer
+/// 1.75× on a downloaded MP3). A long downloaded episode of each packet producer (the MP3, a FLAC for the native
+/// producer, a WebM Opus for the FFmpeg producer) plays through the application's factory settings and Apple's renderer
 /// while the main thread is blocked 400 ms of every second, like a busy screen, and every core is loaded. Any
 /// moment the renderer runs out of written audio is a gap a listener hears (`PCMStarvationDiagnostics`); the
 /// heard position must also advance at the selected speed. The former 0.37 s queue failed this from ~250 ms.
@@ -14,8 +15,12 @@ import Testing
         func setActive(_ active: Bool) async throws -> Bool { true }
     }
 
-    private func withProductionPlayer(speed: Float, _ body: (PlaybackCoordinator, PCMPlaybackEngine) async throws -> Void) async throws {
-        let fixture = try #require(Bundle.module.url(forResource: "half-hour.mp3", withExtension: nil, subdirectory: "Fixtures/LongMP3"))
+    nonisolated static let episodes = ["LongMP3/half-hour.mp3", "NativeBuffering/half-hour.flac", "PacketProducer/long-opus.webm"]
+
+    private func withProductionPlayer(speed: Float, episode: String = "LongMP3/half-hour.mp3",
+                                      _ body: (PlaybackCoordinator, PCMPlaybackEngine) async throws -> Void) async throws {
+        let fixture = try #require(Bundle.module.url(forResource: (episode as NSString).lastPathComponent, withExtension: nil,
+            subdirectory: "Fixtures/" + (episode as NSString).deletingLastPathComponent))
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -48,9 +53,9 @@ import Testing
         Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
-    @Test(arguments: [Float(1), 1.75, 3])
-    func busyMainThreadAndLoadedCoresNeverStarveTheRenderer(speed: Float) async throws {
-        try await withProductionPlayer(speed: speed) { _, engine in
+    @Test(arguments: episodes, [Float(1), 1.75, 3])
+    func busyMainThreadAndLoadedCoresNeverStarveTheRenderer(episode: String, speed: Float) async throws {
+        try await withProductionPlayer(speed: speed, episode: episode) { _, engine in
             try await Task.sleep(for: .milliseconds(500))
             let spinning = Atomic<Bool>(true)
             for _ in 0..<ProcessInfo.processInfo.activeProcessorCount {
@@ -67,8 +72,8 @@ import Testing
             let elapsed = Self.seconds(start.duration(to: .now))
             let advanced = Double(engine.reading?.sample.positionMilliseconds ?? 0) / 1000 - startMedia
             let starvation = PCMStarvationDiagnostics.current
-            #expect(starvation.events == 0, "renderer ran dry \(starvation.events)× for \(starvation.overrunSeconds) s at \(speed)×")
-            #expect(abs(advanced / elapsed - Double(speed)) / Double(speed) < 0.03, "heard \(advanced / elapsed)× at \(speed)×")
+            #expect(starvation.events == 0, "\(episode): renderer ran dry \(starvation.events)× for \(starvation.overrunSeconds) s at \(speed)×")
+            #expect(abs(advanced / elapsed - Double(speed)) / Double(speed) < 0.03, "\(episode): heard \(advanced / elapsed)× at \(speed)×")
         }
     }
 
@@ -93,7 +98,7 @@ import Testing
     }
 
     @Test func productionQueueHoldsAboutASecondAtEverySampleRate() throws {
-        var factory = try PCMRecoveryFactory(url: URL(fileURLWithPath: "/dev/null"), makeTransport: { NativeSampleBufferTransport(muted: true) })
+        var factory = try PCMRecoveryFactory(nativeSourceURL: URL(fileURLWithPath: "/dev/null"), makeTransport: { NativeSampleBufferTransport(muted: true) })
         factory.minimumQueuedSeconds = PCMRecoveryFactory.productionQueuedSeconds
         for rate in [8_000, 22_050, 44_100, 48_000, 96_000] {
             let seconds = Double(factory.queuedBuffers(sampleRate: rate) * 4096) / Double(rate)

@@ -29,17 +29,16 @@ struct PlayerDetachedEpisodeViewTests {
         let url = root.appendingPathComponent("library.sqlite")
         let id = { ContractIdentity.randomUUID() }
         let namespace = id()
-        let provisioning = try FeedLibraryStore(url: url)
-        try await provisioning.initializeServerLibrary(ServerLibraryIdentity(libraryID: id(), serverURL: "http://127.0.0.1:1", serverID: nil,
+        try FeedLibraryStore.initializeServerLibrary(at: url, ServerLibraryIdentity(libraryID: id(), serverURL: "http://127.0.0.1:1", serverID: nil,
                                                                              accountID: id(), namespace: namespace, username: "alice", installID: id(),
                                                                              deviceMarker: nil))
-        try await provisioning.close()
         let store = try FeedLibraryStore(url: url)
         let source = "https://example.invalid/removed-feed"
-        let feed = try await store.insert(FetchedFeed(feed: ParsedFeed(format: .rss, title: "Removed podcast", imageURL: image, episodes: (1...2).map { index in
+        // With its record-level parse, as the server library's own fetch makes it.
+        let feed = try await store.insert(await FetchedFeed(feed: ParsedFeed(format: .rss, title: "Removed podcast", imageURL: image, episodes: (1...2).map { index in
             ParsedEpisode(identifier: "held-\(index)", title: "Held episode \(index)", publicationDate: Date(timeIntervalSince1970: 1_700_000_000 + Double(index) * 86_400),
                           media: ParsedMedia(url: "https://example.invalid/held-\(index).mp3", size: 1_000, durationMilliseconds: 600_000))
-        }), source: source, responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil))
+        }), source: source, responseURL: URL(string: source)!, validator: nil, permanentRedirectURL: nil).asFetched(by: store))
         let episode = try #require(feed.episodes.first { $0.details.identifier == "held-1" })
         // The registration resolves (the podcast is the account's), and the server has every pending fact.
         let op = try #require(try await store.withDatabaseForTesting { try $0.rows("SELECT op_id FROM ntp_registrations WHERE feed_id = ?", [.integer(feed.id)]).first?.first?.text })

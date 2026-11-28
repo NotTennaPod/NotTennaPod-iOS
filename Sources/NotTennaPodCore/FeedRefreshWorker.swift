@@ -1,9 +1,5 @@
 import Foundation
 
-/// Source worker retries a restricted remote refresh even if WorkManager's
-/// UNMETERED constraint admitted an unmetered cellular connection.
-public struct PeriodicFeedRefreshNetworkBlocked: Error, Sendable { public init() {} }
-
 /// Application-owned effects are explicit requirements, not silently empty defaults.
 /// The recipient must retain request ownership across any suspension before publishing
 /// a notification or starting another job. These events are not UI presentation code.
@@ -74,14 +70,31 @@ public struct FeedRefreshWorker: Sendable {
     /// The persisted request survives for its owner to resume or explicitly cancel.
     public func run(_ request: FeedRefreshRequest) async throws {
         try await requireCurrent(request)
-        if request.requiresNetwork {
-            try await network.waitUntilPermitted(request.networkConstraint)
-            try await network.perform(under: request.networkConstraint) { try await execute(request) }
+        if try await needsNetwork(request) {
+            try await admitted(request) { try await execute(request, admitted: true) }
         } else {
-            try await execute(request)
+            try await execute(request, admitted: false)
         }
         try await requireCurrent(request)
         guard try await store.finishRefresh(id: request.id, now: clock()) else { throw CancellationError() }
+    }
+
+    /// A scheduled refresh waits for its network constraint (Wi-Fi only unless "Refresh podcasts" is allowed on mobile
+    /// updates, `FeedRefreshRequest.networkConstraint`), even with nothing due, as WorkManager holds Android's periodic
+    /// job; but one whose podcasts due now are all local folders runs at once: they need no network, and Android's
+    /// worker refuses a restricted network only when one is remote. The set refreshed is read again after notification
+    /// preparation (at the execution clock), so the same rule admits that final set before any of it starts.
+    private func needsNetwork(_ request: FeedRefreshRequest) async throws -> Bool {
+        guard request.requiresNetwork else { return false }
+        guard request.periodic != nil else { return true }
+        return needsNetwork(request.eligibleFeeds(from: try await store.feedHeaders(), now: clock()))
+    }
+    private func needsNetwork(_ due: [LibraryFeed]) -> Bool {
+        due.isEmpty || due.contains { !$0.source.isLocalFeedSource }
+    }
+    private func admitted(_ request: FeedRefreshRequest, _ work: @escaping @Sendable () async throws -> Void) async throws {
+        try await network.waitUntilPermitted(request.networkConstraint)
+        try await network.perform(under: request.networkConstraint, operation: work)
     }
 
     private func requireCurrent(_ request: FeedRefreshRequest) async throws {
@@ -96,19 +109,29 @@ public struct FeedRefreshWorker: Sendable {
         try await requireCurrent(request)
     }
 
-    private func execute(_ request: FeedRefreshRequest) async throws {
+    private func execute(_ request: FeedRefreshRequest, admitted alreadyAdmitted: Bool) async throws {
         try await emit(.prepareNotifications, request)
-        // Headers only: choosing the feeds decodes no episode (each refresh reads what it needs of its own feed).
-        var feeds = request.eligibleFeeds(from: try await store.feedHeaders(), now: clock())
-        if request.periodic?.allowMobile == false,
-           feeds.contains(where: { !$0.source.isLocalFeedSource }),
-           try await network.observedState().restricted {
-            throw PeriodicFeedRefreshNetworkBlocked()
+        let feeds = try await eligible(request)
+        // A remote podcast that became due while notifications were prepared is not fetched on a refused network. Once
+        // the network is permitted, the feeds are chosen again: what became due or was turned off during the wait counts.
+        if !alreadyAdmitted && request.requiresNetwork && needsNetwork(feeds) {
+            try await admitted(request) { try await launch(try await eligible(request), request) }
+        } else {
+            try await launch(feeds, request)
         }
+    }
+
+    /// The feeds this request refreshes now, at the execution clock. Headers only: choosing the feeds decodes no
+    /// episode (each refresh reads what it needs of its own feed).
+    private func eligible(_ request: FeedRefreshRequest) async throws -> [LibraryFeed] {
+        let feeds = request.eligibleFeeds(from: try await store.feedHeaders(), now: clock())
+        return request.feedID == nil ? shuffle(feeds) : feeds
+    }
+
+    private func launch(_ feeds: [LibraryFeed], _ request: FeedRefreshRequest) async throws {
         // Original worker returns early for a deleted selected feed, but an empty
         // all-feeds request still performs cleanup/auto-download/synchronization.
         if request.feedID != nil && feeds.isEmpty { return }
-        if request.feedID == nil { feeds = shuffle(feeds) }
         try await emit(.remaining(feeds), request)
         try await withThrowingTaskGroup(of: (Int64, Outcome).self) { group in
             var pending = feeds.makeIterator()

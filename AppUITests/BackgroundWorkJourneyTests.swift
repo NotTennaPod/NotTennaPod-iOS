@@ -108,12 +108,7 @@ final class BackgroundWorkJourneyTests: XCTestCase {
         let app = XCUIApplication(), library = UUID().uuidString
         launch(app, library: library)
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:\(episodes.port)/feed.xml")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 10)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:\(episodes.port)/feed.xml")
         let row = app.buttons.matching(NSPredicate(format: "label == %@", "Background episode")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         let action = app.buttons["episode-action-\(row.identifier.dropFirst("episode-".count))"]
@@ -147,7 +142,7 @@ final class BackgroundWorkJourneyTests: XCTestCase {
         let feed = app.buttons.matching(NSPredicate(format: "label == %@", "Background podcast")).firstMatch
         XCTAssertTrue(feed.waitForExistence(timeout: 10)); feed.tap()
         let reopened = app.buttons.matching(NSPredicate(format: "label == %@", "Background episode")).firstMatch
-        XCTAssertTrue(reopened.waitForExistence(timeout: 10))
+        XCTAssertTrue(reopened.waitUntilExists(timeout: 10))
         let play = app.buttons["episode-action-\(reopened.identifier.dropFirst("episode-".count))"]
         // The system schedules the hand-over; a busy Simulator (its own asset downloads) can delay it.
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Play"), object: play)], timeout: 300)
@@ -203,12 +198,7 @@ final class BackgroundWorkJourneyTests: XCTestCase {
         defer { server.stop() }
         func subscribe(_ app: XCUIApplication, _ path: String) {
             XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-            app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-            let address = app.textFields["rssAddress"]
-            XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-            address.typeTextSettled("http://127.0.0.1:\(server.url.port!)\(path)")
-            app.buttons["Confirm"].tapWhenSettled()
-            XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 10)); app.buttons["subscribeFeed"].tap()
+            app.subscribe(to: "http://127.0.0.1:\(server.url.port!)\(path)")
         }
         let app = XCUIApplication()
         // The earlier library: every episode is downloaded at once (multi-select, Download).

@@ -6,7 +6,7 @@ import XCTest
     private var app = XCUIApplication()
     override func setUp() { continueAfterFailure = false }
     private func tap(_ id: String) {
-        let button = app.buttons[id]; XCTAssertTrue(button.waitForExistence(timeout: 15), id)
+        let button = app.buttons[id]; XCTAssertTrue(button.waitUntilExists(timeout: 15), id)
         // Menus animate in; wait until the control can actually be tapped.
         let hittable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: button)
         XCTAssertEqual(XCTWaiter.wait(for: [hittable], timeout: 5), .completed, id + "\n" + app.debugDescription); button.tap()
@@ -95,12 +95,15 @@ import XCTest
         let id = "9A490CDF-7E51-457F-9576-188511EB247C"
         start(id, mode: "fail-second-once"); defer { app.terminate() }
         picker()
-        choose("selection.opml", library: id, in: app, open: false)
+        let file = choose("selection.opml", library: id, in: app, open: false)
         let pickerRoot = app.otherElements["DOC.browsingRoot Source: com.apple.FileProvider.LocalStorage, Title: OPML-" + id]
+        // The picker is still pushing into the folder when its file appears, and a Cancel found then can be gone
+        // when it is tapped: look for Cancel once the folder has settled, and tap it once it has settled too.
+        XCTAssertTrue(Settling.wait(timeout: 15) { file.exists ? file.frame : .zero }.settled, app.debugDescription)
         let visibleCancel = app.buttons.matching(NSPredicate(format: "label == %@", "Cancel"))
             .allElementsBoundByIndex.first(where: { $0.isHittable })
         if let visibleCancel {
-            visibleCancel.tap()
+            visibleCancel.tapWhenSettled()
         } else {
             // Compact Files sheet's host AX Other(Cancel) is occluded by More.
             // Cancel through the actual modal-sheet dismissal gesture instead.
@@ -148,21 +151,36 @@ import XCTest
             app.launchArguments = ["-test-opml-journey-clear"]; app.launch(); app.terminate()
         }
         let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
+        // Files' selection mode (the warm delivery below) ends with its Done; a run stopped inside it left it on.
+        let endSelection = files.navigationBars.buttons["Done"]
         for cold in [true, false] {
             if cold { app.terminate() }
             files.activate()
+            if endSelection.exists { endSelection.tap() }
             let document = choose(cold ? "selection.opml" : "replacement.opml", library: id, in: files, open: false)
-            document.press(forDuration: 1)
             if cold {
+                // The document's own menu: Open With opens it in NotTennaPod (the cold document-open route).
+                document.press(forDuration: 1)
                 let openWith = files.buttons["Open With"]; XCTAssertTrue(openWith.waitForExistence(timeout: 15), files.debugDescription); openWith.tap()
             } else {
-                let share = files.buttons["Share"]; XCTAssertTrue(share.waitForExistence(timeout: 15)); share.tap()
+                // Select → the document → Share, the share sheet a person reaches without the document's menu (whose
+                // long press on the running Files app cost XCTest two 60 s idle waits); the recipient and the delivery
+                // to the running app are the same. Select is in the More menu on the iPhone and may be on the bar.
+                let select = files.buttons["Select"]
+                if !select.exists {
+                    let more = files.navigationBars.buttons["TopOverflowBarButtonItem"]
+                    XCTAssertTrue(more.waitForExistence(timeout: 15), files.debugDescription); more.tap()
+                }
+                XCTAssertTrue(select.waitForExistence(timeout: 15), files.debugDescription); select.tap()
+                document.tap()
+                let share = files.toolbars.buttons["Share"].exists ? files.toolbars.buttons["Share"] : files.buttons["Share"]
+                XCTAssertTrue(share.waitForExistence(timeout: 15), files.debugDescription); share.tap()
             }
             let recipient = cold
                 ? files.buttons.matching(NSPredicate(format: "label == %@", "NotTennaPod")).firstMatch
                 : files.cells.matching(NSPredicate(format: "identifier == %@ AND label == %@", "shareCell", "NotTennaPod")).firstMatch
             XCTAssertTrue(recipient.waitForExistence(timeout: 15), files.debugDescription); recipient.tap()
-            XCTAssertTrue(app.buttons["opmlRow-0"].waitForExistence(timeout: 15))
+            XCTAssertTrue(app.buttons["opmlRow-0"].waitUntilExists(timeout: 15))
             let title = cold ? "OPML First" : "OPML Replacement"
             XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@", "opmlRow-0", title)).firstMatch.waitForExistence(timeout: 15))
             if !cold {
@@ -175,6 +193,9 @@ import XCTest
                 let cancel = try XCTUnwrap(windows.first).buttons["opmlCancel"]
                 XCTAssertTrue(cancel.isHittable); cancel.tap()
                 XCTAssertTrue(cancel.waitForNonExistence(timeout: 15))
+                // Leave Files browsing, as the run found it.
+                files.activate()
+                if endSelection.waitForExistence(timeout: 5) { endSelection.tap() }
             }
         }
     }
@@ -192,7 +213,7 @@ import XCTest
         // unsubscribed), so the list shows the existing subscription once plus the two new feeds.
         expectSubscriptions(["Custom global", "OPML New one", "OPML New two"])
         tap("QueueFragment")
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'episode-' AND label CONTAINS 'Retained global'")).firstMatch.waitForExistence(timeout: 15),
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'episode-' AND label CONTAINS 'Retained global'")).firstMatch.waitUntilExists(timeout: 15),
                       "The queued episode survives the import: " + app.debugDescription)
     }
     func testRealProviderSnapshotSurvivesSourceRemovalAfterSelection() throws {

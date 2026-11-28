@@ -1,14 +1,12 @@
 import Foundation
 
-/// The `<link>` elements and `<title>` that jsoup's tree builder places in `<head>`: head content
+/// The `<link>` elements that jsoup's tree builder places in `<head>`: head content
 /// before the body starts, also between `</head>` and `<body>`; never after another start tag
 /// or text has started the body. A transcription of the rules of the discovery oracle's head-link collector,
 /// which the Java run confirmed on every fixture page. (SwiftSoup differs: it keeps an OPML
 /// `<head><title>` in the head, where jsoup 1.15.1 puts it in the body.)
 public struct HTMLHead: Equatable, Sendable {
     public var links: [[String: String]] = []
-    /// `<title>.text()`: ends trimmed, inner whitespace kept (title preserves whitespace).
-    public var title: String?
 
     private static let headContent: Set<String> = ["base", "basefont", "bgsound", "link", "meta", "title", "style",
                                                    "script", "noscript", "noframes", "template"]
@@ -97,9 +95,6 @@ public struct HTMLHead: Equatable, Sendable {
             if voids.contains(name) { continue }
             if rawText.contains(name) {
                 let end = find("</" + name, from: index)
-                if name == "title" && head.title == nil {
-                    head.title = JavaString.trim(decodeEntities(string(index..<end)))
-                }
                 index = min(chars.count, find(">", from: end) + 1)
                 continue
             }

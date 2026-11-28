@@ -128,10 +128,11 @@ struct EpisodeDetailsMenuViewTests {
                     // Await that independent discovery before action-state baselines.
                     try await wait { try await store.episode(id: id)?.details.media?.hasEmbeddedPicture == false }
                 }
-                try await body(controller, store, feed, playback, engine, root)
+                // The screen's work ends before the window goes, on success and on every throw (`ViewTestLibrary.settle`).
+                try await ViewTestLibrary.settling(controller) { try await body(controller, store, feed, playback, engine, root) }
             }
-            try await playback.stop(); await downloads.stop(); try await store.close()
-        } catch { try? await playback.stop(); await downloads.stop(); try? await store.close(); throw error }
+            try await playback.stop(); await downloads.stop(); await ViewTestLibrary.close(store)
+        } catch { try? await playback.stop(); await downloads.stop(); await ViewTestLibrary.close(store); throw error }
     }
 
     /// Toolbar and overflow popup composition a person would notice: Back leads, More trails,
@@ -295,6 +296,10 @@ struct EpisodeDetailsMenuViewTests {
     func inboxRemovalPreservesPositionAndPersistsWithoutUndoOrPlayedSync(scenario: String) async throws {
         let position: Int32 = scenario == "beforeBoundary" ? 89_999 : 90_000
         try await fixture(local: scenario == "localDisabled", autoDelete: scenario != "disabled", position: position) { controller, store, feed, _, _, root in
+            // The scenarios that delete nothing wait on this gate instead of the cleanup's two seconds; eligible keeps the
+            // real wait, which it observes end in a deletion.
+            let gate = ViewTestGate()
+            if scenario != "eligible" { controller.episodeActionDeletionWait = { await gate.wait() } }
             let id = feed.episodes[0].id
             try await store.selectSynchronizationAccount(UUID())
             let before = try #require(await store.episode(id: id))
@@ -311,10 +316,8 @@ struct EpisodeDetailsMenuViewTests {
             #expect(try await store.synchronizationQueue().isEmpty)
             #expect((find("episodeActionSnackbar", in: controller.view) as UIView?) == nil)
             #expect(controller.presentedViewController == nil)
-            let reopened = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
-            let persisted = try await reopened.episode(id: id)
+            let persisted = try await ViewTestLibrary.opened(root.appendingPathComponent("library.sqlite")) { try await $0.episode(id: id) }
             #expect(persisted == expected)
-            try await reopened.close()
             let refreshed = try await menu(controller)
             #expect((find("removeFromInbox", in: refreshed) as UIButton?) == nil)
             // Source waits two seconds; even with nondefault deletion enabled the
@@ -330,8 +333,9 @@ struct EpisodeDetailsMenuViewTests {
                 #expect(try await store.episode(id: id)?.userState.isFavorite == true)
                 #expect(try await store.episode(id: id)?.userState.positionMilliseconds == position)
             } else {
-                // Cross the production callback boundary before asserting its negative result.
-                try await Task.sleep(for: .milliseconds(2200))
+                // The cleanup's wait is over (the gate released) and it has run: it deleted nothing.
+                try await wait { controller.lastEpisodeActionDeletion != nil }
+                await gate.release(); await controller.lastEpisodeActionDeletion?.value
                 let afterDelay = try await store.episode(id: id)
                 #expect(afterDelay == expected)
                 #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("episode.wav").path))

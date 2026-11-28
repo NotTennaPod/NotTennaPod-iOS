@@ -32,6 +32,7 @@ public struct LibraryKeep {
         case settingsSpeeds = "publish.settings.speeds", settingsShownotes = "publish.settings.shownotes"
         case settingsDownload = "publish.settings.download", settingsQueue = "publish.settings.queue"
         case publishRegistry = "publish.registry", publishWrite = "publish.write"
+        case cleanupSetAside = "cleanup.set-aside"
         case cleanupFolder = "cleanup.folder", cleanupTokens = "cleanup.tokens", cleanupMarkers = "cleanup.markers"
         case cleanupManifest = "cleanup.manifest", cleanupRegistry = "cleanup.registry"
     }
@@ -46,24 +47,44 @@ public struct LibraryKeep {
         case notCommitted(KeepFailure)
         /// A failure after the commit (phase 6): the converted library opens where it is until publication is retried.
         case notPublished(KeepFailure)
+#if NTP_TEST_SEAMS
+        /// A simulated process death at a step (`LibraryKeepInterruption`, tests): nothing more was written, before or
+        /// after the commit.
+        case interrupted(committed: Bool)
+#endif
     }
 
     public struct Environment {
         public var root: URL
         public var secrets: any ServerSecretStore
         public var clock: @Sendable () -> Date
-        /// Test failure and crash injection: called before every step; a thrown error is that step's failure.
+        /// Where a damaged settings file the Keep set aside and read as the defaults (`UnreadableSettingsFile.read`)
+        /// is recorded until the person has seen it (`PendingNotice.Kind.settingsSetAside`); nil records nothing.
+        public var notices: PendingNotices?
+#if NTP_TEST_SEAMS
+        /// Failure and crash injection (tests): called before every step; a thrown error is that step's failure.
         public var beforeStep: (Step) throws -> Void
-        /// File operations, replaceable to inject failures (a full disk) at one operation.
+        /// The file operations, one replaceable to inject a failure (a full disk) there (tests).
         public var files: KeepFiles
 
         public init(root: URL, secrets: any ServerSecretStore, clock: @escaping @Sendable () -> Date = { Date() },
-                    beforeStep: @escaping (Step) throws -> Void = { _ in }, files: KeepFiles = KeepFiles()) {
+                    beforeStep: @escaping (Step) throws -> Void = { _ in }, files: KeepFiles = KeepFiles(),
+                    notices: PendingNotices? = nil) {
             self.root = root; self.secrets = secrets; self.clock = clock; self.beforeStep = beforeStep; self.files = files
+            self.notices = notices
         }
+#else
+        /// The file operations.
+        let files = KeepFiles()
+
+        public init(root: URL, secrets: any ServerSecretStore, clock: @escaping @Sendable () -> Date = { Date() },
+                    notices: PendingNotices? = nil) {
+            self.root = root; self.secrets = secrets; self.clock = clock; self.notices = notices
+        }
+#endif
     }
 
-    /// The file operations the Keep makes, each one a seam for failure tests.
+    /// The file operations the Keep makes (each one replaceable in test builds, to inject a failure there).
     public struct KeepFiles: Sendable {
         public var write: @Sendable (Data, URL) throws -> Void = { data, url in try DurableFile.replace(url, with: data) }
         public var rename: @Sendable (URL, URL) throws -> Void = { from, to in
@@ -82,13 +103,38 @@ public struct LibraryKeep {
     // MARK: - Locations
 
     public static func conversionsFolder(root: URL) -> URL { root.appendingPathComponent(conversionsFolderName, isDirectory: true) }
+
+    /// `Set-Aside Settings/<library id>/` in the root folder: the damaged settings files a converted library's folder
+    /// held, kept when the folder goes at cleanup. Nothing removes it.
+    public static let setAsideFolderName = "Set-Aside Settings"
+    public static func setAsideFolder(root: URL, library: String) -> URL {
+        root.appendingPathComponent(setAsideFolderName, isDirectory: true).appendingPathComponent(library, isDirectory: true)
+    }
+
+    /// Moves every set-aside settings file (`<name>.unreadable-<seconds>`) out of `library`'s folder into
+    /// `setAsideFolder`, each by one rename, so an interruption leaves each file in one place or the other. A name
+    /// already taken there keeps both. A folder that is already gone has none left.
+    func keepSetAsideFiles(of library: LibraryLocation) throws {
+        guard !LibraryLocation.isAbsent(library.folder) else { return }
+        let names = try FileManager.default.contentsOfDirectory(atPath: library.folder.path).filter { $0.contains(".unreadable-") }.sorted()
+        guard !names.isEmpty, case .server(let id) = library.reference else { return }
+        let kept = Self.setAsideFolder(root: root, library: id)
+        try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+        for name in names {
+            var target = kept.appendingPathComponent(name), copy = 1
+            while !LibraryLocation.isAbsent(target) { copy += 1; target = kept.appendingPathComponent("\(name)-\(copy)") }
+            try environment.files.rename(library.folder.appendingPathComponent(name), target)
+        }
+    }
     func manifestFolder(_ operation: String) -> URL { Self.conversionsFolder(root: root).appendingPathComponent(operation, isDirectory: true) }
     func manifestFile(_ operation: String) -> URL { manifestFolder(operation).appendingPathComponent(Self.manifestName) }
     func source(_ manifest: LibraryKeepManifest) -> LibraryLocation { LibraryLocation(root: root, reference: .server(manifest.source)) }
     func archive(_ manifest: LibraryKeepManifest) -> PreviousLibraryLocation { PreviousLibraryLocation(root: root, id: manifest.archive) }
-    var rootDatabase: URL { root.appendingPathComponent(LibraryLocation.databaseName) }
-    var rootMedia: URL { root.appendingPathComponent("media", isDirectory: true) }
-    var rootCache: URL { root.appendingPathComponent("streaming-cache", isDirectory: true) }
+    /// The root folder's library (the standalone library), wherever its files are now.
+    var rootLibrary: LibraryLocation { LibraryLocation(root: root, reference: .standalone) }
+    var rootDatabase: URL { rootLibrary.database }
+    var rootMedia: URL { rootLibrary.media }
+    var rootCache: URL { rootLibrary.streamingCache }
     var registryFile: LibraryRegistryFile { LibraryRegistryFile(root: root) }
 
     // MARK: - Phase 1: the request
@@ -219,11 +265,13 @@ public struct LibraryKeep {
                     try convert(&manifest)
                 } catch {
                     // After the COMMIT a lagging manifest is corrected from the database's mark: the Keep goes on.
-                    if (try? committed(manifest)) == true {
-                        if error is LibraryKeepInterruption { return .notPublished(.interrupted) }
+                    let committedNow = (try? committed(manifest)) == true
+#if NTP_TEST_SEAMS
+                    if error is LibraryKeepInterruption { return .interrupted(committed: committedNow) }
+#endif
+                    if committedNow {
                         manifest.phase = .converted
                     } else {
-                        if error is LibraryKeepInterruption { return .notCommitted(.interrupted) }
                         let failure = KeepFailure(error)
                         manifest.failure = failure
                         try? writeManifest(manifest)
@@ -232,8 +280,10 @@ public struct LibraryKeep {
                 }
             }
             do { try publish(&manifest) }
-            catch is LibraryKeepInterruption { return .notPublished(.interrupted) }
             catch {
+#if NTP_TEST_SEAMS
+                if error is LibraryKeepInterruption { return .interrupted(committed: true) }
+#endif
                 let failure = KeepFailure(error)
                 manifest.failure = failure
                 try? writeManifest(manifest)
@@ -266,19 +316,19 @@ public struct LibraryKeep {
         // S's effective account policies, records plus pending overlays (without a value the action shows as "inbox").
         let policies = ServerAccountPolicyValues.read(database: source.database) ?? ServerAccountPolicyValues()
         capture.sourcePolicies = .init(policies)
-        capture.sourcePlayback = try Self.readPlaybackLibrary(source.playbackLibraryFile!)
+        capture.sourcePlayback = try setting(source.playbackLibraryFile!, PlaybackLibraryFile.value(in:)) ?? .init()
         // The old library's own values from the root files.
-        let speeds = try Self.decode(PlaybackSpeedPreferences.self, root.appendingPathComponent("playback-speed-preferences.json")) ?? .init()
+        let speeds = try setting(rootFile(PlaybackSpeedPreferenceStore.fileName), PlaybackSpeedPreferenceStore.value(in:)) ?? .init()
         var old = PlaybackLibraryData()
         old.speeds.feeds = speeds.feeds; old.speeds.feedSilence = speeds.silence.feeds
         old.speeds.currentEpisodeID = speeds.currentEpisodeID
         old.speeds.temporary = speeds.temporary; old.speeds.temporarySilence = speeds.silence.temporary
-        if let shownotes = try Self.decode(ShownotesPosition.self, root.appendingPathComponent("shownotes-scroll.json")) {
+        if let shownotes = try setting(rootFile(ShownotesScrollStore.fileName), ShownotesScrollStore.value(in:)) {
             old.shownotes = .init(episodeID: shownotes.episodeID, offset: shownotes.offset)
         }
         capture.oldPlayback = old
-        let download = try Self.decode(DownloadPreferences.self, root.appendingPathComponent("download-preferences.json")) ?? .init()
-        let queue = try Self.decode(QueueInteractionPreferences.self, root.appendingPathComponent("queue-interaction.json")) ?? .init()
+        let download = try setting(rootFile(DownloadPreferenceStore.fileName), DownloadPreferenceStore.value(in:)) ?? .init()
+        let queue = try setting(rootFile(QueueInteractionPreferenceStore.fileName), QueueInteractionPreferenceStore.value(in:)) ?? .init()
         capture.oldPolicies = .init(newEpisodesAction: download.newEpisodesAction, enqueueLocation: download.enqueueLocation,
                                     keepSorted: queue.keepSorted, keepSortedOrderName: queue.keepSortedOrderName)
         // Both libraries' owned files, S's secret-only credentials and pinned removals.
@@ -483,30 +533,31 @@ public struct LibraryKeep {
     /// position replaced, and the account policies made the device values. Each write sets values from S's files as
     /// they are at that moment, so repeating it changes nothing.
     func writeSettings(source: LibraryLocation) throws {
-        let playback = try Self.readPlaybackLibrary(source.playbackLibraryFile!)
-        let policies = try Self.decode(AccountPolicyValuesFile.self, source.folder.appendingPathComponent(LibraryLocation.accountPoliciesName))
+        let playback = try setting(source.playbackLibraryFile!, PlaybackLibraryFile.value(in:)) ?? .init()
+        let policies = try setting(source.folder.appendingPathComponent(LibraryLocation.accountPoliciesName), FileAccountPolicy.value(in:))
             ?? AccountPolicyValuesFile(ServerAccountPolicyValues())
         try step(.settingsSpeeds)
-        let speedsFile = root.appendingPathComponent("playback-speed-preferences.json")
-        var speeds = try Self.decode(PlaybackSpeedPreferences.self, speedsFile) ?? .init()
+        let speedsFile = rootFile(PlaybackSpeedPreferenceStore.fileName)
+        var speeds = try setting(speedsFile, PlaybackSpeedPreferenceStore.value(in:)) ?? .init()
         speeds.feeds = playback.speeds.feeds; speeds.silence.feeds = playback.speeds.feedSilence
         speeds.currentEpisodeID = playback.speeds.currentEpisodeID
         speeds.temporary = playback.speeds.temporary; speeds.silence.temporary = playback.speeds.temporarySilence
         try environment.files.write(try JSONEncoder().encode(speeds), speedsFile)
         try step(.settingsShownotes)
-        let shownotesFile = root.appendingPathComponent("shownotes-scroll.json")
+        let shownotesFile = rootFile(ShownotesScrollStore.fileName)
         if let shownotes = playback.shownotes {
-            try environment.files.write(try JSONEncoder().encode(ShownotesPosition(episodeID: shownotes.episodeID, offset: shownotes.offset)), shownotesFile)
+            let position = ShownotesScrollStore.Position(episodeID: shownotes.episodeID, offset: shownotes.offset)
+            try environment.files.write(try JSONEncoder().encode(position), shownotesFile)
         } else { try environment.files.remove(shownotesFile) }
         try step(.settingsDownload)
-        let downloadFile = root.appendingPathComponent("download-preferences.json")
-        var download = try Self.decode(DownloadPreferences.self, downloadFile) ?? .init()
+        let downloadFile = rootFile(DownloadPreferenceStore.fileName)
+        var download = try setting(downloadFile, DownloadPreferenceStore.value(in:)) ?? .init()
         download.newEpisodesAction = policies.newEpisodesAction
         download.enqueueLocation = policies.enqueueLocation
         try environment.files.write(try JSONEncoder().encode(download), downloadFile)
         try step(.settingsQueue)
-        let queueFile = root.appendingPathComponent("queue-interaction.json")
-        var queue = try Self.decode(QueueInteractionPreferences.self, queueFile) ?? .init()
+        let queueFile = rootFile(QueueInteractionPreferenceStore.fileName)
+        var queue = try setting(queueFile, QueueInteractionPreferenceStore.value(in:)) ?? .init()
         queue.keepSorted = policies.keepSorted
         queue.keepSortedOrderName = policies.keepSortedOrderName
         try environment.files.write(try JSONEncoder().encode(queue), queueFile)
@@ -544,6 +595,10 @@ public struct LibraryKeep {
     /// the `conversions` entry.
     func cleanup(_ manifest: LibraryKeepManifest) throws {
         let source = source(manifest), archive = archive(manifest)
+        // Damaged settings files set aside in S's folder (account-policies.json, playback-library.json) are the only
+        // copy of their bytes: they leave the folder before it goes.
+        try step(.cleanupSetAside)
+        try keepSetAsideFiles(of: source)
         try step(.cleanupFolder)
         try environment.files.remove(source.folder)
         try step(.cleanupTokens)
@@ -577,7 +632,23 @@ public struct LibraryKeep {
 
     // MARK: - Helpers
 
-    func step(_ step: Step) throws { try environment.beforeStep(step) }
+    func step(_ step: Step) throws {
+#if NTP_TEST_SEAMS
+        try environment.beforeStep(step)
+#endif
+    }
+
+    /// A device settings file in the root folder, by the name its store gives it.
+    func rootFile(_ name: String) -> URL { root.appendingPathComponent(name) }
+
+    /// A settings file read with its store's own read and the app's rule for damaged content (`UnreadableSettingsFile`):
+    /// damaged content is set aside, said, and read as the defaults; content that cannot be read now is thrown, so the
+    /// Keep waits. Never used for the Keep's own evidence (manifests, markers, a previous library's description).
+    func setting<Value>(_ file: URL, _ read: (URL) throws -> Value?) throws -> Value? {
+        try UnreadableSettingsFile.read(file, now: environment.clock(), read) { _ in
+            try environment.notices?.addSettingsSetAside(of: file)
+        }
+    }
 
     public func readManifest(_ operation: String) throws -> LibraryKeepManifest {
         try JSONDecoder().decode(LibraryKeepManifest.self, from: Data(contentsOf: manifestFile(operation)))
@@ -604,10 +675,6 @@ public struct LibraryKeep {
     static func decode<T: Decodable>(_ type: T.Type, _ url: URL) throws -> T? {
         guard !LibraryLocation.isAbsent(url) else { return nil }
         return try JSONDecoder().decode(type, from: Data(contentsOf: url))
-    }
-
-    static func readPlaybackLibrary(_ url: URL) throws -> PlaybackLibraryData {
-        try decode(PlaybackLibraryData.self, url) ?? PlaybackLibraryData()
     }
 
     static func identity(_ database: URL) throws -> LibraryIdentity? {
@@ -674,19 +741,18 @@ public enum LibraryKeepError: Error, Equatable, Sendable {
     case foreignLeftovers
 }
 
+#if NTP_TEST_SEAMS
 /// Thrown by a test to stand for a process death at a step: nothing more is written, as after a crash.
 public struct LibraryKeepInterruption: Error, Equatable, Sendable { public init() {} }
+#endif
 
 /// Why a Keep has not finished (PROTOCOL §15.5 stalled status row names it as a sentence when it is known).
 public enum KeepFailure: String, Codable, Equatable, Sendable {
     /// There is not enough storage.
     case storage
     case other
-    /// A simulated crash (tests).
-    case interrupted
 
     init(_ error: any Error) {
-        if error is LibraryKeepInterruption { self = .interrupted; return }
         let nsError = error as NSError
         if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError { self = .storage; return }
         if let posix = error as? POSIXError, posix.code == .ENOSPC { self = .storage; return }
@@ -782,12 +848,6 @@ public struct AccountPolicyValuesFile: Codable, Equatable, Sendable {
     }
 }
 
-/// `shownotes-scroll.json`'s format (`ShownotesScrollStore`).
-struct ShownotesPosition: Codable, Equatable {
-    let episodeID: Int64
-    let offset: Double
-}
-
 /// The move lock (PROTOCOL §15.4 "One resolution function"): the Keep's renames and every use of an owned path by the background
 /// transfer callbacks take it, so a callback sees a folder either before or after its move, never during.
 public enum LibraryMoveLock {
@@ -806,9 +866,17 @@ public enum LibraryMoveLock {
     private let file: URL
     private var values: AccountPolicyValuesFile
 
-    public init(file: URL) {
+    /// Opens the file as the app opens a settings file: absent means the defaults; damaged content or content that
+    /// cannot be read now is thrown (`UnreadableSettingsFile.open` sets damaged content aside; unreadable content
+    /// makes the start wait), never shown as the defaults or written over.
+    public init(file: URL) throws {
         self.file = file
-        values = (try? LibraryKeep.decode(AccountPolicyValuesFile.self, file)) ?? AccountPolicyValuesFile(ServerAccountPolicyValues())
+        values = try Self.value(in: file) ?? AccountPolicyValuesFile(ServerAccountPolicyValues())
+    }
+
+    /// The values saved in `file`; nil when there is none. Publication reads them the same way.
+    public nonisolated static func value(in file: URL) throws -> AccountPolicyValuesFile? {
+        try SavedState.contents(of: file).map { try JSONDecoder().decode(AccountPolicyValuesFile.self, from: $0) }
     }
 
     public var newEpisodesAction: NewEpisodesAction? { values.newEpisodesAction }

@@ -239,3 +239,121 @@ extension FeedLibraryStore {
         try database.refreshChangeCapture()
     }
 }
+
+// MARK: - A staging stopped by a local change is published whole
+
+extension ServerShadowStagingTests {
+    /// A library showing the arriving podcast (`shown` episodes, its first selected in the player) and a podcast X of three
+    /// episodes, both queued; one commit changes the arriving podcast (`records`) and removes X. An engine to apply it.
+    static func stoppedStaging(shown: Int, _ records: (LibraryFeed) throws -> [ServerRecord]) async throws
+        -> (fixture: ServerLibraryFixture, engine: ServerSyncEngine, kept: Int64, transient: Int64, records: [ServerRecord]) {
+        let fixture = try await ServerLibraryFixture()
+        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: shown))
+        let arriving = try #require(try await Cutover.arrived(fixture.store))
+        let removed = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched("https://example.test/removed.xml", title: "Removed", count: 3))
+        let kept = try #require(try await fixture.store.localEpisodeForTesting(wire: Cutover.wire(1)))
+        let transient = removed.feed.episodes.map(\.id).sorted()[0]
+        _ = try await fixture.store.enqueue([kept, transient])
+        _ = try await fixture.store.beginPlayback(episodeID: kept)
+        try await fixture.store.retireEverythingForTesting()
+        let commit = try records(arriving) + [Cutover.removal(removed.podcast, removed.generation)]
+        return (fixture, try await Cutover.serve(fixture, commit), kept, transient, commit)
+    }
+
+    /// The commit's records the base holds exactly (canonical value and provenance), and those it lacks or holds otherwise.
+    static func missingRecords(_ fixture: ServerLibraryFixture, _ records: [ServerRecord]) throws -> [ServerRecordKey] {
+        try records.filter { record in
+            let stored = try fixture.rows("SELECT CAST(value AS TEXT) FROM ntp_records WHERE entity = '\(record.entity)' AND id = '\(record.id)' AND field_group = '\(record.fieldGroup)'").first?.first ?? nil
+            guard let value = record.value else { return stored != nil }
+            return try stored != String(decoding: value.canonicalData(), as: UTF8.self)
+        }.map(\.key)
+    }
+
+    /// A commit adding 300 episodes to a shown podcast and removing another: the person loads an episode of the removed
+    /// podcast just before the staging's mapping transaction (a change its switch defers for: the staging stops), then
+    /// loads the original episode again before the switch (the reason has gone). The unit is still published whole: every
+    /// new episode shown once with its mapping and canonical records, the cursor at the commit.
+    @Test func aStagingStoppedBeforeItsMappingsIsPublishedWholeWhenTheReasonGoes() async throws {
+        let (fixture, engine, kept, transient, records) = try await Self.stoppedStaging(shown: 1) { _ in try Cutover.episodeRecords(2...301) }
+        let store = fixture.store
+        let entered = PlayingFlag(), returned = PlayingFlag()
+        await engine.setBeforeStagingBatch {
+            guard !entered.value, try fixture.rows("SELECT count(*) FROM ntp_hidden_episodes") == [["300"]],
+                  try fixture.rows("SELECT count(*) FROM ntp_staging WHERE kind = 'episodes'") == [["0"]] else { return }
+            entered.value = true
+            _ = try await store.beginPlayback(episodeID: transient)
+        }
+        await engine.setBeforePublish {
+            guard entered.value, !returned.value else { return }
+            returned.value = true
+            _ = try await store.beginPlayback(episodeID: kept)
+        }
+        let report = await engine.exchange()
+        #expect(entered.value && returned.value && report.completed && report.error == nil, "\(report)")
+        #expect(try await store.serverExchangeState().cursor?.seq == 1, "the commit is applied")
+        #expect(try fixture.rows("SELECT count(*) FROM ntp_episodes WHERE podcast_id = '\(Cutover.arriving)' AND local_id IN (SELECT id FROM episodes)") == [["301"]],
+                "every episode mapped to its row")
+        let missing = try Self.missingRecords(fixture, records)
+        #expect(missing.isEmpty, "the base holds every record of the commit: \(missing.count) missing, \(missing.prefix(3))")
+        #expect(try await Cutover.arrived(store)?.episodes.count == 301, "every new episode shown")
+        #expect(try await store.feeds().count == 1, "the removed podcast is gone")
+        #expect(try fixture.rows("SELECT (SELECT count(*) FROM ntp_hidden_episodes) + (SELECT count(*) FROM ntp_staging)") == [["0"]])
+        #expect(try await engine.logEntries().contains { $0.detail.hasSuffix("published as a whole (local changes since its staging needed its whole projection)") })
+        await engine.close()
+        await fixture.close()
+    }
+
+    /// The same with a content-only staging (no hidden episode): another device renames the 600 shown episodes and
+    /// removes the other podcast; the staging stops after its first content transaction, the reason goes before the
+    /// switch. The base holds every renamed record, every row shows it.
+    @Test func aContentStagingStoppedHalfwayIsPublishedWholeWhenTheReasonGoes() async throws {
+        let (fixture, engine, kept, transient, records) = try await Self.stoppedStaging(shown: 600) { _ in
+            (1...600).map { Cutover.metadata($0, title: "Renamed \($0)") }
+        }
+        let store = fixture.store
+        let calls = ServerLargeUnitTests.Calls(), entered = PlayingFlag(), returned = PlayingFlag()
+        await engine.setBeforeStagingBatch {
+            guard calls.next() == 2 else { return }
+            #expect(try fixture.rows("SELECT count(*) FROM ntp_hidden_episodes") == [["0"]] && fixture.rows("SELECT count(*) FROM ntp_staging") != [["0"]],
+                    "content staged, nothing hidden")
+            entered.value = true
+            _ = try await store.beginPlayback(episodeID: transient)
+        }
+        await engine.setBeforePublish {
+            guard entered.value, !returned.value else { return }
+            returned.value = true
+            _ = try await store.beginPlayback(episodeID: kept)
+        }
+        let report = await engine.exchange()
+        #expect(entered.value && returned.value && report.completed && report.error == nil, "\(report)")
+        #expect(try await store.serverExchangeState().cursor?.seq == 1, "the commit is applied")
+        let missing = try Self.missingRecords(fixture, records)
+        #expect(missing.isEmpty, "the base holds every record of the commit: \(missing.count) missing, \(missing.prefix(3))")
+        let titles = try #require(try await Cutover.arrived(store)).episodes.compactMap(\.details.title)
+        #expect(titles.count == 600 && titles.allSatisfy { $0.hasPrefix("Renamed ") }, "every row shows the commit")
+        #expect(try fixture.rows("SELECT count(*) FROM ntp_staging") == [["0"]])
+        #expect(try await engine.logEntries().contains { $0.detail.hasSuffix("published as a whole (local changes since its staging needed its whole projection)") })
+        await engine.close()
+        await fixture.close()
+    }
+
+    /// A refresh of another podcast between the build and the staging is outside the unit's scope: the staging goes on and
+    /// the switch publishes it (not whole), the refresh kept.
+    @Test func aRefreshOfAnotherPodcastDoesNotStopTheStaging() async throws {
+        let fixture = try await ServerLibraryFixture()
+        let store = fixture.store
+        _ = try await Cutover.registeredElsewhere(fixture)
+        let other = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched("https://example.test/other.xml", title: "Other", count: 2))
+        try await store.retireEverythingForTesting()
+        let input = try await Retained.nextInput(fixture, try Cutover.episodeRecords(2...301))
+        let shadow = try await Retained.build(fixture, input)
+        _ = try await store.applyRefresh(ServerLibraryFixture.fetched("https://example.test/other.xml", title: "Other updated", count: 3), feedID: other.feed.id)
+        try await Self.stageAll(fixture, shadow, seq: input.commit.seq)
+        let result = try await store.publishServerShadow(shadow, input: input, history: nil)
+        #expect(result.published && !result.wholeAtPause, "\(result)")
+        #expect(try fixture.rows("SELECT count(*) FROM ntp_episodes WHERE podcast_id = '\(Cutover.arriving)' AND local_id IN (SELECT id FROM episodes)") == [["301"]])
+        let refreshed = try #require(try await store.feed(id: other.feed.id))
+        #expect(refreshed.metadata.title == "Other updated" && refreshed.episodes.count == 3, "the refresh is kept")
+        await fixture.close()
+    }
+}

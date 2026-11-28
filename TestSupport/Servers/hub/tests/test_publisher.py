@@ -111,11 +111,14 @@ class PublisherTests(unittest.TestCase):
         url = self.items(self.fetch("/feeds/daily.xml")[2])[0]["url"].split(str(self.publisher.port), 1)[1]
         status, headers, body = self.fetch(url)
         self.assertEqual((status, headers["accept-ranges"]), (200, "bytes"))
-        self.assertFalse(headers["etag"].startswith("W/"))
+        etag = headers["etag"]
+        self.assertFalse(etag.startswith("W/"))
         size = len(body)
         status, headers, part = self.fetch(url, Range="bytes=100-199")
         self.assertEqual((status, headers["content-range"], part), (206, f"bytes 100-199/{size}", body[100:200]))
         self.assertEqual(self.fetch(url, Range="bytes=-10")[2], body[-10:])
+        status, _, part = self.fetch(url, Range="bytes=0-9", **{"If-Range": etag})
+        self.assertEqual((status, part), (206, body[:10]))
         self.assertEqual(self.fetch(url, Range="bytes=0-9", **{"If-Range": '"other"'})[0], 200)
         self.assertEqual(self.fetch(url, Range=f"bytes={size + 5}-")[0], 416)
         status, headers, empty = self.fetch(url, "HEAD")

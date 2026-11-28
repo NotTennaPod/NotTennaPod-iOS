@@ -558,3 +558,8 @@ import Testing
         #expect(try await world.fixture.store.adoptRemotePosition(episodeID: world.ids[1]) == nil)
     }
 }
+
+extension FeedLibraryStore {
+    /// Tests: whether the episode has a remote position to adopt (PROTOCOL §8.6).
+    func serverAdoptionWaiting(episodeID: Int64) throws -> Bool { try serverAdoptionCheck(episodeID: episodeID) == .adopt }
+}

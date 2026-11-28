@@ -7,11 +7,7 @@ final class SleepTimerTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout: 5)); episode.tap(); label(episode, "Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"], "Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -50,13 +46,13 @@ final class SleepTimerTests: XCTestCase {
         dismissSheet(app)
         let seek = app.descendants(matching: .any)["playerSeek"]
         seek.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForNonExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["miniPlayerOpen"].waitUntilGone(timeout: 15))
         XCTAssertTrue(episode.waitForExistence(timeout: 5))
         app.terminate(); app.launch()
         XCTAssertTrue(episode.waitForExistence(timeout: 10)); episode.tap()
         label(app.buttons["miniPlayerPlay"], "Pause"); app.buttons["miniPlayerPlay"].tap(); app.buttons["miniPlayerOpen"].tap()
         label(timer, "Set sleep timer"); timer.tap()
-        XCTAssertTrue(input.waitForExistence(timeout: 5)); XCTAssertEqual(input.value as? String, "1")
+        XCTAssertTrue(input.waitUntilExists(timeout: 5)); XCTAssertEqual(input.value as? String, "1")
         XCTAssertEqual(app.buttons["sleepTimerVibrate"].value as? String, "On")
         XCTAssertTrue(app.buttons["sleepTimerMode"].label.contains("episodes"))
     }
@@ -68,11 +64,7 @@ final class SleepTimerTests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml")
-        app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout: 5)); episode.tap(); label(episode, "Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"], "Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -123,7 +115,7 @@ final class SleepTimerTests: XCTestCase {
             .press(forDuration: 0.05, thenDragTo: panel.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65)))
         XCTAssertTrue(input.waitForNonExistence(timeout: 5)); XCTAssertTrue(timer.isHittable)
         label(app.staticTexts["playerPosition"], position)
-        timer.tap(); XCTAssertTrue(input.waitForExistence(timeout: 5)); XCTAssertEqual(input.value as? String, "123")
+        timer.tap(); XCTAssertTrue(input.waitUntilExists(timeout: 5)); XCTAssertEqual(input.value as? String, "123")
     }
 
     @MainActor private func dismissSheet(_ app: XCUIApplication) {

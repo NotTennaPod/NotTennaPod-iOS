@@ -76,11 +76,9 @@ final class DevicePhone: @unchecked Sendable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let location = LibraryLocation(root: root, reference: .server(libraryID))
         try location.prepare()
-        let provisioning = try FeedLibraryStore(url: location.database)
-        try await provisioning.initializeServerLibrary(ServerLibraryIdentity(
+        try FeedLibraryStore.initializeServerLibrary(at: location.database, ServerLibraryIdentity(
             libraryID: libraryID, serverURL: world.server.base.absoluteString, serverID: "test", accountID: installation.accountID,
             namespace: installation.namespace, username: "alice", installID: installation.installID, deviceMarker: try secrets.deviceMarker()))
-        try await provisioning.close()
         try secrets.saveInstallation(.init(transportNonce: nonce, token: token, device: device), library: libraryID, install: installation.installID)
         let client = ServerClient(address: ServerAddress(entered: world.server.base.absoluteString)!)
         let snapshot = try await ServerAttachSnapshotDownload(client: client, token: token, installID: installation.installID,

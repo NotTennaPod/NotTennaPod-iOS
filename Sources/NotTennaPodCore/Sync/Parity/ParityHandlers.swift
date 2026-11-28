@@ -77,10 +77,23 @@ final class ParityHandlerState {
     var authorNames: String?
     let now: Int64
     let cancellation: ParityCancellation
+    let limits: ParityLimits
+    /// The document is decoding-invariant (`ParityFeed.decodingInvariant`): set by the decoding and the entity pass.
+    var decodingInvariant = false
+    /// Whether the content buffer holds only plain character data (no reference, CDATA section or normalized line end),
+    /// and whether it holds a CDATA section.
+    var contentPlain = true
+    var contentCDATA = false
+    /// Whether the element ending now has an unprefixed name.
+    var endingUnprefixed = false
+    /// The current item's unprefixed `title` elements of text alone so far (references allowed; no CDATA section or
+    /// child element): a second one leaves its title without evidence.
+    var titleElements = 0
 
-    init(kind: ParitySAX.Kind, now: Int64, cancellation: ParityCancellation) {
+    init(kind: ParitySAX.Kind, now: Int64, cancellation: ParityCancellation, limits: ParityLimits = .server) {
         self.now = now
         self.cancellation = cancellation
+        self.limits = limits
         if kind == .rss20 || kind == .rss091 { defaults.append(.rss20) }
     }
 
@@ -110,7 +123,17 @@ final class ParityHandlerState {
         items.append(ParityItem())
         descriptionLengths.append(0)
         current = items.count - 1
-        if items.count > ParitySAX.maxItems { throw ParityParseError.parserException }
+        titleElements = 0
+        if let maxItems = limits.items, items.count > maxItems { throw ParityParseError.parserException }
+    }
+
+    /// Whether an item title just set from the content buffer `raw` is eligible (`ParityItem.titleEligible`): kept
+    /// byte for byte from plain character data of the item's one unprefixed title element of text alone, in a
+    /// decoding-invariant document, and rule-invariant.
+    func titleEvidence(raw: [UInt8]?, title: String?) -> Bool {
+        guard decodingInvariant, contentPlain, endingUnprefixed, titleElements == 1, let raw, let title,
+              raw.elementsEqual(title.utf8) else { return false }
+        return ParityItem.ruleInvariant(title)
     }
 
     /// The current item: Java throws on a null one.
@@ -199,19 +222,34 @@ final class ParityHandlerState {
 
     func startElement(uri: ArraySlice<UInt8>, local: [UInt8], qName: [UInt8], attributes: ParityAttributes) throws {
         contentBuf = []
+        contentPlain = true
+        contentCDATA = false
         let h = handling(uri, qName)
         if let h { tagstack.append(try start(h, local, attributes)) }
         pushed.append(h != nil)
     }
 
-    func characters(_ s: [UInt8]) {
-        if tagstack.count >= 2 && contentBuf != nil { contentBuf!.append(contentsOf: s) }
+    /// `plain`: the text is the document's own bytes (no reference, CDATA section or normalized line end); `cdata`: it is
+    /// a CDATA section.
+    func characters(_ s: [UInt8], plain: Bool = true, cdata: Bool = false) {
+        if tagstack.count >= 2 && contentBuf != nil {
+            contentBuf!.append(contentsOf: s)
+            if !plain { contentPlain = false }
+            if cdata { contentCDATA = true }
+        }
     }
 
     /// endElement chooses the handler again, as Android does. A namespace that a child declared can make an element
     /// handled at only one of its ends; its start's push and its end's pop would then no longer pair up (Android pops
     /// another element's entry, or an empty stack), so that is a parse error.
     func endElement(uri: ArraySlice<UInt8>, local: [UInt8], qName: [UInt8]) throws {
+        endingUnprefixed = !qName.contains(UInt8(ascii: ":"))
+        // An unprefixed title element of text alone (no CDATA section or child element) in the item; a second one leaves
+        // the item's title without evidence.
+        if current != nil, endingUnprefixed, local.is("title"), contentBuf != nil, !contentCDATA {
+            titleElements += 1
+            if titleElements > 1, let current { items[current].titleEligible = false }
+        }
         let h = handling(uri, qName)
         let wasPushed = pushed.popLast() ?? false
         if (h != nil) != wasPushed { throw ParityParseError.parserException }
@@ -288,7 +326,10 @@ final class ParityHandlerState {
         if local.is("item") {
             if let current {
                 // The title is optional in RSS 2.0; the description stands in.
-                if items[current].title == nil { items[current].title = items[current].description }
+                if items[current].title == nil {
+                    items[current].title = items[current].description
+                    items[current].titleEligible = false
+                }
                 if let duration {
                     if items[current].media != nil { items[current].media!.duration = duration }
                     self.duration = nil
@@ -309,6 +350,7 @@ final class ParityHandlerState {
             let t = try html(text, compact: true)
             if second.is("item"), let current {
                 items[current].title = t
+                items[current].titleEligible = titleEvidence(raw: contentBuf, title: t)
             } else if second.is("channel") {
                 feed.title = t
             }
@@ -583,7 +625,9 @@ final class ParityHandlerState {
             if second.is("feed") {
                 feed.title = try processed(textElement)
             } else if second.is("entry"), let current {
-                items[current].title = try processed(textElement)
+                let title = try processed(textElement)
+                items[current].title = title
+                items[current].titleEligible = titleEvidence(raw: contentBuf, title: title)
             }
         } else if top.is("subtitle") && second.is("feed"), let textElement {
             feed.description = try processed(textElement)

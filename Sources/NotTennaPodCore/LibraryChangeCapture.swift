@@ -27,7 +27,9 @@ final class LibraryChangeCapture {
         var episodeKeyed: Bool { self != .feed && self != .folder }
     }
 
-    /// Test-only faults (mutation checks): each must make a named witness fail.
+#if NTP_TEST_SEAMS
+    /// Test-only faults (mutation checks): each must make a named witness fail. Test builds only (`NTP_TEST_SEAMS`); in
+    /// the app each is off.
     enum Fault: Hashable, Sendable {
         /// A capture trigger is not installed.
         case dropTrigger(String)
@@ -56,20 +58,35 @@ final class LibraryChangeCapture {
         /// A podcast's hide expanded over every podcast's image (work that grows with the other podcasts).
         case hideScansAllFeeds
     }
+    var faults: Set<Fault> = []
+    private func dropsTrigger(_ name: String) -> Bool { faults.contains(.dropTrigger(name)) }
+    private var uniqueKeyOrIgnore: Bool { faults.contains(.uniqueKeyOrIgnore) }
+    private var reportsRawWrites: Bool { faults.contains(.rawWrites) }
+    private var relinksAllQueueMembers: Bool { faults.contains(.queueAllMembers) }
+    private var skipsCollapse: Bool { faults.contains(.noCollapse) }
+    private var dropsFormerParent: Bool { faults.contains(.noFormerParent) }
+#else
+    // The mutation checks' switches, fixed at the product's behaviour (test builds only, `NTP_TEST_SEAMS`).
+    private func dropsTrigger(_ name: String) -> Bool { false }
+    private var uniqueKeyOrIgnore: Bool { false }
+    private var reportsRawWrites: Bool { false }
+    private var relinksAllQueueMembers: Bool { false }
+    private var skipsCollapse: Bool { false }
+    private var dropsFormerParent: Bool { false }
+#endif
 
     /// The main tables whose writes the capture watches. A table missing in this library (the server tables of a
     /// standalone one) is left out, and the capture is installed again when it appears.
     static let modelTables = ["feeds", "episodes", "queue", "statistics_units", "download_jobs", "episode_swipe_undo",
                               "local_folder_links", "pinned_feed_removals", "ntp_hidden_feeds", "ntp_hidden_episodes", "ntp_podcasts"]
     static let knowledgeTables = ["ntp_records", "ntp_overlays", "ntp_sessions", "ntp_episodes", "ntp_deferred_pins",
-                                  "ntp_recovery_holds", "ntp_library", "ntp_podcasts"]
-    /// The derived keys and counts (schema 21) are model tables of relation `episode`. Only the schema's
-    /// own triggers write them, from model tables above in the same transaction (and their background fill, which nothing
-    /// reads until it is complete), so their change is the change of an episode, or of a podcast with its episodes, that
-    /// the capture reports from those sources: no trigger of their own, whose before-image could only repeat the episode's.
-    static let derivedTables = ["episode_list_keys", "feed_list_counts"]
+                                  "ntp_recovery_holds", "ntp_library", "ntp_podcasts", "ntp_refused"]
+    /// The derived keys (schema 21) are a model table of relation `episode`. Only the schema's own triggers write them,
+    /// from model tables above in the same transaction (and their background fill, which writes no visible value), so
+    /// their change is the change of an episode, or of a podcast with its episodes, that the capture reports from those
+    /// sources: no trigger of their own, whose before-image could only repeat the episode's.
+    static let derivedTables = ["episode_list_keys"]
     static let sequenceTable = "library_change_sequence"
-    static let triggerPrefix = "ntp_vis_"
 
     private(set) var tables: Set<String> = []
     /// The watched tables' definitions (`sqlite_master.sql`) the triggers were installed for: a table created, dropped or
@@ -79,7 +96,6 @@ final class LibraryChangeCapture {
     private(set) var hasSequenceTable = false
     /// The sequence when no persisted row exists: this opening's own, from 0.
     var memorySequence: Int64 = 0
-    var faults: Set<Fault> = []
     /// Rows the capture wrote into and cleared from its tables, kept out of the connection's measured row writes.
     var changesWritten: Int64 = 0
     /// Digest inputs (one per scalar call or aggregated row), for the capture's own work budgets.
@@ -95,7 +111,7 @@ final class LibraryChangeCapture {
         try registerFunctions(db)
         // A capture installed again (test faults) starts from empty tables of its own shape.
         for table in ["ntp_vis_before", "ntp_vis_queue", "ntp_vis_knowledge", "ntp_vis_units"] { try db.execute("DROP TABLE IF EXISTS temp.\(table)") }
-        let constraint = faults.contains(.uniqueKeyOrIgnore) ? ", UNIQUE(rel, key)" : ""
+        let constraint = uniqueKeyOrIgnore ? ", UNIQUE(rel, key)" : ""
         try db.execute("CREATE TEMP TABLE IF NOT EXISTS ntp_vis_before (rel TEXT, key INTEGER, present INTEGER, parent INTEGER, digest BLOB\(constraint))")
         try db.execute("CREATE INDEX IF NOT EXISTS temp.ntp_vis_before_key ON ntp_vis_before(rel, key)")
         try db.execute("CREATE TEMP TABLE IF NOT EXISTS ntp_vis_queue (episode_id INTEGER)")
@@ -141,10 +157,14 @@ final class LibraryChangeCapture {
         definitions = try existingDefinitions(db)
         tables = Set(definitions.keys)
         hasSequenceTable = try existsSequenceTable(db)
+#if NTP_TEST_SEAMS
         let sql = SQL(tables: tables, columns: try columns(db, tables), faults: faults)
+#else
+        let sql = SQL(tables: tables, columns: try columns(db, tables))
+#endif
         var names: [String] = []
         for trigger in sql.triggers() {
-            if faults.contains(.dropTrigger(trigger.name)) { continue }
+            if dropsTrigger(trigger.name) { continue }
             try db.execute(trigger.statement)
             names.append(trigger.name)
         }
@@ -178,7 +198,11 @@ final class LibraryChangeCapture {
             written += try db.scalar("SELECT count(*) FROM temp.ntp_vis_before")
             var raw: [Relation: [Row]] = [:]
             for relation in Relation.allCases {
-                let rows = try db.rows(faults.contains(.rawWrites) ? statements.raw[relation]! : statements.changed[relation]!)
+#if NTP_TEST_SEAMS
+                let rows = try db.rows(reportsRawWrites ? statements.raw[relation]! : statements.changed[relation]!)
+#else
+                let rows = try db.rows(statements.changed[relation]!)
+#endif
                 drainRows += Int64(rows.count)
                 raw[relation] = rows.map { Row(key: $0[0].integer ?? 0, bp: $0[1].integer == 1, bpar: $0[2].integer,
                                                 ap: $0[3].integer == 1, apar: $0[4].integer) }
@@ -203,7 +227,8 @@ final class LibraryChangeCapture {
                 let after = try db.rows(statements.queueAfter).compactMap { $0[0].integer }
                 drainRows += Int64(before.count + after.count)
                 written += Int64(before.count)
-                let change = Self.queueChange(before: before, after: after, allMembers: faults.contains(.queueAllMembers))
+                var change = Self.queueChange(before: before, after: after)
+                if relinksAllQueueMembers, !change.isEmpty { change.relinked = Set(before).intersection(after) }
                 if !change.isEmpty { set.queue = change }
             }
             assemble(&set, raw)
@@ -279,7 +304,7 @@ final class LibraryChangeCapture {
     private func assemble(_ set: inout LibraryChangeSet, _ raw: [Relation: [Row]]) {
         func change(_ row: Row) -> LibraryChangeSet.Change { row.bp == row.ap ? .changed : row.ap ? .added : .removed }
         for row in raw[.feed] ?? [] { set.feeds[row.key] = change(row) }
-        let collapse = !faults.contains(.noCollapse)
+        let collapse = !skipsCollapse
         // A feed entering or leaving the visible model carries its own keys.
         func implied(_ kind: LibraryChangeSet.Change, feed: Int64?) -> Bool {
             guard collapse, kind != .changed, let feed else { return false }
@@ -289,7 +314,7 @@ final class LibraryChangeCapture {
             let kind = change(row)
             if !implied(kind, feed: row.key) { set.localFolders[row.key] = kind }
         }
-        let noFormer = faults.contains(.noFormerParent)
+        let noFormer = dropsFormerParent
         for relation in [Relation.episode, .statistics, .download, .undo] {
             var result: [Int64: LibraryChangeSet.EpisodeChange] = [:]
             for row in raw[relation] ?? [] {
@@ -316,7 +341,7 @@ final class LibraryChangeCapture {
 
     /// The queue contract: members added and removed, and the members present before and after whose visible
     /// predecessor (in the whole visible order) changed.
-    static func queueChange(before: [Int64], after: [Int64], allMembers: Bool = false) -> LibraryChangeSet.QueueChange {
+    static func queueChange(before: [Int64], after: [Int64]) -> LibraryChangeSet.QueueChange {
         guard before != after else { return .init() }
         let old = Set(before), new = Set(after)
         var change = LibraryChangeSet.QueueChange(added: new.subtracting(old), removed: old.subtracting(new))
@@ -324,7 +349,7 @@ final class LibraryChangeCapture {
         for (index, id) in before.enumerated() { predecessor[id] = index == 0 ? nil : before[index - 1] }
         for (index, id) in after.enumerated() where old.contains(id) {
             let now: Int64? = index == 0 ? nil : after[index - 1]
-            if allMembers || predecessor[id].map({ $0 != now }) == true { change.relinked.insert(id) }
+            if predecessor[id].map({ $0 != now }) == true { change.relinked.insert(id) }
         }
         return change
     }
@@ -361,7 +386,27 @@ extension LibraryChangeCapture {
     struct SQL {
         let tables: Set<String>
         var columns: [String: Set<String>] = [:]
+#if NTP_TEST_SEAMS
         let faults: Set<Fault>
+        private var noStartVisibility: Bool { faults.contains(.noStartVisibility) }
+        private var unitsInEpisodeDigest: Bool { faults.contains(.unitsInEpisodeDigest) }
+        private var unkeyedDownloadDigest: Bool { faults.contains(.unkeyedDownloadDigest) }
+        private var uniqueKeyOrIgnore: Bool { faults.contains(.uniqueKeyOrIgnore) }
+        private var digestBeforeGuard: Bool { faults.contains(.digestBeforeGuard) }
+        private var quadraticQueueOrder: Bool { faults.contains(.quadraticQueueOrder) }
+        private var hideScansAllFeeds: Bool { faults.contains(.hideScansAllFeeds) }
+        private var gateByColumns: Bool { faults.contains(.gateByColumns) }
+#else
+        // The mutation checks' switches, fixed at the product's behaviour (test builds only, `NTP_TEST_SEAMS`).
+        private var noStartVisibility: Bool { false }
+        private var unitsInEpisodeDigest: Bool { false }
+        private var unkeyedDownloadDigest: Bool { false }
+        private var uniqueKeyOrIgnore: Bool { false }
+        private var digestBeforeGuard: Bool { false }
+        private var quadraticQueueOrder: Bool { false }
+        private var hideScansAllFeeds: Bool { false }
+        private var gateByColumns: Bool { false }
+#endif
         func has(_ table: String) -> Bool { tables.contains(table) }
 
         // Visibility (PROTOCOL §6.8, §15.4): a podcast no list shows is a pinned removal (every library), and in a server
@@ -382,12 +427,12 @@ extension LibraryChangeCapture {
 
         /// Hidden at the transaction's start (`start`) or now.
         func feedHidden(_ feed: String, start: Bool) -> String {
-            guard start, !faults.contains(.noStartVisibility) else { return feedHiddenNow(feed) }
+            guard start, !noStartVisibility else { return feedHiddenNow(feed) }
             return "coalesce((SELECT 1 - mf.present FROM temp.ntp_vis_before AS mf WHERE mf.rel = 'feedvis' AND mf.key = \(feed) LIMIT 1), \(feedHiddenNow(feed)))"
         }
 
         func episodeMarked(_ episode: String, start: Bool) -> String {
-            guard start, !faults.contains(.noStartVisibility) else { return episodeMarkedNow(episode) }
+            guard start, !noStartVisibility else { return episodeMarkedNow(episode) }
             return "coalesce((SELECT 1 - me.present FROM temp.ntp_vis_before AS me WHERE me.rel = 'epvis' AND me.key = \(episode) LIMIT 1), \(episodeMarkedNow(episode)))"
         }
 
@@ -436,9 +481,9 @@ extension LibraryChangeCapture {
                 // The units are captured one by one (`captureUnit`); here only the episode's own fields, so an episode's
                 // update never reads its units.
                 "(SELECT ntp_digest(CASE WHEN json_valid(ds.t) THEN json_array(\(Self.statisticsFields.map { $0.replacingOccurrences(of: "(t,", with: "(ds.t,") }.joined(separator: ", "))) ELSE ds.t END"
-                    + (faults.contains(.unitsInEpisodeDigest) ? ", (SELECT ntp_digest_rows(su.unit_id, su.played_ms, su.last_played, su.history, su.duration_ms, su.played, su.position ORDER BY su.unit_id) FROM main.statistics_units AS su WHERE su.episode_id = \(key))" : "")
+                    + (unitsInEpisodeDigest ? ", (SELECT ntp_digest_rows(su.unit_id, su.played_ms, su.last_played, su.history, su.duration_ms, su.played, su.position ORDER BY su.unit_id) FROM main.statistics_units AS su WHERE su.episode_id = \(key))" : "")
                     + ") FROM (SELECT CAST(dse.record AS TEXT) AS t FROM main.episodes AS dse WHERE dse.id = \(key)) AS ds)"
-            case .download: "(SELECT ntp_digest_rows(dd.id, dd.source, dd.record ORDER BY dd.id) FROM main.download_jobs AS dd WHERE dd.episode_id\(faults.contains(.unkeyedDownloadDigest) ? " + 0" : "") = \(key) AND dd.active = 1)"
+            case .download: "(SELECT ntp_digest_rows(dd.id, dd.source, dd.record ORDER BY dd.id) FROM main.download_jobs AS dd WHERE dd.episode_id\(unkeyedDownloadDigest ? " + 0" : "") = \(key) AND dd.active = 1)"
             case .undo: "(SELECT ntp_digest(du.operation_id) FROM main.episode_swipe_undo AS du WHERE du.episode_id = \(key))"
             case .folder: "(SELECT ntp_digest(dl.record) FROM main.local_folder_links AS dl WHERE dl.feed_id = \(key))"
             }
@@ -452,17 +497,17 @@ extension LibraryChangeCapture {
         /// only when present and not captured yet.
         func capture(_ relation: Relation, _ key: String) -> String {
             let present = present(relation, key, start: true)
-            if faults.contains(.uniqueKeyOrIgnore) {
+            if uniqueKeyOrIgnore {
                 return "INSERT OR IGNORE INTO ntp_vis_before(rel, key, present, parent, digest) SELECT '\(relation.rawValue)', \(key), \(present), \(parent(relation, key)), CASE WHEN \(present) THEN \(digest(relation, key)) END WHERE \(key) IS NOT NULL;"
             }
-            let eager = faults.contains(.digestBeforeGuard) ? "SELECT \(digest(relation, key));" : ""
+            let eager = digestBeforeGuard ? "SELECT \(digest(relation, key));" : ""
             return eager + "INSERT INTO ntp_vis_before(rel, key, present, parent, digest) SELECT '\(relation.rawValue)', \(key), \(present), \(parent(relation, key)), CASE WHEN \(present) THEN \(digest(relation, key)) END WHERE \(key) IS NOT NULL AND \(notCaptured(relation.rawValue, key));"
         }
 
         /// A statistics unit's first image: whether it existed and its digest, once per unit and transaction.
         func captureUnit(_ episode: String, _ unit: String) -> String {
             let image = "(SELECT ntp_digest(cu.played_ms, cu.last_played, cu.history, cu.duration_ms, cu.played, cu.position) FROM main.statistics_units AS cu WHERE cu.episode_id = \(episode) AND cu.unit_id = \(unit))"
-            let eager = faults.contains(.digestBeforeGuard) ? "SELECT \(image);" : ""
+            let eager = digestBeforeGuard ? "SELECT \(image);" : ""
             return eager + "INSERT INTO ntp_vis_units(episode_id, unit_id, present, digest) SELECT \(episode), \(unit), "
                 + "EXISTS (SELECT 1 FROM main.statistics_units AS cp WHERE cp.episode_id = \(episode) AND cp.unit_id = \(unit)), \(image) "
                 + "WHERE NOT EXISTS (SELECT 1 FROM temp.ntp_vis_units AS c WHERE c.episode_id = \(episode) AND c.unit_id = \(unit));"
@@ -472,7 +517,7 @@ extension LibraryChangeCapture {
         /// `queueCondition`: once per transaction (a trigger body cannot skip its scan on a constant guard).
         func captureQueue() -> String {
             guard has("queue") else { return "" }
-            let order = faults.contains(.quadraticQueueOrder) ? "(SELECT count(*) FROM main.queue AS qr WHERE qr.position <= q.position)" : "q.position"
+            let order = quadraticQueueOrder ? "(SELECT count(*) FROM main.queue AS qr WHERE qr.position <= q.position)" : "q.position"
             return "INSERT INTO ntp_vis_queue(episode_id) SELECT q.episode_id FROM main.queue AS q JOIN main.episodes AS qv ON qv.id = q.episode_id WHERE NOT \(feedHidden("qv.feed_id", start: true)) AND NOT \(episodeMarked("qv.id", start: true)) ORDER BY \(order);"
                 + "INSERT INTO ntp_vis_before(rel, key, present, parent, digest) VALUES ('queue', 0, 1, NULL, NULL);"
         }
@@ -489,17 +534,17 @@ extension LibraryChangeCapture {
         /// A write to a podcast's hide source: whether it was visible at the start and its own keys (the queue is captured
         /// by the source's queue trigger).
         func captureHide(_ feed: String) -> String {
-            let expansion = faults.contains(.hideScansAllFeeds)
+            let expansion = hideScansAllFeeds
                 ? "INSERT INTO ntp_vis_before(rel, key, present, parent, digest) SELECT 'feedscan', af.id, 1, NULL, ntp_digest(af.record) FROM main.feeds AS af WHERE \(notCaptured("feedscan", "af.id"));"
                 : ""
-            let marker = expansion + (faults.contains(.noStartVisibility) ? "" :
+            let marker = expansion + (noStartVisibility ? "" :
                 "INSERT INTO ntp_vis_before(rel, key, present, parent, digest) SELECT 'feedvis', \(feed), NOT \(feedHiddenNow(feed)), NULL, NULL WHERE \(feed) IS NOT NULL AND \(notCaptured("feedvis", feed));")
             return marker + capture(.feed, feed) + capture(.folder, feed)
         }
 
         /// A write to an episode's staging mark: whether it was visible at the start and its keys.
         func captureMark(_ episode: String) -> String {
-            let marker = faults.contains(.noStartVisibility) ? "" :
+            let marker = noStartVisibility ? "" :
                 "INSERT INTO ntp_vis_before(rel, key, present, parent, digest) SELECT 'epvis', \(episode), NOT \(episodeMarkedNow(episode)), NULL, NULL WHERE \(episode) IS NOT NULL AND \(notCaptured("epvis", episode));"
             return marker + capture(.episode, episode) + capture(.statistics, episode) + capture(.download, episode) + capture(.undo, episode)
         }
@@ -563,7 +608,7 @@ extension LibraryChangeCapture {
             add("ntp_podcasts", "BEFORE", "DELETE", when: "OLD.pinned_removal = 1", captureHide("OLD.feed_id"))
             add("ntp_podcasts", "BEFORE", "DELETE", suffix: "_queue", when: queueCondition("OLD.pinned_removal = 1"), captureQueue())
             // Changed values, not the columns an upsert names: an unchanged mapping captures nothing.
-            if faults.contains(.gateByColumns) {
+            if gateByColumns {
                 add("ntp_podcasts", "BEFORE", "UPDATE OF pinned_removal, feed_id", captureHide("OLD.feed_id") + captureHide("NEW.feed_id"))
                 add("ntp_podcasts", "BEFORE", "UPDATE OF pinned_removal, feed_id", suffix: "_queue", when: queueCondition(), captureQueue())
             } else {
@@ -589,6 +634,10 @@ extension LibraryChangeCapture {
             add("ntp_sessions", "AFTER", "INSERT", knowledge("local", "NEW.episode_id"))
             add("ntp_sessions", "AFTER", "UPDATE", knowledge("local", "OLD.episode_id") + knowledge("local", "NEW.episode_id"))
             add("ntp_sessions", "AFTER", "DELETE", knowledge("local", "OLD.episode_id"))
+            // Refused, kept or ended listening changes whether a session owes the server its own position intent.
+            add("ntp_refused", "AFTER", "INSERT", when: "NEW.local_episode IS NOT NULL", knowledge("local", "NEW.local_episode"))
+            add("ntp_refused", "AFTER", "UPDATE", when: "NEW.local_episode IS NOT NULL", knowledge("local", "NEW.local_episode"))
+            add("ntp_refused", "AFTER", "DELETE", when: "OLD.local_episode IS NOT NULL", knowledge("local", "OLD.local_episode"))
             add("ntp_episodes", "AFTER", "INSERT", when: "NEW.local_id IS NOT NULL", knowledge("local", "NEW.local_id"))
             add("ntp_episodes", "AFTER", "UPDATE", when: "OLD.local_id IS NOT NEW.local_id", knowledge("local", "OLD.local_id") + knowledge("local", "NEW.local_id"))
             add("ntp_episodes", "AFTER", "DELETE", when: "OLD.local_id IS NOT NULL", knowledge("local", "OLD.local_id"))
@@ -605,7 +654,10 @@ extension LibraryChangeCapture {
 
         struct Drain {
             var changed: [Relation: String] = [:]
+#if NTP_TEST_SEAMS
+            /// Every captured key, changed or not (the `rawWrites` fault).
             var raw: [Relation: String] = [:]
+#endif
             var queueAfter = ""
             var unitsChanged = ""
             var unitEpisode = ""
@@ -619,7 +671,9 @@ extension LibraryChangeCapture {
                     + "FROM temp.ntp_vis_before AS v WHERE v.rel = '\(relation.rawValue)') "
                 drain.changed[relation] = images + "SELECT b.key, b.bp, b.bpar, b.ap, b.apar FROM b WHERE b.bp IS NOT b.ap OR "
                     + "(b.bp AND (b.bpar IS NOT b.apar OR b.bd IS NOT \(digest(relation, "b.key"))))"
+#if NTP_TEST_SEAMS
                 drain.raw[relation] = images + "SELECT b.key, b.bp, b.bpar, b.ap, b.apar FROM b"
+#endif
             }
             let unit = "FROM main.statistics_units AS a WHERE a.episode_id = u.episode_id AND a.unit_id = u.unit_id"
             drain.unitsChanged = has("statistics_units")

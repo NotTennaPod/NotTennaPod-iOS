@@ -3,22 +3,25 @@
 # Everything is built from archived copies (`git archive`), so no checkout is ever changed:
 #
 #   Tools/ntp-server.sh                       the server pinned in TestSupport/Server/server-version.txt, with the web
-#                                             build its own commit carries, into .work/ntp-server/<commit>/ (host tests)
+#                                             build its own commit carries, built by the server's `make build` into
+#                                             .work/ntp-server/<commit>/ (host tests)
 #   Tools/ntp-server.sh --with-web [commit]   the release candidate: the pinned server with the web client pinned in
 #                                             TestSupport/Server/web-version.txt (or <commit>) built into
 #                                             internal/webui/dist (what the web's install-into-server does), then
-#                                             `make build`, into .work/ntp-server/<server>+web-<web>/. The archived
+#                                             the same `make build`, into .work/ntp-server/<server>+web-<web>/. The archived
 #                                             server source stays beside the binary in src/ (the witness runs there).
 #   Tools/ntp-server.sh --web-copy [commit]   prints the archived web copy (built, with node_modules) the web actor
 #                                             runs from: .work/ntp-web/<commit>/
 #   --commit <sha>                            build an exact server revision instead of the pin
 #
+# Both builds name their version explicitly (the server's Makefile would otherwise take `git describe` of whatever
+# repository encloses the archive, this one): `<server commit>` and `<server commit>+web-<web commit>`, 12 characters
+# each, which `--version` and `/v1/info` report. A cached binary that reports another version is built again.
 # The web copy uses the web checkout's node_modules only when its package-lock.json is the pinned commit's, and fails
-# loudly otherwise. NTP_SERVER_CHECKOUT, NTP_WEB_CHECKOUT and NTP_GO override the checkouts and the Go toolchain; by
-# default they are the siblings of the outermost checkout (a worktree under <checkout>/.work/ uses its checkout's).
+# loudly otherwise. The checkouts and the Go toolchain are Tools/checkouts.sh's (NTP_SERVER_CHECKOUT, NTP_WEB_CHECKOUT
+# and NTP_GO override them).
 set -euo pipefail
 root=${0:A:h:h}
-top=${root%%/.work/*}
 pinned() { grep -v '^#' $1 | head -1 | tr -d '[:space:]' }
 commit=$(pinned $root/TestSupport/Server/server-version.txt)
 mode=server
@@ -34,11 +37,13 @@ while (( $# )); do
   shift
 done
 [[ -n $web_commit ]] || web_commit=$(pinned $root/TestSupport/Server/web-version.txt)
-checkout=${NTP_SERVER_CHECKOUT:-${top:h}/NotTennaPod-Server}
-web_checkout=${NTP_WEB_CHECKOUT:-${top:h}/NotTennaPod-Web}
-go=${NTP_GO:-$checkout/.work/toolchains/go/bin/go}
+checkout=$(sh $root/Tools/checkouts.sh server)
+web_checkout=$(sh $root/Tools/checkouts.sh web)
+go=$(sh $root/Tools/checkouts.sh go)
 mkdir -p $root/.work
 tmp=""
+# A cached binary is used only if it reports the version this build names.
+built() { [[ -x $1 && "$($1 --version 2>/dev/null)" == "nottennapod-server $2" ]] }
 trap '[[ -n $tmp ]] && rm -rf $tmp' EXIT
 
 need_server() {
@@ -78,7 +83,8 @@ case $mode in
   with-web)
     out=$root/.work/ntp-server/$commit+web-$web_commit
     binary=$out/nottennapod-server
-    if [[ -x $binary ]]; then print -r -- $binary; exit 0; fi
+    version=${commit[1,12]}+web-${web_commit[1,12]}
+    if built $binary $version; then print -r -- $binary; exit 0; fi
     need_server
     web=$(web_copy)
     mkdir -p $root/.work/ntp-server
@@ -87,21 +93,24 @@ case $mode in
     git -C $checkout archive $commit | tar -x -C $tmp/src
     # What the web's install-into-server does, into the archived copy.
     NTP_SERVER=$tmp/src node $web/scripts/install-into-server.mjs >&2
-    make -C $tmp/src build GO=$go VERSION=${commit[1,12]}+web-${web_commit[1,12]} >&2
+    make -C $tmp/src build GO=$go VERSION=$version >&2
     mv $tmp/src/.work/bin/nottennapod-server $tmp/nottennapod-server
     rm -rf $tmp/src/.work $out
     mv $tmp $out
     tmp=""
+    built $binary $version || { print -u2 "ntp-server: $binary does not report version $version"; exit 1 }
     print -r -- $binary;;
   server)
     out=$root/.work/ntp-server/$commit
     binary=$out/nottennapod-server
-    if [[ -x $binary ]]; then print -r -- $binary; exit 0; fi
+    version=${commit[1,12]}
+    if built $binary $version; then print -r -- $binary; exit 0; fi
     need_server
     tmp=$(mktemp -d $root/.work/ntp-server-build.XXXXXX)
     git -C $checkout archive $commit | tar -x -C $tmp
-    (cd $tmp && $go build -o $tmp/nottennapod-server ./cmd/nottennapod-server) >&2
+    make -C $tmp build GO=$go VERSION=$version >&2
     mkdir -p $out
-    mv $tmp/nottennapod-server $binary
+    mv $tmp/.work/bin/nottennapod-server $binary
+    built $binary $version || { print -u2 "ntp-server: $binary does not report version $version"; exit 1 }
     print -r -- $binary;;
 esac

@@ -56,7 +56,7 @@ struct ParityLatencyTests {
             do {
                 if expandOnly {
                     let expanded = try ParitySAX.expandDocument(doc, cancellation: ParityCancellation(isCancelled: isCancelled))
-                    run.outcome = "expanded \(expanded.count)"
+                    run.outcome = "expanded \(expanded.document.count)"
                 } else {
                     let feed = try ParityFeedParser.parse(data, source: "https://example.com/feed.xml", now: ParityFeedParserTests.now,
                                                           isCancelled: isCancelled)
@@ -113,7 +113,7 @@ struct ParityLatencyTests {
     @Test func colonNamesKeepOneIndex() {
         let doc = Self.bytes("<rss version=\"2.0\"><channel><title>t</title><" + String(repeating: ":", count: 8 << 20) + "/></channel></rss>")
         var outcome = ""
-        let run = ParityParseMeasurementTests.measure {
+        let run = HeapMeasurement.measure {
             outcome = Self.run(doc).outcome
         }
         print("parity latency colon name: peak heap \(run.peakBytes) bytes for \(doc.count)")
@@ -163,7 +163,7 @@ struct ParityLatencyTests {
         let doc = Self.bytes("<rss version=\"2.0\"><channel><title><![CDATA[<!DOCTYPE " + String(repeating: "x ", count: 4_000_000)
                              + ">T]]></title></channel></rss>")
         var outcome = ""
-        let measured = ParityParseMeasurementTests.measure { outcome = Self.run(doc).outcome }
+        let measured = HeapMeasurement.measure { outcome = Self.run(doc).outcome }
         let (_, atGap, _) = Self.atLongestGap("an HTML declaration", doc, arm: false)
         print("parity latency an HTML declaration: peak heap \(measured.peakBytes) bytes for \(doc.count)")
         #expect(outcome == "feed T" && atGap?.outcome == "cancelled")

@@ -601,7 +601,8 @@ private final class ReclaimPlaybackFixtures: NSObject {}
         defer { proxy.stop() }
         let client = ProxyNetworkEnvironment.Client(configuration: PodcastProxy(kind: .http, host: "127.0.0.1", port: proxy.url.port!))
         let reclaim = StreamingRelayReclaim()
-        let engine = AVPlayerPlaybackEngine(muted: true, credentials: { _ in login }, proxyClient: { client })
+        // The native-playlist entry the app's routing selects for a playlist (`HLSRouteTests`), with its relay registry.
+        let engine = AVPlayerPlaybackEngine(muted: true, credentials: { _ in login }, proxyClient: { client }, remote: .nativePlaylist)
         engine.relayReclaim = reclaim
         defer { engine.unload() }
         var failures: [String] = [], ready = 0
@@ -769,8 +770,9 @@ extension StreamingRelayReclaimAVPlayerTests {
             return .init(headers: ["Content-Type": "video/mp2t"], body: data)
         }
         let client = ProxyNetworkEnvironment.Client(configuration: PodcastProxy(kind: .http, host: "127.0.0.1", port: proxy.url.port!))
-        let engine = owner.map { AVPlayerPlaybackEngine(muted: true, proxyClient: { client }, configureAudioSession: {}, sessionOwner: $0) }
-            ?? AVPlayerPlaybackEngine(muted: true, proxyClient: { client })
+        // The native-playlist entry the app's routing selects for a playlist (`HLSRouteTests`).
+        let engine = owner.map { AVPlayerPlaybackEngine(muted: true, proxyClient: { client }, remote: .nativePlaylist, configureAudioSession: {}, sessionOwner: $0) }
+            ?? AVPlayerPlaybackEngine(muted: true, proxyClient: { client }, remote: .nativePlaylist)
         engine.relayReclaim = reclaim
         let box = Box(release: { _ = withheld.claim() })
         engine.onEvent = { [weak box] event in box?.receive(event) }

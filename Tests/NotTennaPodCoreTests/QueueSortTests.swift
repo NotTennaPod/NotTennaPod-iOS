@@ -289,15 +289,15 @@ import Testing
             let end = try await store.endPlayback(sessionID: session.id, reason: .ended)
             #expect(end?.nextEpisodeID == nil)
             // Its export matches: an Android backup carries an empty Queue table.
-            let backup = try await AndroidDatabaseBackup.data(library: store, speeds: .init()) { _ in nil }
+            let backup = try await DatabaseExportPayload.data(store, root: url.deletingLastPathComponent())
             #expect(try androidQueue(backup).isEmpty)
         }
     }
 
     @Test func sortedQueueIsWhatAnAndroidBackupCarries() async throws {
-        try await withLibrary { store, _ in
+        try await withLibrary { store, url in
             _ = try await store.reorderQueue(.durationShortLong)
-            let backup = try await AndroidDatabaseBackup.data(library: store, speeds: .init()) { _ in nil }
+            let backup = try await DatabaseExportPayload.data(store, root: url.deletingLastPathComponent())
             #expect(try androidQueue(backup) == [113, 101, 111, 104, 108])
         }
     }

@@ -23,6 +23,8 @@ actor FFmpegPlaybackSource {
     private var mediaOperation: (id: UUID, task: Task<FFmpegPlaybackMediaAdapter, any Error>)?
     private var retainedMediaBytes: PlaybackRetainedByteSource?
     private var mediaMetadata: FFmpegMediaMetadata?
+    /// Media3's duration where FFmpeg's may differ (`adoptTimelineDuration`); nil keeps the demuxer's.
+    private var timelineDuration: CMTime?
     private weak var activeMedia: FFmpegPlaybackMediaAdapter?
     private var selectedAudioTrack: Int32?
 
@@ -130,13 +132,34 @@ actor FFmpegPlaybackSource {
     /// and nonselected tracks. A filename/container signature is only a candidate.
     func prepareMediaMetadata() async throws -> FFmpegMediaMetadata {
         if let mediaMetadata { return mediaMetadata }
-        let input = try mediaInput()
-        let probe = try await FFmpegMediaReader.open(input: input.makeReadLease())
+        let input = try positionalInput() ?? mediaInput()
+        let probe = try await FFmpegMediaReader.open(input: input.makeReadLease(), duration: timelineDuration)
         let metadata = probe.metadata
         await probe.cancel()
         try Task.checkCancellation()
         mediaMetadata = metadata
         return metadata
+    }
+
+    /// The duration the native timeline finds by Media3's rules, for an MP4 it declines (`PCMPlaybackFactory`):
+    /// FFmpeg takes the movie's duration where Media3 takes the longest track's.
+    func adoptTimelineDuration(microseconds: Int64?) {
+        guard let microseconds else { return }
+        timelineDuration = CMTime(value: microseconds, timescale: 1_000_000)
+        mediaMetadata?.duration = timelineDuration
+    }
+
+    /// A streamed Ogg or Matroska episode with a declared length is read through positional leases of its source, as
+    /// Media3 reads it: each demux seek (the Matroska Cues, the Ogg duration's last page, a seek) is a request at that
+    /// position (`FFmpegAVIOInput`), and the shared cache keeps what was read. Other sources, and the joined
+    /// audio/video route's presentation, read the item's retained sequential bytes (`mediaInput`), whose history a
+    /// server that cannot answer again needs; the metadata inspection, before the tracks are known, reads through these
+    /// leases for every such episode.
+    private func positionalInput() -> (any MediaByteLeaseSource)? {
+        guard case .remote(let remote) = input, remote.format == .buffered, remote.input.initialDeclaredLength != nil else { return nil }
+        // Seekable from the first open, as the retained bytes of a declared length were.
+        remote.input.prepareForSeek()
+        return remote.makePlaybackLease()
     }
 
     private func mediaInput() throws -> any MediaByteLeaseSource {
@@ -174,7 +197,8 @@ actor FFmpegPlaybackSource {
                 do {
                     let metadata = try await prepareMediaMetadata()
                     let prepared = try await FFmpegPlaybackMediaAdapter.open(input: mediaInput(), metadata: metadata,
-                        audioTrackID: selectedAudioTrack, start: metadata.sourceSeekable ? start : .zero, owner: self)
+                        audioTrackID: selectedAudioTrack, start: metadata.sourceSeekable ? start : .zero,
+                        duration: timelineDuration, owner: self)
                     activeMedia = prepared
                     return prepared
                 } catch is PCMSourceRetry.RestartUnprepared {
@@ -210,7 +234,8 @@ actor FFmpegPlaybackSource {
             case .file(let file):
                 opened = try await FFmpegAudioReader.openBuffered(input: file.lease(), maximumFrames: maximumFrames, timing: .media3)
             case .remote(let input):
-                opened = try await FFmpegAudioReader.openBuffered(input: (retainedMediaBytes as (any MediaByteLeaseSource)?) ?? input.makePlaybackLease(),
+                opened = try await FFmpegAudioReader.openBuffered(input: positionalInput()
+                    ?? (retainedMediaBytes as (any MediaByteLeaseSource)?) ?? input.makePlaybackLease(),
                     maximumFrames: maximumFrames, timing: .media3)
             case .http(let input):
                 opened = try await FFmpegAudioReader.openBuffered(input: (retainedMediaBytes as (any MediaByteLeaseSource)?) ?? input.makePlaybackLease(),

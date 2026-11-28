@@ -1,26 +1,75 @@
 import Foundation
 import Synchronization
 
-/// Identity of bytes already accepted into a partial file. Weak tags and date-only
-/// validators cannot establish byte-for-byte identity here.
+/// Identity of bytes already accepted into a partial file: a strong entity tag, or (as AntennaPod resumes with
+/// `If-Range: <Last-Modified>`) a Last-Modified date that is strong by RFC 9110 §8.8.2.2. Weak tags and dates that may be
+/// weak cannot establish byte-for-byte identity here.
 public struct MediaDownloadRepresentation: Codable, Sendable, Equatable {
     public let resource: URL
+    /// A strong entity tag, or empty when the representation is identified by `lastModified`.
     public let entityTag: String
     public let total: Int64?
+    /// A strong Last-Modified date, only without an entity tag.
+    public let lastModified: String?
 
-    public init(resource: URL, entityTag: String, total: Int64? = nil) {
+    public init(resource: URL, entityTag: String, total: Int64? = nil, lastModified: String? = nil) {
         self.resource = resource
         self.entityTag = entityTag
         self.total = total
+        self.lastModified = lastModified
+    }
+
+    /// The identity a response gives its bytes: its strong entity tag; otherwise its Last-Modified date when that is
+    /// strong (RFC 9110 §8.8.2.2): the same response's `Date` is a credible clock for it only when it is at least
+    /// `strongDateMargin` later, so that unsynchronized origin and edge clocks cannot make a date look older than it is.
+    /// A date without a `Date`, too close to it, or not an IMF-fixdate stays weak.
+    static func of(resource: URL, entityTag: String?, lastModified: String?, date: String?, total: Int64?) -> Self? {
+        if let entityTag {
+            let tagged = Self(resource: resource, entityTag: entityTag, total: total)
+            if tagged.isValid { return tagged }
+        }
+        guard let lastModified, let modified = HTTPDate.parse(lastModified), let date, let sent = HTTPDate.parse(date),
+              sent.timeIntervalSince(modified) >= strongDateMargin else { return nil }
+        let dated = Self(resource: resource, entityTag: "", total: total, lastModified: lastModified)
+        return dated.isValid ? dated : nil
+    }
+
+    /// A minute, as RFC 7232 §2.2.2 put it for caches; RFC 9110 asks for "enough difference" between unsynchronized clocks.
+    static let strongDateMargin: TimeInterval = 60
+
+    /// The response header that must repeat the identity, and its value (also what `If-Range` sends).
+    var validator: (header: String, value: String) {
+        entityTag.isEmpty ? ("Last-Modified", lastModified ?? "") : ("ETag", entityTag)
     }
 
     var isValid: Bool {
         let bytes = Array(entityTag.utf8)
-        return bytes.count >= 2 && bytes.first == 34 && bytes.last == 34
+        let tagged = bytes.count >= 2 && bytes.first == 34 && bytes.last == 34
             && bytes.dropFirst().dropLast().allSatisfy { $0 == 33 || (35...126).contains($0) || $0 >= 128 }
+            && lastModified == nil
+        let dated = bytes.isEmpty && lastModified.map { HTTPDate.parse($0) != nil } == true
+        return (tagged || dated)
             && (total.map { $0 >= 0 } ?? true)
             && ["http", "https"].contains(resource.scheme?.lowercased() ?? "")
             && resource.host != nil && resource.user == nil && resource.password == nil && resource.fragment == nil
+    }
+}
+
+/// RFC 9110 §5.6.7's preferred date format (IMF-fixdate); the obsolete formats are not read (a date in one stays weak).
+enum HTTPDate {
+    private static let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return formatter
+    }()
+    private static let lock = NSLock()
+
+    static func parse(_ value: String) -> Date? {
+        lock.lock(); defer { lock.unlock() }
+        guard let date = formatter.date(from: value), formatter.string(from: date) == value else { return nil }
+        return date
     }
 }
 
@@ -77,10 +126,7 @@ public final class MediaDownloadTransfer: Sendable {
 
     public init(userAgent: String = HTTPUserAgent.unversioned,
                 proxyClient: (@Sendable () -> ProxyNetworkEnvironment.Client)? = nil,
-                availableCapacity: @escaping @Sendable (URL) throws -> Int64 = { destination in
-                    let attributes = try FileManager.default.attributesOfFileSystem(forPath: destination.deletingLastPathComponent().path)
-                    return (attributes[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
-                }) {
+                availableCapacity: @escaping @Sendable (URL) throws -> Int64 = MediaDownloadRouter.availableCapacity) {
         let direct = ProxyNetworkEnvironment.Client(configuration: .init())
         self.proxyClient = proxyClient ?? { direct }
         self.userAgent = userAgent
@@ -142,7 +188,7 @@ public final class MediaDownloadTransfer: Sendable {
             // Only the resource which issued this identity may interpret its tag.
             let resume = offset > 0 && request.url == representation?.resource
             request.setValue(resume ? "bytes=\(offset)-" : nil, forHTTPHeaderField: "Range")
-            request.setValue(resume ? representation?.entityTag : nil, forHTTPHeaderField: "If-Range")
+            request.setValue(resume ? representation?.validator.value : nil, forHTTPHeaderField: "If-Range")
         }
         applyRangeHeaders()
         var authenticationAttempts = 0
@@ -151,7 +197,9 @@ public final class MediaDownloadTransfer: Sendable {
         // Source newCall captures one client for its entire redirect/auth chain.
         let selected = try currentSessions()
         defer { withExtendedLifetime(selected) {} }
-        while followUps < 21 {
+        // The first request and at most `HTTPFollowUp.limit` follow-ups (redirects, retries, logins) since the last
+        // verified byte progress of a range continuation.
+        while followUps <= HTTPFollowUp.limit {
             followUps += 1
             try Task.checkCancellation()
             applyRangeHeaders()
@@ -200,20 +248,11 @@ public final class MediaDownloadTransfer: Sendable {
                 authenticationAttempts += 1
                 continue
             }
-            if [408, 503].contains(status), lastStatus != status {
-                let retry = response.value(forHTTPHeaderField: "Retry-After")
-                if retry.map({ !$0.isEmpty && $0.allSatisfy { $0 == "0" } }) ?? (status == 408) { continue }
-            }
-            if [300, 301, 302, 303, 307, 308].contains(status), let responseURL = response.url,
-               let location = response.value(forHTTPHeaderField: "Location"),
-               let next = URL(string: location, relativeTo: responseURL)?.absoluteURL,
-               ["http", "https"].contains(next.scheme?.lowercased() ?? "") {
-                if !HTTPOrigin.matches(responseURL, next) { request.setValue(nil, forHTTPHeaderField: "Authorization") }
-                guard var parts = URLComponents(url: next, resolvingAgainstBaseURL: false) else { throw MediaDownloadError.malformedURL }
-                parts.user = nil
-                parts.password = nil
-                parts.fragment = nil
-                request.url = parts.url
+            if let responseURL = response.url,
+               let step = HTTPFollowUp.next(status: status, location: response.value(forHTTPHeaderField: "Location"),
+                                            retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
+                                            responseURL: responseURL, previousStatus: lastStatus) {
+                if case .redirect(let next) = step { HTTPFollowUp.redirect(&request, to: next, status: status, from: responseURL) }
                 continue
             }
             guard let result else { throw MediaDownloadError.httpStatus(status) }
@@ -314,10 +353,11 @@ private final class MediaTransferDelegate: NSObject, URLSessionDataDelegate, Sen
                     // Without a total, this range cannot prove that the complete file was received.
                     guard let total = partial.total else { throw MediaTransferFollowUp.fullResponseRequired }
                     guard response.url == representation.resource,
-                          response.value(forHTTPHeaderField: "ETag") == representation.entityTag else {
+                          response.value(forHTTPHeaderField: representation.validator.header) == representation.validator.value else {
                         throw MediaTransferFollowUp.fullResponseRequired
                     }
-                    state.representation = .init(resource: representation.resource, entityTag: representation.entityTag, total: total)
+                    state.representation = .init(resource: representation.resource, entityTag: representation.entityTag, total: total,
+                                                 lastModified: representation.lastModified)
                     state.received = offset
                     state.expected = total
                     state.responseEnd = partial.bytes.upperBound
@@ -327,10 +367,10 @@ private final class MediaTransferDelegate: NSObject, URLSessionDataDelegate, Sen
                     state.expected = response.expectedContentLength >= 0 && !decodedGzip ? response.expectedContentLength : nil
                     state.responseEnd = state.expected
                     let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
-                    if (encoding == nil || encoding == "identity"), let resource = response.url,
-                       let tag = response.value(forHTTPHeaderField: "ETag") {
-                        let identity = MediaDownloadRepresentation(resource: resource, entityTag: tag, total: state.expected)
-                        state.representation = identity.isValid ? identity : nil
+                    if (encoding == nil || encoding == "identity"), let resource = response.url {
+                        state.representation = MediaDownloadRepresentation.of(resource: resource,
+                            entityTag: response.value(forHTTPHeaderField: "ETag"), lastModified: response.value(forHTTPHeaderField: "Last-Modified"),
+                            date: response.value(forHTTPHeaderField: "Date"), total: state.expected)
                     }
                 }
                 if !exists { try Data().write(to: input.destination, options: .withoutOverwriting) }

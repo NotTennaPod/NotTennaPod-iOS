@@ -28,14 +28,18 @@ public final class DownloadCoordinator {
     /// The access-event count when an attempt was denied.
     private final class Denial: Sendable { let at = Mutex<Int?>(nil) }
     private let accessEvents = AccessEvents()
+#if NTP_TEST_SEAMS
     /// Host tests: runs when an attempt denied access has unwound, just before it would park.
     var beforeParking: (@MainActor () async -> Void)?
+#endif
     public private(set) var progress: [Int64: MediaDownloadProgress] = [:]
     private let store: FeedLibraryStore
     private let directory: URL
     private let worker: MediaDownloadWorker
     private let network: DownloadNetworkMonitor
     private let preferences: @MainActor () -> DownloadPreferences
+    /// "Episode download" on mobile updates (`MobileNetworkPreferenceStore`): a download may run on a restricted network.
+    private let allowMobile: @MainActor () -> Bool
     private let clock: @Sendable () -> Date
     private let credentials: @Sendable (Int64) async throws -> FeedCredentials?
     private var policy = DownloadActionPolicy()
@@ -48,18 +52,22 @@ public final class DownloadCoordinator {
     private var generation: UInt64 = 0
     private var stopping: Bool { stopsInProgress > 0 }
     private var polling: Task<Void, Never>?
+#if NTP_TEST_SEAMS
     var isPolling: Bool { polling != nil }
+#endif
 
     public init(store: FeedLibraryStore, directory: URL, transfer: any MediaTransferring = MediaDownloadTransfer(),
                 network: DownloadNetworkMonitor = .shared,
                 transcriptLoader: TranscriptLoader? = nil,
                 preferences: @escaping @MainActor () -> DownloadPreferences = { .init() },
+                allowMobile: @escaping @MainActor () -> Bool = { false },
                 credentials: @escaping @Sendable (Int64) async throws -> FeedCredentials? = { _ in nil },
                 clock: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
         self.directory = directory
         self.network = network
         self.preferences = preferences
+        self.allowMobile = allowMobile
         self.clock = clock
         self.credentials = credentials
         worker = MediaDownloadWorker(store: store, transfer: transfer, clock: clock, network: network, transcriptLoader: transcriptLoader)
@@ -140,7 +148,7 @@ public final class DownloadCoordinator {
         let network = network.current
         let choice = policy.decision(hasMedia: episode.details.media != nil, downloaded: episode.userState.isDownloaded,
                                      downloading: activeJob(source: episode.details.media?.url) != nil,
-                                     allowMobile: preferences().allowMobile,
+                                     allowMobile: allowMobile(),
                                      restrictedNetwork: network?.restricted ?? true, vpnOverWiFi: network?.vpnOverWiFi ?? false,
                                      nowMilliseconds: timestamp())
         if case .request(let ignore, _) = choice { try await enqueue(episodeID, ignoreConstraints: ignore) }
@@ -218,6 +226,9 @@ public final class DownloadCoordinator {
         return outcome
     }
 
+    /// Source markReadWithUndo waits two seconds and reads global settings then, with the episode's state as the model
+    /// holds it then. The app owner outlives the initiating screen; Downloads has no Undo snackbar. What is deleted is the
+    /// target captured with the action (never a row selected by ID when the timer fires); `delete` owns its admission.
     @discardableResult public func deleteAfterMark(model: EpisodeActionModel,
         target: EpisodeMediaDeletionTarget?,
         wait: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) },
@@ -231,31 +242,6 @@ public final class DownloadCoordinator {
                 // pretending that there was no artifact to delete.
                 guard let target else { throw FeedLibraryError.invalidMutation }
                 if try await delete(target) == .deleted { publish(.libraryChanged) }
-            } catch is CancellationError { }
-            catch { publish(.storageError) }
-        }
-    }
-
-    /// Source markReadWithUndo waits two seconds and reads global settings then.
-    /// The app owner outlives the initiating screen; Downloads has no Undo snackbar.
-    @discardableResult public func deleteAfterMark(_ item: EpisodeListItem,
-        wait: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) },
-        delete: @escaping @MainActor (Int64, Bool) async throws -> Void) -> Task<Void, Never> {
-        // Compatibility for callers not yet integrated with presentation lifetimes.
-        // This intentionally freezes a value; it is not equivalent to a bound model.
-        deleteAfterMark(model: EpisodeActionModel(item: item), wait: wait, delete: delete)
-    }
-
-    @discardableResult public func deleteAfterMark(model: EpisodeActionModel,
-        wait: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) },
-        delete: @escaping @MainActor (Int64, Bool) async throws -> Void) -> Task<Void, Never> {
-        Task { [self, model] in
-            do {
-                try await wait(); try Task.checkCancellation()
-                let item = model.snapshot()
-                guard preferences().deletesAfterMark(item) else { return }
-                try await delete(item.episode.id, item.local)
-                publish(.libraryChanged)
             } catch is CancellationError { }
             catch { publish(.storageError) }
         }
@@ -278,7 +264,7 @@ public final class DownloadCoordinator {
         let preferences = preferences()
         if let job = try await store.requestDownload(episodeID: episodeID, directory: directory, enqueue: preferences.enqueue,
                                                      location: preferences.enqueueLocation,
-                                                     networkConstraint: .init(ignoreConstraints: ignoreConstraints, allowMobile: preferences.allowMobile),
+                                                     networkConstraint: .init(ignoreConstraints: ignoreConstraints, allowMobile: allowMobile()),
                                                      automatic: automatic, now: clock()) {
             try await refresh()
             guard generation == self.generation, !stopping else { throw CancellationError() }
@@ -319,7 +305,9 @@ public final class DownloadCoordinator {
                 // access event that arrived while it unwound gets one more attempt now (no polling, no loop: the next
                 // denial parks unless yet another event came).
                 if outcome == .waitingForAccess {
+#if NTP_TEST_SEAMS
                     await self.beforeParking?()
+#endif
                     if let denied = denial.at.withLock({ $0 }), denied < accessEvents.count.withLock({ $0 }) { self.launch(id) }
                     else { self.parkedForAccess.insert(id) }
                 }

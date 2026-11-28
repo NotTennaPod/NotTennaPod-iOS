@@ -24,9 +24,8 @@ if [ "${1:-}" = "--check" ]; then
     check=1
     shift
 fi
-# The sibling of the outermost checkout (a worktree under <checkout>/.work/ uses its checkout's), as Tools/ntp-server.sh.
-top=${root%%/.work/*}
-server=${1:-"${NTP_SERVER_CHECKOUT:-$top/../NotTennaPod-Server}"}
+# The server checkout is Tools/checkouts.sh's unless one is named.
+server=${1:-"$(sh "$root/Tools/checkouts.sh" server)"}
 server=$(cd "$server" && pwd)
 source="$server/contract/vectors"
 destination="$root/TestSupport/Contract/vectors"

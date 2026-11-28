@@ -17,7 +17,8 @@ struct DownloadNetworkExecutionTests {
                     #expect(state.restricted == (status != .satisfied || expensive || cellular))
                     #expect(!state.vpnOverWiFi) // No native VPN detection has been established.
                     #expect(DownloadNetworkConstraint.connected.permits(state) == (status == .satisfied))
-                    #expect(DownloadNetworkConstraint.unmetered.permits(state) == (status == .satisfied && !expensive))
+                    // A Wi-Fi-only job never runs on a path using cellular, expensive or not (one restricted network).
+                    #expect(DownloadNetworkConstraint.unmetered.permits(state) == (status == .satisfied && !expensive && !cellular))
                 }
             }
         }

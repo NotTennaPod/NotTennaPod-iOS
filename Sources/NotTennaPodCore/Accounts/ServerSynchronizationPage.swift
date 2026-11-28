@@ -95,8 +95,8 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         case keeping
         /// The same, while a Cast session is connecting or has media loaded.
         case keepingCast
-        /// Keeping this library has not finished (a failure in phases 2–6), with its reason when known.
-        case keepStalled(KeepFailure?)
+        /// Keeping this library has not finished (a failure in phases 2–6), with its reason.
+        case keepStalled(KeepFailure)
         case recovering
         /// A recovery's changes wait for another device to restore what they depend on.
         case recoveryWaiting
@@ -214,7 +214,7 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         if registry.keeping != nil {
             // Logged out, keeping this library (PROTOCOL §15.4): as "No provider", with the status row; the provider choice opens
             // only once the Keep has finished.
-            let condition: Condition = keepFailure.map { .keepStalled($0 == .interrupted ? nil : $0) } ?? (castBlocks ? .keepingCast : .keeping)
+            let condition: Condition = keepFailure.map { .keepStalled($0) } ?? (castBlocks ? .keepingCast : .keeping)
             return ServerSynchronizationPage(mode: .none, condition: condition, keptLibraries: otherProvider ? [] : kept,
                                              exchange: exchange, providerChoiceBlocked: true)
         }

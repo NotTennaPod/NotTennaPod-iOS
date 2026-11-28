@@ -3,7 +3,9 @@ import Testing
 @testable import NotTennaPodCore
 
 /// Home section contents against the independent oracle, written from the pinned source without
-/// reading this code. Libraries come from Android-schema databases through the database import;
+/// reading this code: Continue, Inbox and Get surprised as the app shows them (`HomeScreenModel` over the screens'
+/// library) and as the frozen full read gives them (`ScreenReference`), the other sections and the welcome state from
+/// their queries. Libraries come from Android-schema databases through the database import;
 /// expectations use a fixed clock and Surprise seed. Items the
 /// source orders without a tiebreaker (reported by the oracle) may appear in any order, and any member
 /// of a tie that crosses the limit may be shown.
@@ -19,7 +21,7 @@ import Testing
         func section(_ tag: String) -> [String: Any]? { (json["sections"] as? [[String: Any]])?.first { $0["tag"] as? String == tag } }
     }
 
-    private func load(_ database: URL) async throws -> (feeds: [LibraryFeed], queue: [LibraryEpisode]) {
+    private func load(_ database: URL) async throws -> (feeds: [LibraryFeed], queue: [LibraryEpisode], mirror: LibraryScreenMirror) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("HomeSections-\(UUID())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let restored = try AndroidDatabaseRestore.read(database, staging: directory.appendingPathComponent("s"))
@@ -35,8 +37,9 @@ import Testing
             }
         }
         let snapshot = try await store.snapshot()
+        let mirror = LibraryScreenMirror(try await store.screenSnapshot())
         try await store.close()
-        return (snapshot.feeds, snapshot.queue)
+        return (snapshot.feeds, snapshot.queue, mirror)
     }
 
     /// Order must match except inside source tie groups; a tie crossing the limit may pick any member.
@@ -55,23 +58,29 @@ import Testing
     private func check(_ name: String, database: URL, seed: Int32, preferences: HomeSectionPreferences = .init(),
                        includeMarked: Bool = false) async throws {
         let expected = Expected(json: try JSONSerialization.jsonObject(with: Data(contentsOf: Self.evidence.appendingPathComponent("expected/\(name).json"))) as! [String: Any])
-        let (feeds, queue) = try await load(database)
+        let (feeds, queue, mirror) = try await load(database)
         #expect(HomeSectionQueries.showsWelcome(feeds) == expected.welcome, "\(name) welcome")
         #expect(preferences.sections.map(\.rawValue) == expected.tags, "\(name) section order")
         let date = Date(timeIntervalSince1970: Double(Self.now) / 1000)
+        // Home as the app opens it (`LibraryViewController+Home.swift`), at the oracle's clock and seed.
+        var home = HomeScreenModel(mirror: mirror, inboxSort: .standard, seed: seed, now: date, includeMarkedAsPlayed: includeMarked)
         for section in preferences.sections {
             let json = try #require(expected.section(section.rawValue), "\(name) \(section)")
             switch section {
             case .queue:
-                expectIDs(HomeSectionQueries.continueListening(queue: queue, now: Self.now).map(\.id), json, key: "item_ids", "\(name) queue")
+                expectIDs(home.continueIDs, json, key: "item_ids", "\(name) queue")
+                expectIDs(ScreenReference.continueListening(queue: queue, now: Self.now).map(\.id), json, key: "item_ids", "\(name) reference queue")
             case .inbox:
-                let inbox = HomeSectionQueries.inbox(feeds)
-                expectIDs(inbox.items.map(\.1.id), json, key: "item_ids", "\(name) inbox")
+                let inbox = home.inbox(), reference = ScreenReference.inbox(feeds)
+                expectIDs(inbox.ids, json, key: "item_ids", "\(name) inbox")
+                expectIDs(reference.items.map(\.1.id), json, key: "item_ids", "\(name) reference inbox")
                 if let badge = json["badge"] as? [String: Any], badge["visible"] as? Bool == true {
                     #expect(HomeSectionQueries.badge(inbox.total) == badge["text"] as? String, "\(name) badge")
+                    #expect(ScreenReference.badge(reference.total) == badge["text"] as? String, "\(name) reference badge")
                 }
             case .surprise:
-                expectIDs(HomeSectionQueries.surprise(feeds, seed: seed, now: Self.now).map(\.1.id), json, key: "item_ids", "\(name) surprise")
+                expectIDs(home.surprise(), json, key: "item_ids", "\(name) surprise")
+                expectIDs(ScreenReference.surprise(feeds, seed: seed, now: Self.now).map(\.1.id), json, key: "item_ids", "\(name) reference surprise")
             case .classics:
                 expectIDs(try HomeSectionQueries.classics(feeds, includeMarkedAsPlayed: includeMarked, now: date).map(\.id), json, key: "feed_ids", "\(name) classics")
             case .downloads:

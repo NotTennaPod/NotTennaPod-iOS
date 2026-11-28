@@ -30,7 +30,7 @@ import Testing
             baseline += Array(UnsafeBufferPointer(start: buffer.int16ChannelData![0], count: Int(buffer.frameLength) * 2))
         }
         try #require(baseline.count == 1251 * 1152 * 2)
-        let decoder = try NativePCMDecoder(url: url, start: CMTime(value: start, timescale: 48000))
+        let decoder = try PCMReferenceDecoder(url: url, start: CMTime(value: start, timescale: 48000))
         var actual: [Int16] = [], first: Int64?
         while let packet = try await decoder.next() {
             #expect(packet.sampleRate == 48000 && packet.channels == 2)
@@ -64,7 +64,7 @@ import Testing
             for index in samples.indices { buffer.int16ChannelData![0][index] = samples[index] }
             try file.write(from: buffer)
         }
-        let decoder = try NativePCMDecoder(url: url, start: CMTime(value: Int64(start), timescale: 48000))
+        let decoder = try PCMReferenceDecoder(url: url, start: CMTime(value: Int64(start), timescale: 48000))
         var actual: [Int16] = []
         while let packet = try await decoder.next() { actual += packet.samples; #expect(packet.frameCount <= 4096) }
         #expect(actual == Array(samples.dropFirst(start)))
@@ -98,7 +98,7 @@ private final class PCMFileEndFixtures: NSObject {}
         let total = Int64(baseline.count / channels)
         try #require(total > 157)
         let start: Int64 = switch point { case "sample": 123; case "tail": total - 157; case "end": total; case "beyond": total + 20_000; default: 0 }
-        let decoder = try NativePCMDecoder(url: url, start: CMTime(value: start, timescale: rate))
+        let decoder = try PCMReferenceDecoder(url: url, start: CMTime(value: start, timescale: rate))
         var actual: [Int16] = [], first: Int64?
         while let packet = try await decoder.next() {
             #expect(packet.channels == channels && packet.sampleRate == Int(rate))

@@ -155,7 +155,6 @@ import OSLog
         NowPlayingCommandAvailability.available(command, state: state)
     }
 
-    var availability: NowPlayingCommandAvailability { availability(controls.snapshot) }
     private func availability(_ state: PlaybackSystemSnapshot?) -> NowPlayingCommandAvailability {
         .make(state: state, buttons: buttons?.value ?? .init(), hardware: hardware.value,
               intervals: intervals.value, presets: presets(), remote: remote())

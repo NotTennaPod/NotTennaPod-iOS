@@ -53,7 +53,7 @@ import Testing
         let url = try fixture(name + ".m4a"), bytes = try Data(contentsOf: url)
         let decoder: any PCMDecoding
         switch route {
-        case "local": decoder = try NativePCMDecoder(url: url)
+        case "local": decoder = try PCMReferenceDecoder(url: url)
         case "incremental": decoder = try await NativeIncrementalPCMDecoder.open(input: Input(bytes))
         default:
             let timeline = try await NativeAudioSourceTimeline.read(input: Input(bytes), format: .mp4)

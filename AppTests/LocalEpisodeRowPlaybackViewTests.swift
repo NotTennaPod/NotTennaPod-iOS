@@ -121,7 +121,7 @@ struct LocalEpisodeRowPlaybackViewTests {
         let identifier = try #require(UUID(uuidString: arguments[index + 1]))
         try #require(arguments.contains("-test-muted-playback"))
         let app = try #require(UIApplication.shared.delegate as? AppDelegate)
-        try #require(app.startupError == nil)
+        try #require(app.libraryStartup.isStarted)
         let store = try #require(app.library), playback = try #require(app.playback)
         let deletion = try #require(app.feedDeletion)
         try #require(playback.episode == nil, "Use an isolated selected-app host with no existing media")

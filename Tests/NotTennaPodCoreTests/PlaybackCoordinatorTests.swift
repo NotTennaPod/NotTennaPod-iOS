@@ -2226,7 +2226,8 @@ struct PlaybackCoordinatorTests {
             let mediaURL = try #require(Bundle(for: PlaybackCoordinatorTestBundleMarker.self).url(forResource: "playback-30sec", withExtension: "mp3"))
 #endif
             let generation = try #require(engine.generation)
-            let factory = try PCMRecoveryFactory(url: mediaURL, makeTransport: { SampleBufferPCMOutputTests.Transport() })
+            let factory = try PCMRecoveryFactory(mp3Source: NativeMP3PlaybackSource(localURL: mediaURL, file: LocalAudioBytes(url: mediaURL)),
+                makeTransport: { SampleBufferPCMOutputTests.Transport() })
             let parameters = PCMRecoverySession.Parameters(speed: 1, skipSilence: false)
             let initial = try await factory.make(positionMilliseconds: 25000, parameters: parameters)
             try await initial.prepare()
@@ -2265,6 +2266,9 @@ struct PlaybackCoordinatorTests {
             try await waitForRecovery { driver.pending != nil }; driver.complete()
             try await waitForRecovery { recovery.state == .playing }
             let beforeInterruptionSave = port.lastPlayedMilliseconds
+            // The downloaded MP3 starts at its first whole MPEG frame at or after 25 s (Media3's seek admission).
+            let start = try port.positionMilliseconds, rewound = start - 3000
+            #expect(start >= 25000 && start - 25000 < 27)
             clock.milliseconds += 1000
             recovery.receive(.interrupted(reason: 0))
             #expect(port.lastPlayedMilliseconds == beforeInterruptionSave)
@@ -2274,9 +2278,10 @@ struct PlaybackCoordinatorTests {
             clock.milliseconds += 60001
             // Deliberately deliver gain before the queued database save has been processed.
             recovery.receive(.resumptionRecommended(false))
-            try await waitForRecovery { targets == [22000] && recovery.state == .paused }
+            try await waitForRecovery { targets == [rewound] && recovery.state == .paused }
             #expect(try await store.episode(id: 1)?.userState.lastPlayedTimeMilliseconds == pausedTime)
-            #expect(try port.positionMilliseconds == 22000)
+            let resumed = try port.positionMilliseconds
+            #expect(resumed >= rewound && resumed - rewound < 27, "rewound to \(rewound), resumed at \(resumed)")
             #expect(port.lastPlayedMilliseconds == pausedTime)
             try await player.seek(to: 15000)
             #expect(port.lastPlayedMilliseconds == pausedTime)

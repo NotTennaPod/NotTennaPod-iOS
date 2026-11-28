@@ -665,7 +665,7 @@ import Testing
             let owner = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: {
                 let output = SampleBufferPCMOutputTests.Transport(); outputs.append(output); return output
             })
-            let factory = try await owner.make(.local(url))
+            let factory = try await owner.selected(url)
             let session = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: speed, skipSilence: skipSilence))
             defer { session.close() }
             try await session.prepare(); try session.play()

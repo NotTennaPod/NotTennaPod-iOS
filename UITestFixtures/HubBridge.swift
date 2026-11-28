@@ -16,7 +16,6 @@ import UIKit
 /// - `-test-sync-crash-at <point>`: the first time the exchange reaches that crash point, the bridge reports it and,
 ///   once the hub answers with its receipt, the process kills itself with SIGKILL, where it stands (inside the
 ///   step's transaction for a unit's points): no cleanup, no close. Without the hub's receipt it carries on.
-/// - `-test-sync-clock-offset-ms <n>`: moves the recorder's action clock (`client_time`) only.
 @MainActor final class HubBridge {
     private(set) static var shared: HubBridge?
 
@@ -33,16 +32,12 @@ import UIKit
             guard let index = arguments.firstIndex(of: name), index + 1 < arguments.count else { return nil }
             return arguments[index + 1]
         }
-        if let offset = value("-test-sync-clock-offset-ms").flatMap(Int64.init) {
-            ServerDebugHooks.setActionClockOffset(milliseconds: offset)
-        }
         guard shared == nil, let address = value("-test-hub-bridge"), let base = URL(string: address) else { return }
         let bridge = HubBridge(base: base, app: app)
         shared = bridge
         let crashAt = value("-test-sync-crash-at")
         bridge.poster.post("hello", ["session": bridge.session, "pid": Int(getpid()), "crash_at": crashAt,
-                                     "library": value("-test-library-id"),
-                                     "clock_offset_ms": value("-test-sync-clock-offset-ms").flatMap(Int64.init)])
+                                     "library": value("-test-library-id")])
         ServerDebugHooks.install(bridge.observer(crashAt: crashAt))
         bridge.pollCommands()
     }

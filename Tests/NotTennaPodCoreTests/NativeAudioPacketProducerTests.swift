@@ -144,15 +144,18 @@ import Testing
         let data = try Data(contentsOf: fixture("tone.aac")), expected = try baseline("tone.aac")
         let prefix = Data(data.prefix(32768))
         let server = try await LoopbackHTTPServer.start { _ in
-            // Hold the unknown-length body until the real upstream idle timeout.
-            // Foundation can accept a closed unterminated chunked body as EOF.
+            // Hold the unknown-length body until the upstream idle timeout (shortened to 1 s for this test;
+            // `MediaStreamingTimeoutTests` checks the real eight seconds). Foundation can accept a closed
+            // unterminated chunked body as EOF.
             .init(headers: ["Content-Type": "audio/aac", "Transfer-Encoding": "chunked"],
                 body: Data("\(String(prefix.count, radix: 16))\r\n".utf8) + prefix + Data("\r\n".utf8), keepConnectionOpen: true, includeAutomaticContentLength: false)
         }
         defer { server.stop() }
         let retry = PCMSourceRetry(sleep: { _ in await Task.yield() })
-        let relay = try await NativeStreamingRelay.start(url: server.url, playlist: false, proxy: PodcastProxy(),
-            onFailure: { retry.recordRelayFailure($0) })
+        let relay = try await PlaybackTestWaits.with(idleSeconds: 1) {
+            try await NativeStreamingRelay.start(url: server.url, playlist: false, proxy: PodcastProxy(),
+                onFailure: { retry.recordRelayFailure($0) })
+        }
         defer { relay.cancel() }
         let input = try HTTPCodecByteInput(url: relay.url, retry: retry)
         let producer = NativeAudioPacketProducer(input: input, timeline: .init(durationMicroseconds: nil, seekable: false), format: .adts)

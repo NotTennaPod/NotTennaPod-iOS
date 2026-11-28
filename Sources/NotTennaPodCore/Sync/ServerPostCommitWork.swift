@@ -18,13 +18,7 @@ extension FeedLibraryStore {
         }
         // Only the episodes whose stored file has this file's name are read; a staged episode no list shows
         // owns nothing yet.
-        if keyedReads { return try fileOwners(of: [file]).contains { !$0.hidden } }
-        for feed in try loadFeeds() {
-            for episode in feed.episodes {
-                if let local = episode.userState.localFileURL, paths.contains(URL(fileURLWithPath: local).standardizedFileURL.path) { return true }
-            }
-        }
-        return false
+        return try fileOwners(of: [file]).contains { !$0.hidden }
     }
 
     /// The post-commit deletion of a download in a server library: unlinks `file` (and its transcript) only when
@@ -33,7 +27,6 @@ extension FeedLibraryStore {
     @discardableResult
     func deleteServerDownloadIfUnreferenced(_ file: URL, excludingJobs: Set<Int64> = [],
                                             remove: @Sendable (URL) throws -> Void) throws -> Bool {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         return try write(.local) {
             guard try !serverFileReferences(file, excludingJobs: excludingJobs) else { return false }
             try remove(file)
@@ -52,7 +45,7 @@ extension FeedLibraryStore {
     /// Keychain item written after it, so a transaction that never claims it leaves ordinary cleanup work, as
     /// `FeedAuthentication` stages credentials. Nil without userinfo with a password, and in a standalone library.
     func stageURLCredential(_ source: String) throws -> UUID? {
-        guard serverContext != nil, let parts = URLComponents(string: source),
+        guard isServerLibrary, let parts = URLComponents(string: source),
               let user = parts.user, !user.isEmpty || parts.password != nil, let password = parts.password else { return nil }
         guard let vault = credentialVault.withLock({ $0 }) else {
             throw ServerRecordingError.corruptState("no credential store for a subscription URL's credentials")

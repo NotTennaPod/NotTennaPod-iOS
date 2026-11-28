@@ -74,9 +74,6 @@ import os
     /// Whether the grant holds background time now.
     public var isHeld: Bool { held != nil }
 
-    /// Adds a participant for the app's lifetime.
-    public func add(_ participant: Participant) { participants.append((UUID(), participant)) }
-
     /// Joins `participant` for one piece of work that starts now: in the background it shares the held grant, asks
     /// for one, or parks at once when the time ran out or is refused.
     public func join(_ participant: Participant) -> Membership {

@@ -43,7 +43,6 @@ struct MP3XingMetadata {
     private(set) var infoFrames: InfoFrames?
     private(set) var padding: Padding?
     private(set) var sourceFrame: SourceFrame?
-    var retainedByteCount: Int { prefix.count + (sourceFrame?.bytes.count ?? 0) }
 
     init(retainSourceFrame: Bool = false) { self.retainSourceFrame = retainSourceFrame }
     mutating func takeSourceFrame() -> SourceFrame? {

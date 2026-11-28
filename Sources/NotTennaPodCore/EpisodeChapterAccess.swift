@@ -5,7 +5,7 @@ import Foundation
 /// the transport/cache and keeps file grants alive through each complete read.
 public struct EpisodeChapterAccess: Sendable {
     enum Request: Sendable {
-        case chapters, image(EmbeddedChapterImage, budget: Int)
+        case chapters, image(EmbeddedChapterImage, AuxiliaryNetworkAdmission.Allowance)
         /// A streamed episode's chapter list, admitted for its network (`AuxiliaryNetworkAdmission`).
         case streamedChapters(AuxiliaryNetworkAdmission.Allowance)
     }
@@ -66,10 +66,11 @@ public struct EpisodeChapterAccess: Sendable {
         return result
     }
 
-    /// `budget` bounds the bytes a streamed episode's picture may transfer (`RemoteChapterMediaReader.artwork`).
+    /// `allowance` is a streamed episode's picture admission: its bytes bound the transfer and a path lock constrains
+    /// the request (`RemoteChapterMediaReader.artwork`).
     public func artwork(_ reference: EmbeddedChapterImage, episode: LibraryEpisode,
-                        budget: Int = MobileImageAccess.byteLimit) async throws -> Data? {
-        guard case .image(let bytes) = try await readMedia(episode, request: .image(reference, budget: budget)) else { return nil }
+                        allowance: AuxiliaryNetworkAdmission.Allowance = MobileImageAccess.unlockedAllowance) async throws -> Data? {
+        guard case .image(let bytes) = try await readMedia(episode, request: .image(reference, allowance)) else { return nil }
         return bytes
     }
 
@@ -156,7 +157,7 @@ public struct EpisodeChapterAccess: Sendable {
         switch request {
         case .chapters: return .chapters(try await reader.read(url: url))
         case .streamedChapters(let allowance): return .chapters(try await reader.read(url: url, allowance: allowance))
-        case .image(let reference, let budget): return .image(try await reader.artwork(reference, url: url, budget: budget))
+        case .image(let reference, let allowance): return .image(try await reader.artwork(reference, url: url, allowance: allowance))
         }
     }
 }

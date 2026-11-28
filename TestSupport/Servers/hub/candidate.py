@@ -90,12 +90,8 @@ class Candidate:
             return self._run("--web-copy")
 
     def go(self) -> str:
-        import os
-        if os.environ.get("NTP_GO"):
-            return os.environ["NTP_GO"]
-        top = Path(str(ROOT).split("/.work/", 1)[0])
-        checkout = Path(os.environ.get("NTP_SERVER_CHECKOUT") or top.parent / "NotTennaPod-Server")
-        return str(checkout / ".work" / "toolchains" / "go" / "bin" / "go")
+        return subprocess.run(["/bin/sh", str(ROOT / "Tools" / "checkouts.sh"), "go"], capture_output=True, text=True,
+                              check=True).stdout.strip()
 
     def describe(self) -> dict:
         return {"server_commit": self.server_commit, "web_commit": self.web_commit,

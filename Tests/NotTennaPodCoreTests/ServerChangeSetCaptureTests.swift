@@ -75,8 +75,12 @@ import Testing
         return ["/one.xml": ("One", "one", share(6)), "/two.xml": ("Two", "two", share(4)), "/three.xml": ("Three", "three", share(3)),
                 "/four.xml": ("Four", "four", share(5))]
     }()
-    /// The seeds: six by default; `NTP_CHANGESET_SEEDS` (for example 12, the S variant) more.
-    static let seeds: [UInt64] = Array(1...UInt64(Int(ProcessInfo.processInfo.environment["NTP_CHANGESET_SEEDS"] ?? "") ?? 6))
+    /// The seeds: six by default, two under `NTP_SEEDS=short`; `NTP_CHANGESET_SEEDS` (for example 12
+    /// variant) sets the count.
+    static let seeds: [UInt64] = {
+        if let count = Int(ProcessInfo.processInfo.environment["NTP_CHANGESET_SEEDS"] ?? "") { return Array(1...UInt64(count)) }
+        return TestSeeds.pick(Array(1...6), short: [1, 2])
+    }()
 
     final class Run: @unchecked Sendable {
         let world: ExchangeWorld
@@ -227,7 +231,10 @@ import Testing
                 if seconds > 0 { try await side.player.listen(seconds, every: every) }
                 if random.chance(80) { try await side.player.pause() }
             case .seek:
+                // A seek needs the player's engine, as in the app: a player restored after a relaunch offers none until a
+                // Play loads it (`PlaybackCoordinator`'s `canSeek` and `moveEngine`).
                 guard let current = side.player.episodeID else { return false }
+                guard side.player.engineLoaded else { note("seek before Play after a relaunch"); return false }
                 let paused = !side.player.playing
                 try await side.player.seek(to: Int32(random.below(500)) * 1_000)
                 // The reference: a paused seek's position is the device's own (PROTOCOL §8) until a Play here or the server's
@@ -740,10 +747,12 @@ import Testing
             var plan: [(Op, Side)] = []
             for op in Op.allCases where ![.relaunch, .forceFull, .crash, .restore, .stagingAndRemoval].contains(op) { plan.append((op, a)); plan.append((op, b)) }
             plan += [(.exchange, a), (.exchange, b), (.relaunch, a), (.forceFull, a), (.exchange, b)]
-            // Three named crash points per seed, so the six seeds reach every one (PROTOCOL §16 scenarios 2 and 29).
+            // Named crash points per seed, at least three and enough that the seeds together reach every one (PROTOCOL §16
+            // scenarios 2 and 29): three for six seeds, seven for the short set's two.
             let points = ServerExchangeCrashTests.points
-            run.crashQueue = (0..<3).map { points[(Int(seed) * 3 + $0) % points.count] }
-            plan += [(.crash, a), (.crash, b), (.crash, a), (.restore, a), (.stagingAndRemoval, a)]
+            let perSeed = max(3, (points.count + Self.seeds.count - 1) / Self.seeds.count)
+            run.crashQueue = (0..<perSeed).map { points[(Int(seed) * perSeed + $0) % points.count] }
+            plan += (0..<perSeed).map { (Op.crash, $0 % 2 == 0 ? a : b) } + [(.restore, a), (.stagingAndRemoval, a)]
             for _ in 0..<steps {
                 let op = run.random.pick(Op.allCases.filter { ![.restore, .stagingAndRemoval].contains($0) && ($0 != .relaunch || run.random.chance(10)) })!
                 plan.append((op, run.random.chance(60) ? a : b))
@@ -843,11 +852,11 @@ import Testing
         let steps = Int(ProcessInfo.processInfo.environment["NTP_CHANGESET_STEPS"] ?? "") ?? 60
         let run = try await Self.run(seed: seed, steps: steps)
         #expect(run.problems.isEmpty, "\(run.problems.prefix(6).joined(separator: "\n"))")
-        if !run.stagingFindings.isEmpty {
-            print("CHANGESET seed \(seed): STAGING FINDING (\(run.stagingFindings.count)) \(run.stagingFindings.prefix(2).joined(separator: "; "))")
-            withKnownIssue("a shadow publication shows a new podcast's row before staging it, without its metadata") {
-                Issue.record(Comment(rawValue: run.stagingFindings.joined(separator: "; ")))
-            }
+        // No row is shown half-made while a unit stages (each batch against its own unit), and the check ran on staged
+        // episodes (the mandatory prefix's large podcast).
+        #expect(run.stagingFindings.isEmpty, "\(run.stagingFindings.count) staging findings: \(run.stagingFindings.prefix(4).joined(separator: "; "))")
+        if run.problems.isEmpty {
+            #expect((run.coverage["staged episodes checked"] ?? 0) > 0, "no staging batch with staged episodes was checked")
         }
         for observation in run.observations { print("CHANGESET-PENDING seed \(seed) \(observation.prefix(400))") }
         print("CHANGESET seed \(seed): reference \(run.reference.compared) registers compared, \(run.reference.undecided) undecided, \(run.reference.downloadsCompared) downloads compared")
@@ -1177,7 +1186,7 @@ enum OwnParses {
 extension FeedLibraryStore {
     /// Subscribes with `fetched` as the person does, and keeps the rows this phone stored from its own parse.
     func subscribeForTesting(_ fetched: FetchedFeed) throws -> LibraryFeed {
-        let feed = try insert(fetched)
+        let feed = try insert(fetched.cataloged)
         if let path = database.fileURL?.path {
             let header = try database.rows("SELECT title, CAST(record AS TEXT) FROM feeds WHERE id = ?", [.integer(feed.id)]).first
             var episodes: [String: NSDictionary] = [:]

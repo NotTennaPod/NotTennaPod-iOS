@@ -67,7 +67,7 @@ extension FeedLibraryStore {
             // Statistics units (schema 20) are rows to Android's `resetAllMediaPlayedDuration` too: their played time
             // goes to 0 and nothing else changes. In a server library the pending reset covers every unit the library
             // knows, which the server drops, so none is projected (PROTOCOL §6.8).
-            if serverContext == nil { try database.execute("UPDATE statistics_units SET played_ms = 0 WHERE played_ms != 0") }
+            if !isServerLibrary { try database.execute("UPDATE statistics_units SET played_ms = 0 WHERE played_ms != 0") }
             else { try database.execute("DELETE FROM statistics_units") }
             try Task.checkCancellation()
         }
@@ -151,7 +151,7 @@ extension FeedLibraryStore {
 #if DEBUG
         if let saved, let observer = ServerDebugHooks.observer {
             observer.saved(.init(episodeID: saved.episode.id, positionMilliseconds: saved.episode.userState.positionMilliseconds,
-                                 durable: synchronize || resetsTimeline, serverLibrary: serverContext != nil))
+                                 durable: synchronize || resetsTimeline, serverLibrary: isServerLibrary))
         }
 #endif
         return saved
@@ -177,8 +177,8 @@ extension FeedLibraryStore {
             let feedID = try database.scalar("SELECT feed_id FROM episodes WHERE id = ?", [.integer(episode.id)])
             // A server library's end that covers an unexported save is listening at its own time (PROTOCOL §8.7): the row
             // shows it as the projection of its facts will, never earlier than what it shows already.
-            let listeningEnd = try serverContext != nil && liveSyncSession(local: session.id).map {
-                $0.state == .open && $0.incarnation == playbackIncarnation && ($0.last?.index ?? 0) > $0.exportedIndex
+            let listeningEnd = try isServerLibrary && liveSyncSession(local: session.id).map {
+                $0.state == .open && $0.incarnation == serverState.playbackIncarnation && ($0.last?.index ?? 0) > $0.exportedIndex
             } == true
             // A server library records these decisions through the pending transition (PROTOCOL §8.4).
             try journalPlaybackEnd(local: session.id, episodeID: episode.id, reason: reason, completed: completed,
@@ -212,7 +212,7 @@ extension FeedLibraryStore {
                     }
                 }
             }
-            if serverContext != nil {
+            if isServerLibrary {
                 episode.userState.lastPlayedHistoryMilliseconds = max(episode.userState.lastPlayedHistoryMilliseconds ?? timestamp, timestamp)
                 if listeningEnd { episode.userState.lastPlayedTimeMilliseconds = max(episode.userState.lastPlayedTimeMilliseconds, timestamp) }
             } else {
@@ -229,9 +229,11 @@ extension FeedLibraryStore {
         }
     }
 
+    /// Encoded as the episode records are (`encodeRecord`, keys sorted): an unchanged session is the same bytes, so the
+    /// 5-second save leaves its page alone.
     func savePlaybackSession(_ session: LibraryPlaybackSession) throws {
         try database.execute("INSERT INTO playback_session (id, episode_id, record) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET episode_id = excluded.episode_id, record = excluded.record",
-                             [.integer(session.episodeID), .blob(try JSONEncoder().encode(session))])
+                             [.integer(session.episodeID), .blob(try Self.encodeRecord(session))])
     }
 
     private func appendPlaybackSync(_ episode: LibraryEpisode, session: LibraryPlaybackSession, completed: Bool,

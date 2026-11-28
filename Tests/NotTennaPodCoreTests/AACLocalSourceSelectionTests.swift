@@ -40,8 +40,8 @@ import Testing
         let owner = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: {
             let output = SampleBufferPCMOutputTests.Transport(); outputs.append(output); return output
         })
-        let factory = try await owner.make(.local(url))
-        #expect(factory.providesSourceDuration && outputs.isEmpty)
+        let factory = try await owner.selected(url)
+        #expect(outputs.isEmpty)
         try FileManager.default.removeItem(at: url)
         try Data("Different file before the first decoder is created".utf8).write(to: url)
         let session = try await factory.make(positionMilliseconds: 360000, parameters: .init(speed: 1, skipSilence: false))
@@ -103,8 +103,8 @@ import Testing
         let owner = PCMPlaybackFactory(cacheDirectory: root.appendingPathComponent("cache"), makeTransport: {
             let output = SampleBufferPCMOutputTests.Transport(); outputs.append(output); return output
         })
-        let factory = try await owner.make(.local(url))
-        #expect(factory.providesSourceDuration && outputs.isEmpty)
+        let factory = try await owner.selected(url)
+        #expect(outputs.isEmpty)
         try FileManager.default.removeItem(at: url)
         for start: Int64 in [0, 1500, 0] {
             let expected = try #require(report.cases.first { $0.file == name && $0.startMs == start })

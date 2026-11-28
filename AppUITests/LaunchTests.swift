@@ -9,11 +9,7 @@ final class LaunchTests: XCTestCase {
             app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback", "-test-usage-history", history]
             app.launch()
             XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-            app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-            let address = app.textFields["rssAddress"]
-            XCTAssertTrue(address.waitForExistence(timeout: 3))
-            address.tap(); address.typeTextSettled("http://127.0.0.1:18765/episode-header.xml"); app.buttons["Confirm"].tapWhenSettled()
-            XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+            app.subscribe(to: "http://127.0.0.1:18765/episode-header.xml")
             XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
             let primary = app.buttons["episodePrimaryAction"], secondary = app.buttons["episodeSecondaryAction"]
             let notes = app.webViews["episodeShownotes"]
@@ -79,11 +75,7 @@ final class LaunchTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/episode-header.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/episode-header.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         let primary = app.buttons["episodePrimaryAction"], secondary = app.buttons["episodeSecondaryAction"]
         let title = app.staticTexts["episodeTitle"], cover = app.buttons["episodeCover"]
@@ -137,11 +129,7 @@ final class LaunchTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/shownotes.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/shownotes.xml")
         XCTAssertTrue(app.buttons["episode-2"].waitForExistence(timeout: 5)); app.buttons["episode-2"].tap()
         let notes = app.webViews["episodeShownotes"]
         let welcome = notes.staticTexts["Welcome to the shownotes lab."]
@@ -195,11 +183,7 @@ final class LaunchTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
 
         func openMenu(_ item: String) {
@@ -273,10 +257,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
         let toolbar = app.otherElements["mainToolbar"]
         XCTAssertTrue(toolbar.exists)
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]; XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         let back = app.buttons["toolbarBack"], more = app.buttons["episodeMore"]
         XCTAssertTrue(more.waitForExistence(timeout: 3))
@@ -301,7 +282,7 @@ final class LaunchTests: XCTestCase {
         bottom.tap(); XCTAssertTrue(app.buttons["sourceMessageOK"].waitForExistence(timeout: 3)); app.buttons["sourceMessageOK"].tap()
         app.terminate(); app.launch()
         let persistent = hasPersistentDrawer(app)
-        XCTAssertTrue(app.buttons[persistent ? "drawer-HomeFragment" : "openDrawer"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons[persistent ? "drawer-HomeFragment" : "openDrawer"].waitUntilExists(timeout: 10))
         XCTAssertTrue(mini.waitForExistence(timeout: 10)); mini.tap()
         app.buttons["miniPlayerOpen"].tap()
         let position = app.staticTexts["playerPosition"]
@@ -329,10 +310,7 @@ final class LaunchTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback", "-test-restricted-streaming"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]; XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         let action = app.buttons["episode-action-2"]
         XCTAssertTrue(action.waitForExistence(timeout: 5)); XCTAssertEqual(action.label, "Download")
         app.buttons["navigationMore"].tap(); app.buttons["Settings"].tap(); app.buttons["prefScreenInterface"].tap()
@@ -362,7 +340,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForExistence(timeout: 10))
         app.buttons["miniPlayerOpen"].tap()
         let position = app.staticTexts["playerPosition"]
-        XCTAssertTrue(position.waitForExistence(timeout: 3))
+        XCTAssertTrue(position.waitUntilExists(timeout: 3))
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", "00:00:00"), object: position)], timeout: 10), .completed)
         XCTAssertEqual(app.buttons["playerPlay"].label, "Pause"); app.buttons["playerPlay"].tap()
         let savedPosition = position.label
@@ -476,15 +454,12 @@ final class LaunchTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]; XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         let action = app.buttons["episode-action-1"]
         XCTAssertTrue(action.waitForExistence(timeout: 5)); action.tap()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Play"), object: action)], timeout: 25), .completed)
         action.tap()
-        XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["miniPlayerOpen"].waitUntilExists(timeout: 10))
         let pause = app.buttons["miniPlayerPlay"]
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Pause"), object: pause)], timeout: 10), .completed)
         pause.tap(); app.buttons["miniPlayerOpen"].tap()
@@ -524,7 +499,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertEqual(app.buttons["speedPreset-1"].label, "1.25")
         XCTAssertEqual(app.buttons["speedPreset-2"].label, "1.50")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
-        XCTAssertTrue(add.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(add.waitUntilGone(timeout: 3))
     }
 
     @MainActor
@@ -538,10 +513,7 @@ final class LaunchTests: XCTestCase {
         let information = app.staticTexts["queueInformation"]
         XCTAssertTrue(information.waitForExistence(timeout: 3))
         XCTAssertEqual(information.label, "0 episodes • 0\u{00a0}minutes left")
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]; XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         for id in 1...2 {
             if id > 1 { app.navigation("Subscriptions").tap(); app.listeningLabSubscription.tap() }
             XCTAssertTrue(app.buttons["episode-\(id)"].waitForExistence(timeout: 3))
@@ -604,7 +576,7 @@ final class LaunchTests: XCTestCase {
         app.buttons["episodeMore"].tap()
         app.buttons["removeFromQueue"].tap()
         app.navigation("Queue").tap()
-        XCTAssertTrue(app.staticTexts["No queued episodes"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["No queued episodes"].waitUntilExists(timeout: 3))
         XCTAssertTrue(app.navigation("Subscriptions").waitForExistence(timeout: 10))
         app.navigation("Subscriptions").tap()
         app.listeningLabSubscription.tap()
@@ -643,7 +615,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertEqual(app.buttons["episode-action-1"].label, "Pause")
         app.buttons["miniPlayerOpen"].tap()
         let playerPosition = app.staticTexts["playerPosition"]
-        XCTAssertTrue(playerPosition.waitForExistence(timeout: 3))
+        XCTAssertTrue(playerPosition.waitUntilExists(timeout: 3))
         let advanced = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", "00:00:00"), object: playerPosition)
         XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 10), .completed)
         app.buttons["playerPlay"].tap()
@@ -700,7 +672,7 @@ final class LaunchTests: XCTestCase {
         window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0,
             thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)),
             withVelocity: .fast, thenHoldForDuration: 0)
-        XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.webViews.firstMatch.waitUntilExists(timeout: 3))
         let notesShown = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: app.webViews.firstMatch)
         XCTAssertEqual(XCTWaiter.wait(for: [notesShown], timeout: 3), .completed, "an upward drag on the cover shows the notes")
         app.buttons["playerCollapse"].tapWhenSettled()
@@ -762,7 +734,7 @@ final class LaunchTests: XCTestCase {
         // Bottom navigation stays off after relaunch: phones open the drawer from the toolbar, tablets keep
         // Android's permanent drawer beside the content (no toolbar drawer button there).
         let persistent = hasPersistentDrawer(app)
-        XCTAssertTrue(app.buttons[persistent ? "drawer-HomeFragment" : "openDrawer"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons[persistent ? "drawer-HomeFragment" : "openDrawer"].waitUntilExists(timeout: 10))
         XCTAssertFalse(app.buttons["navigationMore"].exists)
         XCTAssertTrue(app.buttons["miniPlayerOpen"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.buttons["miniPlayerPlay"].label, "Play")
@@ -771,7 +743,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(app.buttons["drawer-feed-1"].exists)
         waitForOpenDrawer(app)
         app.buttons["drawer-QueueFragment"].tap()
-        XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["episode-1"].waitUntilExists(timeout: 3))
         XCTAssertEqual(app.buttons["miniPlayerPlay"].label, "Play")
     }
     /// Tablets (shortest side at least 720 pt) keep Android's permanent drawer beside the content;
@@ -824,7 +796,7 @@ final class LaunchTests: XCTestCase {
             XCTAssertEqual(bottom.value as? String, "Off")
             bottom.tap(); XCTAssertEqual(bottom.value as? String, "On")
             app.buttons["Back"].tap(); app.buttons["Back"].tap()
-            XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 3))
+            XCTAssertTrue(app.buttons["navigationMore"].waitUntilExists(timeout: 3))
             XCTAssertFalse(queue.exists)
             return
         }
@@ -856,7 +828,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(queue.waitForExistence(timeout: 3))
         XCTAssertTrue(queue.isSelected)
         app.closeDrawerByScrim()
-        XCTAssertTrue(menu.waitForExistence(timeout: 3))
+        XCTAssertTrue(menu.waitUntilExists(timeout: 3))
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
         let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.frame.width > app.frame.height }, object: nil)
@@ -893,7 +865,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 3))
         XCTAssertFalse(menu.exists)
         app.terminate(); app.launch()
-        XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["navigationMore"].waitUntilExists(timeout: 10))
         XCTAssertFalse(menu.exists)
     }
 
@@ -945,7 +917,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(app.buttons["Home"].waitForExistence(timeout: 3))
         XCTAssertLessThan(app.buttons["Home"].frame.minX, app.navigation("Queue").frame.minX)
         app.terminate(); app.launch()
-        XCTAssertTrue(app.staticTexts["No queued episodes"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["No queued episodes"].waitUntilExists(timeout: 10))
         XCTAssertTrue(app.buttons["Home"].exists)
     }
 
@@ -994,7 +966,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(actions.frame.contains(reset.frame))
         XCTAssertTrue(reset.isHittable)
         reset.tap()
-        XCTAssertTrue(app.staticTexts["customizeTitle"].waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["customizeTitle"].waitUntilGone(timeout: 3))
         XCTAssertTrue(app.staticTexts["welcomeTitle"].exists)
     }
 
@@ -1036,10 +1008,7 @@ final class LaunchTests: XCTestCase {
         app.buttons["Back"].tap(); app.buttons["Back"].tap()
         app.terminate(); app.launch()
         XCTAssertTrue(app.staticTexts["No queued episodes"].waitForExistence(timeout: 10)) // Cold Queue launch recorded root.
-        app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
-        let address = app.textFields["rssAddress"]; XCTAssertTrue(address.waitForExistence(timeout: 3))
-        address.tap(); address.typeTextSettled("http://127.0.0.1:18765/feed.xml"); app.buttons["Confirm"].tapWhenSettled()
-        XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 35)); app.buttons["subscribeFeed"].tap()
+        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 10))
         app.navigation("Subscriptions").tap(); app.listeningLabSubscription.tap()
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 3))

@@ -1,8 +1,8 @@
-"""R, the thin wire client (PROTOCOL §16, rows 25 and 35): an installation that declares no queue capability and
-sends no queue bundles. It only listens: it reads the account's records (an attach snapshot, then pulls) to name an
-episode, and pushes listening facts (`session.start`, `session.checkpoint`, `session.end`) as a phone records them,
-so the server resolves the queue add on start and the removal on completion. It is evidence of server behaviour
-with real receiving clients (P and W), never of a client lacking the queue; none ships.
+"""R, the thin wire client (PROTOCOL §16, row 25): an installation that declares no queue capability and sends no
+queue bundles. It only listens: it reads the account's records (an attach snapshot, then pulls) to name an episode,
+and pushes listening facts (`session.start`, `session.checkpoint`, `session.end`) as a phone records them. Its start,
+without a bundle, leaves the queue as it was (PROTOCOL §7.6), and its completion of a queued episode removes it. It is
+evidence of server behaviour with real receiving clients (P and W), never of a client lacking the queue; none ships.
 
 It talks to the server through the proxy, like every client. Tokens are kept in memory and never logged.
 """
@@ -225,7 +225,7 @@ class WireClient:
             return results
 
     def play(self, episode: str, position_ms: int = 0) -> dict:
-        """Starts listening: `session.start`. The server resolves the queue add for a client without the queue."""
+        """Starts listening: `session.start`, without a queue bundle, so the queue stays as it was."""
         with self.lock:
             ref, target = self.reference(episode)
             session, baseline = str(uuid.uuid4()), str(uuid.uuid4())
@@ -246,7 +246,7 @@ class WireClient:
             return {"session": session, "results": self.push()}
 
     def end(self, session: str, position_ms: int, completed: bool) -> dict:
-        """Ends listening: completion removes the episode from the queue, as the server resolves it."""
+        """Ends listening: completion removes a queued episode from the queue."""
         with self.lock:
             state = self.sessions.pop(session)
             ref, target = self.reference(state["episode"])

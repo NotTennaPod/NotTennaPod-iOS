@@ -42,8 +42,8 @@ import XCTest
         XCTAssertTrue(confirm.waitForExistence(timeout: 20), app.debugDescription)
         app.openLocalFilesRoot()
         let name = app.textFields["DOCPicker.filenameTextField"]
-        // The Duo Simulator's Save picker can open with its "Save as" bar hidden; it appears once the file
-        // list is pulled down, as a person would do. Elsewhere it shows at once.
+        // The Save picker can open with its "Save as" bar hidden (the iOS 27.2 iPhone Simulator, the Duo); it
+        // appears once the file list is pulled down, as a person would do.
         for _ in 0..<3 where !name.waitForExistence(timeout: 5) && app.collectionViews["File View"].exists {
             app.collectionViews["File View"].swipeDown(velocity: .slow)
         }
@@ -58,14 +58,14 @@ import XCTest
         try checkSavedBackup(suggested: suggested)
         share.tap()
         let sheet = app.otherElements["ActivityListView"]
-        XCTAssertTrue(sheet.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(sheet.waitUntilExists(timeout: 10), app.debugDescription)
         XCTAssertTrue(sheet.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "NotTennaPodBackup-")).firstMatch.waitForExistence(timeout: 5))
         let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Cancel"])).firstMatch
         let region = app.otherElements["PopoverDismissRegion"]
         if close.exists && close.isHittable { close.tap() }
         else if region.exists { region.tap() }
         else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.12)).tap() }
-        XCTAssertTrue(sheet.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(sheet.waitUntilGone(timeout: 10))
         XCTAssertTrue(app.buttons["databaseExport"].waitForExistence(timeout: 10), "Share cancellation returns to Backup & restore")
         // Export only reads: after relaunch the library still shows the fixture's listening totals.
         app.terminate(); app.launch()

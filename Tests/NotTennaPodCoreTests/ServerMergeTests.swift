@@ -207,6 +207,7 @@ import Testing
             if removal == "hidden" {
                 let first = old.feed.episodes[0].media?.url
                 old.feed.episodes[old.feed.episodes.count - 1].media?.url = first
+                old.recatalog()
             }
             let source = try await Self.registered(fixture, old)
             let target = try await Self.registered(fixture, Fixture.fetched("https://example.test/new.xml", title: "Show", guidPrefix: "new-"))

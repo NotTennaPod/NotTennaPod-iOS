@@ -149,12 +149,10 @@ extension FeedLibraryStore {
     // MARK: - Reading
 
     func serverTransition() throws -> ServerInstallationTransition? {
-        guard serverContext != nil else { return nil }
         return try Self.transition(database)
     }
 
     func serverRecovery() throws -> ServerRecoveryRecord? {
-        guard serverContext != nil else { return nil }
         return try Self.recovery(database)
     }
 
@@ -189,7 +187,6 @@ extension FeedLibraryStore {
     @discardableResult
     func planServerTransition(_ reason: ServerInstallationTransition.Reason, nonce: String,
                               recovery cause: ServerRecoveryRecord.Cause? = nil, now: Date = Date()) throws -> ServerInstallationTransition {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         let time = try milliseconds(now)
         return try database.transaction {
             let state = try serverExchangeState()
@@ -242,7 +239,6 @@ extension FeedLibraryStore {
     /// after this commit does any request use `T'`'s token. Nil without a plan.
     @discardableResult
     func commitServerTransition() throws -> ServerTransitionCommit? {
-        guard serverContext != nil else { throw ServerRecordingError.notAServerLibrary }
         let result = try database.transaction { () throws -> ServerTransitionCommit? in
             guard let plan = try Self.transition(database) else { return nil }
             let moved = try Self.moveOutbox(database, onto: plan.installID)
@@ -250,7 +246,6 @@ extension FeedLibraryStore {
             return ServerTransitionCommit(predecessor: plan.predecessor, successor: plan.installID, reason: plan.reason,
                                           renumbered: moved.renumbered, retained: moved.retained)
         }
-        serverContext = try Self.loadServerContext(database)
         return result
     }
 
@@ -287,9 +282,9 @@ extension FeedLibraryStore {
         var fact: ContractJSON
         var receipt: ContractJSON?
         var secretIDs: [String]
-        /// Quarantined (`quarantineUnrestoredFacts`): never sent or uploaded again.
+        /// Quarantined (`ServerBlockingSteps.quarantine`): never sent or uploaded again.
         var unrestored = false
-        /// Parked (`parkWaitingFacts`): an unsent fact waiting for what it names to be restored, sent once it is.
+        /// Parked (`ServerBlockingSteps.park`): an unsent fact waiting for what it names to be restored, sent once it is.
         var parked = false
         var type: String { fact["type"]?.stringValue ?? "" }
         /// The receipt's position `(epoch, seq, index)`, when it is a receipt (an `op_id_conflict` stand-in is not).
@@ -300,7 +295,6 @@ extension FeedLibraryStore {
     }
 
     func serverRetainedEntries() throws -> [ServerRetainedEntry] {
-        guard serverContext != nil else { return [] }
         return try database.rows("SELECT op_id, transport, slot, fact, receipt, secret_ids, lineage FROM ntp_retained ORDER BY transport, slot").compactMap { row in
             guard let op = row[0].text, let transport = row[1].text, let slot = row[2].integer, let fact = row[3].data else { return nil }
             var secrets: [String] = []
@@ -316,7 +310,7 @@ extension FeedLibraryStore {
     /// projected again from the base, in one unit. Rows in `deleting` leave `ntp_retained`; the others stay as
     /// evidence (an entry the server refused in recovery, PROTOCOL §6.11: kept permanently).
     func retireServerRetained(_ opIDs: [String], deleting: Set<String>, history: ServerHistoryOracle?, now: Int64) throws -> ServerUnitResult {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+        let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         let clock = ContinuousClock(), started = clock.now
         var result = try write(.remote, durable: true) {

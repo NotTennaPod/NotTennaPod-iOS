@@ -38,12 +38,16 @@ extension FeedLibraryStore {
         for id in added {
             var member = owed
             member.place = try owedPlace(of: id, capture.queueInsertions, context: context)
+            // An earlier add of the episode refused or kept before it left the queue is not this action: the new one replaces
+            // it (its record goes with its row) and is tried.
+            try database.execute("DELETE FROM ntp_owed WHERE intent = 'queue.add' AND subject = ? AND \(ServerRefusedWorkSchema.refusedAdd("ntp_owed"))",
+                                 [.text(Self.owedSubject(id))])
             try database.execute("INSERT OR IGNORE INTO ntp_owed(intent, subject, record, created_at) VALUES ('queue.add', ?, ?, ?)",
                                  [.text(Self.owedSubject(id)), .blob(Data(try member.json.canonicalBytes())), .integer(now)])
         }
         do {
             try database.savepoint("ntp_owed") {
-                let writer = ServerOutboxWriter(database: database, context: context, failAfter: nil, factBound: factBoundOverride)
+                let writer = outboxWriter(context, injectsFailure: false)
                 let s = RecordingSession(intent: .playLoad, capture: capture, writer: writer, clientTime: owed.clientTime, now: now)
                 s.queueAfter = queue
                 try syncQueueKeys(s)
@@ -66,7 +70,7 @@ extension FeedLibraryStore {
         let offset = insertion.members.firstIndex(of: id) ?? 0
         let preceding = insertion.before.prefix(min(insertion.index, insertion.before.count)) + insertion.members.prefix(offset)
         let s = RecordingSession(intent: .playLoad, capture: ChangeCapture(clientTime: Date()),
-                                 writer: ServerOutboxWriter(database: database, context: context, failAfter: nil, factBound: factBoundOverride), clientTime: 0, now: 0)
+                                 writer: outboxWriter(context, injectsFailure: false), clientTime: 0, now: 0)
         var anchors: [Int64] = []
         for candidate in preceding.reversed() {
             guard try !isDeviceOnly(candidate, s), let feed = try feedOf(candidate, s) else { continue }
@@ -80,18 +84,18 @@ extension FeedLibraryStore {
     /// load could not, else records up to `owedReplayStepMembers` owed members, adds first: each owed add as its
     /// `queue.add {members, place}` with its current key; an owed placement is only a local key, so it is let go.
     /// A failure rolls the step back and keeps what is owed; the write in progress records as usual. Returns whether
-    /// more is owed after a step that succeeded.
-    func replayOwedStep(_ context: ServerLibraryContext) throws -> Bool {
-        owedStepAdds = 0
-        guard try owedCount() > 0 else { return false }
-        let writer = ServerOutboxWriter(database: database, context: context, failAfter: recorderFailureInjection, factBound: factBoundOverride)
+    /// more is owed after a step that succeeded, and the owed queue additions it recorded.
+    func replayOwedStep(_ context: ServerLibraryContext) throws -> (more: Bool, adds: Int) {
+        // A refused or kept add whose episode left the queue owes nothing either, so the cleanup runs whenever anything is
+        // owed, refused or kept.
+        guard try database.scalar("SELECT count(*) FROM ntp_owed") > 0 else { return (false, 0) }
+        let writer = outboxWriter(context)
         var deferred = false, replayedAdds = 0
         do {
             try database.savepoint("ntp_owed") {
-                // What the person removed from the queue since owes nothing.
-                try writer.execute("DELETE FROM ntp_owed WHERE intent IN ('queue.add', 'queue.place', 'queue.add.refused', 'queue.add.kept') AND NOT EXISTS (SELECT 1 FROM queue WHERE queue.episode_id = CAST(substr(ntp_owed.subject, 9) AS INTEGER))")
-                // A refused add whose episode left the queue needs nothing more.
-                try writer.execute("DELETE FROM ntp_attention WHERE kind = 'queue_add_refused' AND substr(id, 11) NOT IN (SELECT subject FROM ntp_owed WHERE intent = 'queue.add.refused')")
+                // What the person removed from the queue since owes nothing (a refused or kept add's record goes with it).
+                try writer.execute("DELETE FROM ntp_owed WHERE intent IN ('queue.add', 'queue.place') AND NOT EXISTS (SELECT 1 FROM queue WHERE queue.episode_id = CAST(substr(ntp_owed.subject, 9) AS INTEGER))")
+                guard try owedCount() > 0 else { return }
                 if try owedSettlement() {
                     // Bounded: a short queue is settled here, a long one by `replayOwedFacts()`; until then nothing owed
                     // is recorded with a key that does not hold yet.
@@ -102,7 +106,8 @@ extension FeedLibraryStore {
                     }
                     return
                 }
-                let rows = try database.rows("SELECT o.intent, q.episode_id, o.record FROM ntp_owed o JOIN queue q ON q.episode_id = CAST(substr(o.subject, 9) AS INTEGER) WHERE o.intent IN ('queue.add', 'queue.place') ORDER BY o.intent = 'queue.place', q.position LIMIT ?",
+                // A refused or kept add is never replayed (PROTOCOL §6.13); its episode's placement is shown as any.
+                let rows = try database.rows("SELECT o.intent, q.episode_id, o.record FROM ntp_owed o JOIN queue q ON q.episode_id = CAST(substr(o.subject, 9) AS INTEGER) WHERE (o.intent = 'queue.place' OR (o.intent = 'queue.add' AND NOT \(ServerRefusedWorkSchema.refusedAdd("o")))) ORDER BY o.intent = 'queue.place', q.position LIMIT ?",
                                              [.integer(Int64(Self.owedReplayStepMembers))])
                 var added: [(id: Int64, owed: OwedQueueAdd?)] = [], placed: [(id: Int64, op: String?)] = []
                 for row in rows {
@@ -136,13 +141,7 @@ extension FeedLibraryStore {
                         // Larger than the server accepts (PROTOCOL §6.13): not sent, and not tried again until an explicit retry (the
                         // bound is checked before anything of it is written); the episode stays in this device's queue, Needs
                         // attention names it, and the other owed adds go on.
-                        let subject = Self.owedSubject(id)
-                        try writer.execute("UPDATE ntp_owed SET intent = 'queue.add.refused' WHERE intent = 'queue.add' AND subject = ?", [.text(subject)])
-                        var record: ContractObject = ["episode": .integer(id)]
-                        if let title = try loadEpisode(id)?.details.title { record["title"] = .string(title) }
-                        try writer.execute("INSERT INTO ntp_attention(id, kind, record, created_at) VALUES (?, 'queue_add_refused', ?, ?) ON CONFLICT(id) DO NOTHING",
-                                           [.text(Self.refusedAddAttention(subject)), .blob(try ContractJSON.object(record).canonicalData()), .integer(s.now)])
-                        noteServerDiagnostic("too_large", "\(ServerLogValue.type(type)) \(bytes) bytes: kept in this device's queue")
+                        try noteRefused(.queueAdd, subject: Self.owedSubject(id), episode: id, type: type, bytes: bytes, createdAt: s.now)
                     }
                 }
                 if let recorded {
@@ -157,19 +156,24 @@ extension FeedLibraryStore {
                         try showOwedPlacement(s, id, with: op)
                     }
                 }
+                // What was recorded or shown: each member's placement, and its add unless it was refused (it stays owed).
                 for id in members {
-                    try writer.execute("DELETE FROM ntp_owed WHERE intent IN ('queue.add', 'queue.place') AND subject = ?", [.text(Self.owedSubject(id))])
+                    try writer.execute("DELETE FROM ntp_owed WHERE subject = ? AND (intent = 'queue.place' OR (intent = 'queue.add' AND NOT \(ServerRefusedWorkSchema.refusedAdd("ntp_owed"))))",
+                                       [.text(Self.owedSubject(id))])
                 }
                 replayedAdds = added.count
             }
         } catch {
             // Kept for a later write or replay (failure injection in tests); nothing spins on it.
+#if NTP_TEST_SEAMS
             owedTransactionWrites = writer.writes
-            return false
+#endif
+            return (false, 0)
         }
+#if NTP_TEST_SEAMS
         owedTransactionWrites = writer.writes
-        owedStepAdds = replayedAdds
-        return try !deferred && owedCount() > 0
+#endif
+        return (try !deferred && owedCount() > 0, replayedAdds)
     }
 
     /// The sync log's line for owed queue additions recorded late, noted after their transaction committed (PROTOCOL §15.5).
@@ -183,14 +187,16 @@ extension FeedLibraryStore {
         noteServerDiagnostic("owed", "listening saved while recording failed is recorded now")
     }
 
-    /// One transaction of `replayOwedFacts()`, counted (and traced for tests).
+    /// One transaction of `replayOwedFacts()` (counted and traced in test builds).
     private func replayTransaction<T>(settlement: Bool, _ body: () throws -> T) throws -> T {
+#if NTP_TEST_SEAMS
         let start = ContinuousClock.now
         owedTransactionWrites = 0
         defer {
             owedReplayTransactions.withLock { $0 += 1 }
             owedReplayTrace?.append(OwedReplayTransaction(duration: start.duration(to: .now), writes: owedTransactionWrites, settlement: settlement))
         }
+#endif
         return try syncTransactions(ServerTransactionKind.bookkeeping) { try database.transaction(durable: false, body) }
     }
 
@@ -198,11 +204,13 @@ extension FeedLibraryStore {
     /// never waits for more than one step. Called when a server library opens (launch) and by the
     /// exchange before it pushes; otherwise each eligible write takes one step before its own action.
     public func replayOwedFacts() async throws {
+        // A standalone library owes nothing.
+        guard isServerLibrary else { return }
         // The restart export and owed playback facts first (PROTOCOL §8.2), in one short playback write.
         try flushServerPlayback()
-        guard let context = serverContext, try owedCount() > 0 else { return }
+        guard try owedCount() > 0 else { return }
         if try owedSettlement() {
-            guard try await settleOwedQueue(context) else { return }
+            guard try await settleOwedQueue() else { return }
             await Task.yield()
         }
         // Every step records something, so this ends; the bound only guards against a step that would not.
@@ -213,9 +221,10 @@ extension FeedLibraryStore {
         // A step's facts become durable with the exchange's barrier before they are sent; a lost step loses its
         // owed rows' deletion with it, so it is replayed again.
         while steps > 0 {
-            let more = try replayTransaction(settlement: false, { try replayOwedStep(context) })
-            replayed += owedStepAdds
-            guard more else { break }
+            // Each step's transaction reads the library's identity itself: a suspension may come between two steps.
+            let step = try replayTransaction(settlement: false, { try replayOwedStep(serverLibraryContext()) })
+            replayed += step.adds
+            guard step.more else { break }
             steps -= 1
             await Task.yield()
         }
@@ -224,15 +233,18 @@ extension FeedLibraryStore {
     /// Settles a queue a play load left unsettled: a short read, the plan made off the store (the queue's
     /// whole key assignment), then one short transaction that applies it only if the queue and its keys are still
     /// what was read. A change in between plans again. Returns whether the queue is settled.
-    func settleOwedQueue(_ context: ServerLibraryContext) async throws -> Bool {
+    func settleOwedQueue() async throws -> Bool {
         for _ in 0..<3 {
             let snapshot = try database.transaction(write: false) { try owedSettlementSnapshot() }
             let plan = try await Task.detached(priority: .utility) { try Self.planOwedSettlement(snapshot) }.value
-            let writer = ServerOutboxWriter(database: database, context: context, failAfter: recorderFailureInjection, factBound: factBoundOverride)
             do {
                 let applied = try replayTransaction(settlement: true) {
+                    // Read after the planning's suspension, in the transaction that applies the plan.
+                    let writer = outboxWriter(try serverLibraryContext())
                     let applied = try database.savepoint("ntp_owed") { try applyOwedSettlement(plan, snapshot: snapshot, writer: writer) }
+#if NTP_TEST_SEAMS
                     owedTransactionWrites = writer.writes
+#endif
                     return applied
                 }
                 if applied { return true }
@@ -288,8 +300,9 @@ extension FeedLibraryStore {
 
     static func owedSubject(_ episodeID: Int64) -> String { "episode:\(episodeID)" }
 
+    /// What the replay still has to record or settle: refused and kept adds are not.
     private func owedCount() throws -> Int64 {
-        try database.scalar("SELECT count(*) FROM ntp_owed WHERE intent IN ('queue.add', 'queue.place', 'queue.settle')")
+        try database.scalar("SELECT count(*) FROM ntp_owed WHERE intent IN ('queue.place', 'queue.settle') OR (intent = 'queue.add' AND NOT \(ServerRefusedWorkSchema.refusedAdd("ntp_owed")))")
     }
 
     /// Owes a placement for every queue member except `except` whose key the session changed, or every member with
@@ -344,7 +357,7 @@ extension FeedLibraryStore {
         for (feed, members) in feeds where try storedHeader(feed)?.source.isLocalFeedSource == true { deviceOnly.formUnion(members) }
         var added = Set<Int64>(), keepSorted = false
         var clientTime: Int64?
-        for row in try database.rows("SELECT intent, subject, record FROM ntp_owed WHERE intent IN ('queue.add', 'queue.settle')") {
+        for row in try database.rows("SELECT intent, subject, record FROM ntp_owed WHERE intent = 'queue.settle' OR (intent = 'queue.add' AND NOT \(ServerRefusedWorkSchema.refusedAdd("ntp_owed")))") {
             guard let intent = row[0].text, let subject = row[1].text else { continue }
             if intent == "queue.add", let id = Int64(subject.dropFirst("episode:".count)) { added.insert(id) }
             guard let data = row[2].data else { continue }
@@ -418,12 +431,14 @@ extension FeedLibraryStore {
     }
 }
 
+#if NTP_TEST_SEAMS
 /// One transaction of the owed-fact replay, for tests: its time on the store and the recorder's writes in it.
 struct OwedReplayTransaction: Sendable {
     var duration: Duration
     var writes: Int
     var settlement: Bool
 }
+#endif
 
 /// What an owed play-load queue add keeps for its replay: the action's time, the queue policy it was
 /// made under (the Keep sorted order it re-sorted the queue by, or nil when it did not), and the place

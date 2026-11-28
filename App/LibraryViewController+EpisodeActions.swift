@@ -127,7 +127,7 @@ extension LibraryViewController {
 
     /// The task ends when the action is over, after the person answered a local folder's delete warning.
     @discardableResult
-    func performEpisodeListAction(_ action: EpisodeListAction, ids: [Int64], confirmedLocalDelete: Bool = false, selection: Bool = false, resetPosition: Bool = true, captured: CapturedAction? = nil, guardedSwipe: Bool = false) -> Task<Void, Never>? {
+    func performEpisodeListAction(_ action: EpisodeListAction, ids: [Int64], confirmedLocalDelete: Bool = false, selection: Bool = false, captured: CapturedAction? = nil, guardedSwipe: Bool = false) -> Task<Void, Never>? {
         guard let library, let downloads, let playback else { return nil }
         let capturedItem = captured?.model.snapshot()
         return Task { [self] in
@@ -167,14 +167,11 @@ extension LibraryViewController {
                 let executor = EpisodeListActionExecutor(store: library,
                     download: { try await downloads.requestBatch(episodeID: $0) },
                     delete: { [self] id in
+                        // A swipe deletes only the media captured with it: one it could not capture (no file identity
+                        // then) is refused, never looked up again by ID. Any other delete resolves the episode's media now.
                         if guardedSwipe {
                             guard let target = captured?.deletionTarget else { throw FeedLibraryError.invalidMutation }
-                            switch target.media {
-                            case .local:
-                                guard let localFolders else { throw FeedLibraryError.invalidMutation }
-                                _ = try await localFolders.deleteMedia(target: target, playback: playback, removeFromQueue: downloads.deletionRemovesFromQueue)
-                            case .remote: _ = try await downloads.deleteDownloadedMedia(target: target, playback: playback)
-                            }
+                            _ = try await CapturedMediaDeletion(downloads: downloads, playback: playback, localFolders: localFolders).delete(target)
                             return
                         }
                         let feedID = try await library.feedID(forEpisode: id)
@@ -186,7 +183,10 @@ extension LibraryViewController {
                         } else { try await downloads.cancel(episodeID: id) }
                     }, reset: { try await playback.resetPlaybackPosition(episodeID: $0) })
                 if captured != nil { try await beforeEpisodeActionCommit?() }
-                let count = try await executor.perform(action, items: items, resetPosition: resetPosition, selection: selection)
+                // A selection's marks delete nothing afterwards (`EpisodeMultiSelectActionHandler` calls
+                // `DBWriter.markItemsPlayed` alone); a single episode's Remove from inbox deletes the media captured with
+                // the action, after the mark, if the settings then say so.
+                let count = try await executor.perform(action, items: items, selection: selection)
                 // The write's receipt, read as it returns: what fences this result later.
                 let receipt = library.changes.emitted
                 actionMutationRevision &+= 1
@@ -194,10 +194,6 @@ extension LibraryViewController {
                     reconcileCommittedAction(captured, delta: .init(playState: .unplayed), receipt: receipt)
                     scheduleMediaDeletionAfterMark(captured)
                 } else {
-                    if (!selection && action == .removeInbox)
-                        || (!resetPosition && (action == .markPlayed || action == .markUnplayed)) {
-                        for item in items { scheduleMediaDeletionAfterMark(item) }
-                    }
                     await reloadLibrary()?.value
                 }
                 if selection && count != 1, let key = action.messageKey { showEpisodeActionMessage(String.localizedStringWithFormat(Appearance.text(key), count)) }
@@ -206,31 +202,15 @@ extension LibraryViewController {
     }
 
     private func scheduleMediaDeletionAfterMark(_ captured: CapturedAction) {
-        guard let downloads, let playback else { return }
-        let localFolders = self.localFolders
-        lastEpisodeActionDeletion = downloads.deleteAfterMark(model: captured.model,
-            target: captured.deletionTarget, wait: episodeActionDeletionWait) { target in
-            switch target.media {
-            case .local:
-                guard let localFolders else { throw FeedLibraryError.invalidMutation }
-                return try await localFolders.deleteMedia(target: target, playback: playback,
-                    removeFromQueue: downloads.deletionRemovesFromQueue)
-            case .remote:
-                return try await downloads.deleteDownloadedMedia(target: target, playback: playback)
-            }
-        }
+        lastEpisodeActionDeletion = scheduleMediaDeletionAfterMark(model: captured.model, target: captured.deletionTarget)
     }
 
-    private func scheduleMediaDeletionAfterMark(_ item: EpisodeListItem) {
-        guard let downloads, let playback else { return }
-        let localFolders = self.localFolders
-        downloads.deleteAfterMark(item) { id, local in
-            if local {
-                guard let localFolders else { throw FeedLibraryError.invalidMutation }
-                try await localFolders.deleteMedia(episodeID: id, playback: playback,
-                    removeFromQueue: downloads.deletionRemovesFromQueue)
-            } else { try await downloads.deleteDownloadedMedia(episodeID: id, playback: playback) }
-        }
+    /// Deletes the media captured with the action after the mark, if the settings then say so (Android's markReadWithUndo).
+    @discardableResult
+    private func scheduleMediaDeletionAfterMark(model: EpisodeActionModel, target: EpisodeMediaDeletionTarget?) -> Task<Void, Never>? {
+        guard let downloads, let playback else { return nil }
+        let deletion = CapturedMediaDeletion(downloads: downloads, playback: playback, localFolders: localFolders)
+        return downloads.deleteAfterMark(model: model, target: target, wait: episodeActionDeletionWait, delete: deletion.delete)
     }
 
     func showEpisodeActionMessage(_ message: String) {
@@ -390,10 +370,12 @@ extension LibraryViewController {
                             guard let playback, playback.episode?.id == episode.id else { return }
                             try await playback.skip()
                         case .removeFromInbox:
+                            // The media the deletion after the mark may remove, captured with the action.
+                            let target = try await library.mediaDeletionTarget(episodeID: episode.id)
                             try await library.removeEpisodeFromInbox(episodeID: episode.id)
-                            scheduleMediaDeletionAfterMark(.init(episode: episode,
+                            lastEpisodeActionDeletion = scheduleMediaDeletionAfterMark(model: EpisodeActionModel(item: .init(episode: episode,
                                 local: feed.source.isLocalFeedSource,
-                                subscription: feed.subscriptionState))
+                                subscription: feed.subscriptionState)), target: target)
                         case .removeFromQueue: _ = try await library.removeFromQueue([episode.id])
                         case .addToQueue: _ = try await library.enqueueUsingSettings([episode.id])
                         case .addFavorite, .removeFavorite:
@@ -446,4 +428,23 @@ extension LibraryViewController {
     init(_ answered: CheckedContinuation<Void, Never>) { self.answered = answered }
     func resume() { answered?.resume(); answered = nil }
     isolated deinit { answered?.resume() }
+}
+
+/// Deletes the media an action captured (`EpisodeMediaDeletionTarget`): a local folder's file through the folder's
+/// owner, a download through the download owner. It holds only those owners, never a screen, so a cleanup scheduled by a
+/// screen still runs after the screen is gone.
+@MainActor struct CapturedMediaDeletion {
+    let downloads: DownloadCoordinator
+    let playback: PlaybackCoordinator
+    let localFolders: LocalFolderCoordinator?
+
+    func delete(_ target: EpisodeMediaDeletionTarget) async throws -> EpisodeMediaDeletionOutcome {
+        switch target.media {
+        case .local:
+            guard let localFolders else { throw FeedLibraryError.invalidMutation }
+            return try await localFolders.deleteMedia(target: target, playback: playback, removeFromQueue: downloads.deletionRemovesFromQueue)
+        case .remote:
+            return try await downloads.deleteDownloadedMedia(target: target, playback: playback)
+        }
+    }
 }

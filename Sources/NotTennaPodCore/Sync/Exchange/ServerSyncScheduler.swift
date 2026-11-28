@@ -152,6 +152,23 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
 /// A pause (sign in again, recovery, a new lineage) stops every trigger until `resume()`; pauses that let pulls
 /// continue (a server that needs updating, a transport conflict) keep pulling. One exchange runs at a time; triggers
 /// arriving meanwhile run one more afterwards. Screens are told of library changes at most once a second.
+/// The scheduler's time: the deadlines it keeps and the waits it sleeps (PROTOCOL §6.4). The app's is the continuous
+/// clock; a test's moves only when the test moves it, so a deadline is checked on both sides of it. A sleep runs on its
+/// caller's actor, so what a timer does after it wakes runs with the wake.
+public protocol ServerSyncSchedulerClock: Sendable {
+    var now: ContinuousClock.Instant { get }
+    nonisolated(nonsending) func sleep(until deadline: ContinuousClock.Instant) async throws
+}
+
+/// The continuous clock (the app's).
+public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
+    public init() {}
+    public var now: ContinuousClock.Instant { ContinuousClock.now }
+    public nonisolated(nonsending) func sleep(until deadline: ContinuousClock.Instant) async throws {
+        try await Task.sleep(until: deadline, clock: .continuous)
+    }
+}
+
 @MainActor public final class ServerSyncScheduler {
     public struct Timing: Sendable {
         public var debounce: Duration = .seconds(2)
@@ -275,16 +292,18 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
     private var watchers: [Task<Void, Never>] = []
     private var reloadTimer: Task<Void, Never>?
     private var lastReload: ContinuousClock.Instant?
-    private let clock = ContinuousClock()
+    private let clock: any ServerSyncSchedulerClock
 
     /// `outbox`: the store's wake hints after local actions that recorded facts (`serverOutboxChanges()`).
     /// `eligibility`: the engine's, moved on at every foreground and playback transition.
     public init(engine: any ServerExchangeDriving, hints: (any ServerChangeHintSource)?, outbox: (@Sendable () async -> AsyncStream<Void>)?,
                 network: any ServerSyncNetworkGate, timing: Timing = .init(), callbacks: Callbacks = .init(),
-                eligibility: ServerPublicationEligibility? = nil, snapshotsNeedForeground: Bool = false) {
+                eligibility: ServerPublicationEligibility? = nil, snapshotsNeedForeground: Bool = false,
+                clock: any ServerSyncSchedulerClock = ServerSyncContinuousClock()) {
         self.engine = engine; self.hints = hints; self.outbox = outbox; self.network = network
         self.timing = timing; self.callbacks = callbacks; self.eligibility = eligibility
         self.snapshotsNeedForeground = snapshotsNeedForeground
+        self.clock = clock
     }
 
     /// Snapshot downloads only in the foreground or a processing task (the app); tests drive the scheduler without scenes.
@@ -416,8 +435,9 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
             // The retry that was parked is due: it runs with whatever else waited.
             if lastReport?.retryAfter != nil { pending.insert(.retry) }
         } else if let deadline = retryNotBefore, retry == nil {
+            let clock = self.clock
             retry = Task { [weak self] in
-                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                do { try await clock.sleep(until: deadline) } catch { return }
                 guard !Task.isCancelled else { return }
                 self?.retry = nil
                 self?.trigger(.retry)
@@ -449,9 +469,10 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
         guard started else { return }
         if expedited { trigger(.localChange); return }
         debounce?.cancel()
-        let delay = timing.debounce
+        // The deadline is fixed when the timer is armed.
+        let clock = self.clock, deadline = clock.now.advanced(by: timing.debounce)
         debounce = Task { [weak self] in
-            do { try await Task.sleep(for: delay) } catch { return }
+            do { try await clock.sleep(until: deadline) } catch { return }
             guard !Task.isCancelled else { return }
             self?.debounce = nil
             self?.trigger(.localChange)
@@ -681,11 +702,12 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
         } else { pause = nil }
         if let wait = report.retryAfter, pause == nil {
             let delay = Duration.milliseconds(Int(max(0, wait) * 1_000))
-            retryNotBefore = clock.now + delay
+            let clock = self.clock, deadline = clock.now + delay
+            retryNotBefore = deadline
             retry?.cancel(); retry = nil
             if parked { return callbacks.reported(report) }
             retry = Task { [weak self] in
-                do { try await Task.sleep(for: delay) } catch { return }
+                do { try await clock.sleep(until: deadline) } catch { return }
                 guard !Task.isCancelled else { return }
                 self?.retry = nil
                 self?.trigger(.retry)
@@ -696,9 +718,9 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
         if waitingForPause, !playing, !parked {
             // The player paused while this exchange ran: what waited runs shortly (never in a tight loop).
             retry?.cancel()
-            let delay = timing.debounce
+            let clock = self.clock, deadline = clock.now.advanced(by: timing.debounce)
             retry = Task { [weak self] in
-                do { try await Task.sleep(for: delay) } catch { return }
+                do { try await clock.sleep(until: deadline) } catch { return }
                 guard !Task.isCancelled else { return }
                 self?.retry = nil
                 self?.trigger(.playbackPaused)
@@ -708,9 +730,9 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
             // within the background budget). In the foreground it waits for the app to leave it (no retries while
             // someone uses the app).
             retry?.cancel()
-            let delay = timing.debounce
+            let clock = self.clock, deadline = clock.now.advanced(by: timing.debounce)
             retry = Task { [weak self] in
-                do { try await Task.sleep(for: delay) } catch { return }
+                do { try await clock.sleep(until: deadline) } catch { return }
                 guard !Task.isCancelled else { return }
                 self?.retry = nil
                 self?.trigger(.backgrounded)
@@ -792,14 +814,14 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
         guard started, foreground, pause == nil, networkAllowed, !parked, hintTask == nil else { return }
         guard let hints else { startPolling(); return }
         hintGeneration &+= 1
-        let generation = hintGeneration
+        let generation = hintGeneration, clock = self.clock
         hintTask = Task { [weak self] in
             while self?.ownsHints(generation) == true {
                 // A reconnection waits for the backoff, also when the network went and came back meanwhile; polling
                 // covers the wait.
                 if let deadline = self?.reconnectNotBefore, let now = self?.clock.now, now < deadline {
                     self?.startPolling()
-                    do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                    do { try await clock.sleep(until: deadline) } catch { return }
                     guard self?.ownsHints(generation) == true else { return }
                 }
                 // Every (re)connection asks the gate first: no hint stream over a prohibited network. An answer that
@@ -880,12 +902,15 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
 
     private func startPolling() {
         guard started, foreground, poller == nil else { return }
-        let interval = timing.polling
+        let interval = timing.polling, clock = self.clock
+        let first = clock.now.advanced(by: interval)
         poller = Task { [weak self] in
+            var deadline = first
             while !Task.isCancelled {
-                do { try await Task.sleep(for: interval) } catch { return }
+                do { try await clock.sleep(until: deadline) } catch { return }
                 guard !Task.isCancelled else { return }
                 self?.trigger(.poll)
+                deadline = clock.now.advanced(by: interval)
             }
         }
     }
@@ -903,9 +928,9 @@ public struct DownloadNetworkSyncGate: ServerSyncNetworkGate {
         guard reloadTimer == nil else { return }
         let now = clock.now
         if let last = lastReload, last.duration(to: now) < timing.reloadInterval {
-            let wait = timing.reloadInterval - last.duration(to: now)
+            let clock = self.clock, deadline = now.advanced(by: timing.reloadInterval - last.duration(to: now))
             reloadTimer = Task { [weak self] in
-                do { try await Task.sleep(for: wait) } catch { return }
+                do { try await clock.sleep(until: deadline) } catch { return }
                 guard let self, !Task.isCancelled else { return }
                 self.reloadTimer = nil
                 self.deliverChanges()

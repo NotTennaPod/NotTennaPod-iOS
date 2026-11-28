@@ -51,6 +51,12 @@ extension ServerSyncEngine {
             if !deferDelivery { await publishChanges(&report) }
             if result.queueSafeguard != nil { try await drainQueueSafeguards() }
             try archive.dropPendingCommits(through: next.commit.seq, logID: live.logID)
+#if NTP_TEST_SEAMS
+            if let afterUnit {
+                let more = try archive.nextPendingCommit(after: next.commit.seq) != nil
+                await afterUnit(next.commit.seq, more)
+            }
+#endif
         }
     }
 

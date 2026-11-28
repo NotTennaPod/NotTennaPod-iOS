@@ -11,13 +11,10 @@ from pathlib import Path
 
 
 def clock_offsets(events: list[dict]) -> list[str]:
-    """Every clock offset the run used, the server's and each app launch's action clock, one line each, in order."""
+    """Every clock offset the run gave the server, one line each, in order."""
     lines = []
     for event in events:
-        if event.get("source") == "app" and event.get("kind") == "hello" and event.get("clock_offset_ms") is not None:
-            lines.append(f"- event {event['seq']}: app launch (session {event.get('session')}, pid {event.get('pid')}, "
-                         f"library {event.get('library')}) with action clock offset {event['clock_offset_ms']} ms")
-        elif event.get("kind") in ("started", "clock") and ("clock_offset" in event or "offset" in event):
+        if event.get("kind") in ("started", "clock") and ("clock_offset" in event or "offset" in event):
             lines.append(f"- event {event['seq']}: server {event['kind']} with offset "
                          f"{event.get('clock_offset', event.get('offset'))}")
     return lines

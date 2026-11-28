@@ -35,6 +35,10 @@ final class PCMSourceRetry: @unchecked Sendable {
             durationKnown: durationKnown, presentationOwned: !presentations.isEmpty) }
     }
     var currentError: (any Error)? { lock.withLock { committed ?? pending } }
+    /// Media3's `Loader.maybeThrowError` for a reader with nothing left to read, a preparation wait included: the
+    /// current error once the retries pass the minimum, unless a presentation owns the retry (it reports the error
+    /// after playing what it holds).
+    var unownedError: (any Error)? { lock.withLock { presentations.isEmpty ? committed ?? pending : nil } }
     var committedError: (any Error)? { lock.withLock { committed } }
     /// Commit only after buffered presentation drains. Until this point newly
     /// extracted samples may clear the error and continue the same decoder.

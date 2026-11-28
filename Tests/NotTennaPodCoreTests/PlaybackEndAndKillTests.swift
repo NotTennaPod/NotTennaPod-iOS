@@ -90,7 +90,7 @@ struct PlaybackEndAndKillTests {
     }
 
     private func history(_ store: FeedLibraryStore) async throws -> [String] {
-        EpisodeListQueries.history(try await store.snapshot().feeds).compactMap(\.episode.details.title)
+        FullReloadReference.history(try await store.snapshot().feeds).compactMap(\.episode.details.title)
     }
 
     private func settle(_ player: PlaybackCoordinator) async throws {

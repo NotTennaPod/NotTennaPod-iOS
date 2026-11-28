@@ -106,7 +106,7 @@ public final class FeedDeletionCoordinator {
                 try await retirePlayback(deletion.episodeIDs)
                 try await retireDownloads(deletion.downloadJobIDs)
                 let remove = removeFile
-                if await store.isServerLibrary {
+                if store.isServerLibrary {
                     // A server library re-checks current references before it deletes (post-commit work, PROTOCOL §15.2).
                     for file in deletion.files { try await store.deleteServerDownloadIfUnreferenced(file, remove: remove) }
                 } else {

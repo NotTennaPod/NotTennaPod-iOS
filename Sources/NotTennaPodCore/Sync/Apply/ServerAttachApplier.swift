@@ -18,7 +18,7 @@ public struct ServerExchangeAttachApplier: ServerAttachSnapshotApplier {
     let transport: (@Sendable (ServerAttachmentTarget) -> any ServerExchangeTransport)?
 
     public init(vault: @escaping @Sendable () -> any SynchronizationCredentialStore = {
-        KeychainSynchronizationCredentials(service: "org.nottennapod.app.feeds")
+        KeychainSynchronizationCredentials.feeds
     }) {
         self.vault = vault; transport = nil
     }
@@ -224,7 +224,7 @@ extension FeedLibraryStore {
     /// Projects every record of an attach snapshot onto this new library's rows, in one transaction (PROTOCOL §15.4):
     /// the podcasts with their episodes, then the queue; admissions are seen; the cursor is the snapshot's head.
     func projectAttachSnapshot(head: SyncCursor, watermark: Int64, budget: Int64? = nil) throws -> (feeds: Int, episodes: Int) {
-        guard let context = serverContext else { throw ServerRecordingError.notAServerLibrary }
+        let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         return try database.withWriteBudget(budget) { try write(.remote, durable: true) {
             guard try database.rows("SELECT cursor FROM ntp_library WHERE id = 1").first?.first?.text == nil else { return (0, 0) }

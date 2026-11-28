@@ -8,6 +8,11 @@ public struct FeedLatestDates: Sendable {
     private var latest: [Int64: (value: Int64, count: Int)] = [:]
     /// Episodes looked at by patches and by recounts.
     public var visited = 0
+#if DEBUG
+    /// Tests: the episodes every newest-dates value of the process looked at, by patches and by recounts (the drawer's and
+    /// Subscriptions' only walk over episodes), so a check also sees one built again from the whole library.
+    nonisolated(unsafe) public static var episodesVisited = 0
+#endif
 
     public init() {}
 
@@ -19,14 +24,14 @@ public struct FeedLatestDates: Sendable {
         episode.details.publicationDate.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
     }
 
-    /// The newest date of `feed` (0 without episodes).
-    public subscript(feed: Int64) -> Int64 { latest[feed]?.value ?? 0 }
-
     /// Every shown podcast's newest date.
     public var values: [Int64: Int64] { latest.mapValues(\.value) }
 
     private mutating func recount(_ feed: LibraryFeed) {
         visited += feed.episodes.count
+#if DEBUG
+        Self.episodesVisited += feed.episodes.count
+#endif
         guard !feed.episodes.isEmpty else { latest[feed.id] = nil; return }
         var best = Int64.min, count = 0
         for episode in feed.episodes {
@@ -45,6 +50,9 @@ public struct FeedLatestDates: Sendable {
         // an episode whose date did not change (a played mark, a position) never empties the maximum.
         for (_, change) in delta.episodes {
             visited += 1
+#if DEBUG
+            Self.episodesVisited += 1
+#endif
             guard let new = change.new, !stale.contains(new.feed.id) else { continue }
             if let old = change.old, old.feed.id == new.feed.id, Self.value(old.episode) == Self.value(new.episode) { continue }
             let value = Self.value(new.episode)

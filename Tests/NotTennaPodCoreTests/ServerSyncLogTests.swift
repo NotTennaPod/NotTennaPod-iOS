@@ -63,6 +63,113 @@ import Synchronization
             """)
     }
 
+    /// A queue copy as a unit keeps it (`ServerApplyUnit`): its own ID and each member's local ID, title and key.
+    private static func queueCopy(_ titles: [String?]) -> ContractJSON {
+        ["time": .integer(0), "id": .string(UUID().uuidString), "episodes": .array(titles.enumerated().map { index, title in
+            ["local_id": .integer(Int64(index + 1)), "title": title.map(ContractJSON.string) ?? .null, "key": .string("e\(index + 1)")]
+        })]
+    }
+
+    /// The queue safeguards (PROTOCOL §15: kept at least 30 days for diagnostics) reach the person through the shared
+    /// log for 30 days, with their titles only, and are pruned after that with the log's old entries.
+    @Test func queueCopiesAreSharedForThirtyDaysThenPruned() throws {
+        let (archive, folder) = try self.archive()
+        defer { try? archive.close(); try? FileManager.default.removeItem(at: folder) }
+        let day: Int64 = 86_400_000
+        let base: Int64 = 1_760_000_000_000
+        try archive.saveQueueSafeguards([Self.queueCopy(["Old one", "Old two"])], now: base)
+        try archive.saveQueueSafeguards([Self.queueCopy(["New one", nil, "New three"])], now: base + 2 * day)
+        let now = base + 31 * day
+        let date = Date(timeIntervalSince1970: Double(now) / 1_000)
+        // Older than 30 days is not shared, even before a log line pruned it.
+        let shared = try ServerSyncLog.queueSafeguards(syncDatabase: archive.url, now: date)
+        #expect(shared == [ServerQueueSafeguard(time: base + 2 * day, titles: ["New one", nil, "New three"])])
+        try archive.log("pull", "1 commits to 7", now: now)
+        #expect(try archive.queueSafeguards().map { $0["episodes"]?.arrayValue?.first?["title"]?.stringValue } == ["New one"],
+                "the copy older than 30 days is pruned, the newer one kept")
+        #expect(try ServerSyncLog.queueSafeguards(syncDatabase: archive.url, now: date) == shared)
+
+        let labels = ["pull": "Received", "queue_safeguard": "Queue copy kept"]
+        let text = ServerSyncLog.shareText(try ServerSyncLog.entries(syncDatabase: archive.url), safeguards: shared,
+                                           header: ["Synchronization log"], label: { labels[$0] ?? $0 },
+                                           timeZone: TimeZone(secondsFromGMT: 0)!)
+        #expect(text == """
+            Synchronization log
+
+            2025-11-09 08:53:20 +00:00  Received  1 commits to 7
+
+            2025-10-11 08:53:20 +00:00  Queue copy kept  3 episodes
+              1. New one
+              2. ?
+              3. New three
+
+            """)
+        #expect(!text.contains("e1") && !text.contains("local_id"), "titles only")
+    }
+
+    /// A copy saved again (a crash between the archive's save and the live library's removal) is found by its own ID,
+    /// also in an archive made before the ID had its column.
+    @Test func aQueueCopySavedAgainIsKeptOnceAlsoInAnOlderArchive() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ServerSyncLog-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("sync.sqlite")
+        let kept = Self.queueCopy(["One", "Two"])
+        let older = try SyncSQLite(url: url)
+        try older.execute("CREATE TABLE queue_safeguards (id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, record BLOB NOT NULL)")
+        try older.execute("INSERT INTO queue_safeguards(time, record) VALUES (?, ?)", [.integer(1_000), .blob(try kept.canonicalData())])
+        try older.close()
+
+        let archive = try ServerArchive(url: url)
+        defer { try? archive.close() }
+        try archive.saveQueueSafeguards([kept], now: 2_000)
+        #expect(try archive.queueSafeguards() == [kept], "the older archive's copy is found by its ID")
+        let other = Self.queueCopy(["One", "Two"])
+        try archive.saveQueueSafeguards([other, other], now: 3_000)
+        #expect(try archive.queueSafeguards() == [kept, other], "another copy of the same queue is kept, once")
+    }
+
+    /// A stored copy that cannot be read (damaged bytes kept through an older archive's upgrade) hides none of the others:
+    /// the shared log keeps every readable copy, says in one fixed line that a copy could not be read, never shows its
+    /// bytes, and the stored record stays as it was.
+    @Test func anUnreadableQueueCopyHidesNoneOfTheOthers() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ServerSyncLog-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("sync.sqlite")
+        let now: Int64 = 1_760_000_000_000, minute: Int64 = 60_000
+        let damaged = Data("{damaged-copy-bytes".utf8)
+        let older = try SyncSQLite(url: url)
+        try older.execute("CREATE TABLE queue_safeguards (id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, record BLOB NOT NULL)")
+        try older.execute("INSERT INTO queue_safeguards(time, record) VALUES (?, ?)", [.integer(now - 3 * minute), .blob(try Self.queueCopy(["Healthy older"]).canonicalData())])
+        try older.execute("INSERT INTO queue_safeguards(time, record) VALUES (?, ?)", [.integer(now - 2 * minute), .blob(damaged)])
+        try older.execute("INSERT INTO queue_safeguards(time, record) VALUES (?, ?)", [.integer(now - minute), .blob(try Self.queueCopy(["Healthy newer"]).canonicalData())])
+        try older.close()
+        try ServerArchive(url: url).close()
+
+        let shared = try ServerSyncLog.queueSafeguards(syncDatabase: url, now: Date(timeIntervalSince1970: Double(now) / 1_000))
+        #expect(shared.count == 3, "every copy kept is shown, the unreadable one too")
+        let text = ServerSyncLog.shareText([], safeguards: shared, header: ["Synchronization log"],
+                                           label: { $0 == "queue_safeguard" ? "Queue copy kept" : $0 },
+                                           timeZone: TimeZone(secondsFromGMT: 0)!)
+        #expect(text == """
+            Synchronization log
+
+
+            2025-10-09 08:52:20 +00:00  Queue copy kept  1 episode
+              1. Healthy newer
+            2025-10-09 08:51:20 +00:00  Queue copy kept  a copy that could not be read
+            2025-10-09 08:50:20 +00:00  Queue copy kept  1 episode
+              1. Healthy older
+
+            """)
+        #expect(!text.contains("damaged-copy-bytes"))
+        let stored = try SyncSQLite(url: url)
+        defer { try? stored.close() }
+        #expect(try stored.rows("SELECT record FROM queue_safeguards WHERE time = ?", [.integer(now - 2 * minute)]).first?.first?.data == damaged,
+                "the damaged record stays as it was")
+    }
+
     @Test func redactionTakesOutUserinfoTokensAndSecretMembers() {
         let token = "ntp1_" + String(repeating: "aB3-_", count: 8) + "xyz"
         let cases: [(String, String)] = [

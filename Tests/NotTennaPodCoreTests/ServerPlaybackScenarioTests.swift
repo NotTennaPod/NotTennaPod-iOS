@@ -199,7 +199,7 @@ import Testing
             await a.store.setServerFactBoundForTesting(400)
             try await player.play(); try await player.listen(10); try await player.pause()
             let item = try #require(try await a.store.serverAttentionItems().first)
-            try await a.store.keepRefusedListeningOnThisDevice(item)
+            try await a.store.keepRefusedWork(item)
             await a.store.setServerFactBoundForTesting(nil)
             if clear { _ = try await a.store.clearPlaybackHistory() }
             await a.exchange()
@@ -207,7 +207,9 @@ import Testing
             player = try await StorePlayer.restored(a.store)
             _ = try await player.end(.switched)
             let history = try #require(try await a.store.episode(id: ids[0])?.userState.lastPlayedHistoryMilliseconds, "the switch's history entry")
-            #expect(try await a.store.transitionStateForTesting().due.map(\.refused) == [.keptLocal], "the finalization is the device's own")
+            let due = try await a.store.transitionStateForTesting().due
+            #expect(due.count == 1)
+            #expect(try await a.store.refusalStateForTesting(of: try #require(due.first)) == .kept, "the finalization is the device's own")
             #expect(try await a.store.pendingListeningForTesting(ids[0]).history == history, "what projections read")
             let differences = try await ServerChangeSetCaptureTests.rebuildDifferences(a)
             #expect(differences.isEmpty, "\(differences.prefix(3))")
@@ -244,10 +246,10 @@ import Testing
             try await ServerExchangeAgreementTests.waitForCatalog(a, feedID: feed.id)
             try await player.play(); try await player.listen(5); try await player.pause()
             if !held { _ = try await player.end(.switched) }
-            let waiting = try a.rows("SELECT kind, state FROM ntp_drafts ORDER BY author_seq")
-            #expect(waiting.first == ["favorite.set", "refused_too_large"] && waiting.count >= 2, "\(waiting)")
+            let waiting = try a.rows(ServerLibraryFixture.draftStates + " ORDER BY d.author_seq")
+            #expect(waiting.first == ["favorite.set", "refused"] && waiting.count >= 2, "\(waiting)")
             #expect(try await a.store.serverAttentionItems().count == 1)
-            let redirected = try a.rows("SELECT op_id FROM ntp_drafts WHERE state = 'waiting' ORDER BY author_seq").compactMap { $0[0] }
+            let redirected = try a.rows("SELECT d.op_id FROM ntp_drafts d WHERE NOT EXISTS (SELECT 1 FROM ntp_refused r WHERE r.kind = 'draft' AND r.subject = d.op_id) ORDER BY d.author_seq").compactMap { $0[0] }
             let generation = try #require(try a.rows("SELECT generation_id FROM ntp_registrations WHERE op_id = '\(registration[0] ?? "")'").first?.first ?? nil)
             await a.exchange()
             await c.exchange()
@@ -300,7 +302,7 @@ import Testing
             try await ServerExchangeAgreementTests.waitForCatalog(a, feedID: feed.id)
             try await player.play(); try await player.listen(5); try await player.pause()
             _ = try await player.end(.switched)
-            #expect(try a.rows("SELECT state FROM ntp_drafts ORDER BY author_seq").first == ["refused_too_large"])
+            #expect(try a.rows(ServerLibraryFixture.draftStates + " ORDER BY d.author_seq").first?.last == "refused")
             await a.exchange()
             _ = try await a.store.requestFeedDeletion(feedID: feed.id)
             for _ in 0..<2 { await a.exchange() }
@@ -742,7 +744,7 @@ import Testing
             #expect(try await b.store.queue().isEmpty)
             #expect(try await b.store.search(query: title).episodes.isEmpty, "search")
             #expect(try await b.store.statisticsLibrary().feeds.isEmpty, "Statistics")
-            #expect(try b.rows("SELECT feed_eligible FROM episode_list_keys WHERE id = \(onB)") == [["0"]], "Episodes and Inbox")
+            #expect(try await !b.store.screenSnapshot().snapshot.feeds.flatMap(\.episodes).contains { $0.id == onB }, "Episodes and Inbox")
             #expect(try await b.store.feed(id: feedB) == nil)
             #expect(try await b.store.playbackFeed(id: feedB)?.metadata.title == "One", "the player still shows its podcast")
             try Self.expectDetached(b, episode: onB, feed: feedB)
@@ -829,7 +831,7 @@ import Testing
             let title = try #require(try await b.store.episode(id: onB)?.details.title)
             for phone in [b, a] {
                 let file = world.root.appendingPathComponent("\(phone.name)-export.db")
-                try await AndroidDatabaseBackup.data(library: phone.store, speeds: .init(), credentials: { _ in nil }).write(to: file)
+                try await DatabaseExportPayload.data(phone.store, root: world.root).write(to: file)
                 #expect(try RawLibrary.rows(file, "SELECT count(*) FROM Feeds") == [["0"]], "\(phone.name): no podcast")
                 #expect(try RawLibrary.rows(file, "SELECT count(*) FROM FeedItems") == [["0"]], "\(phone.name): no episode")
                 #expect(try RawLibrary.rows(file, "SELECT count(*) FROM FeedItems WHERE title = '\(title)'") == [["0"]])

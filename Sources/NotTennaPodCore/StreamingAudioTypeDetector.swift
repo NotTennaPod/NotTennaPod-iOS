@@ -20,6 +20,7 @@ final class StreamingAudioTypeDetector {
     private(set) var typeIdentifier: String?
     private(set) var bytesExamined: Int64 = 0
     private(set) var maximumBufferedBytes = 0
+    private var startsWithISOBaseMedia = false
 
     init() throws {
         let status = AudioFileStreamOpen(nil, { _, _, _, _ in }, { _, _, _, _, _ in }, 0, &parser)
@@ -47,6 +48,7 @@ final class StreamingAudioTypeDetector {
     private func parsePending() throws {
         guard !pending.isEmpty, let parser else { return }
         if bytesExamined == 0 {
+            startsWithISOBaseMedia = Self.isISOBaseMedia(pending)
             let prefix = pending.starts(with: [0xEF, 0xBB, 0xBF]) ? pending.dropFirst(3) : pending[...]
             if prefix.starts(with: Data("#EXTM3U".utf8)) { throw StreamingAudioTypeError.requiresNativePlaylist }
             if Self.isBufferedMediaCandidate(pending) {
@@ -78,7 +80,43 @@ final class StreamingAudioTypeDetector {
                 return
             }
         }
-        guard status == noErr else { throw StreamingAudioTypeError.native(status) }
+        guard status == noErr else {
+            // AudioFileStream accepts only some ISO base media files (not QuickTime's `qt  ` brand, nor a file whose
+            // first box is not `ftyp`). One it refuses is still a container the typed demux can inspect and validate.
+            if startsWithISOBaseMedia {
+                typeIdentifier = Self.bufferedMediaIdentifier
+                close()
+                return
+            }
+            throw StreamingAudioTypeError.native(status)
+        }
+    }
+
+    /// The file starts with ISO base media boxes (MP4, M4A, QuickTime, 3GPP and their kin): within the first batch, a
+    /// chain of well-formed top-level boxes reaches a file-type, movie or media-data box. Older QuickTime files may begin
+    /// with a `free`, `skip`, `wide` or `pnot` box instead of `ftyp`. Anything else, a box running past the first batch
+    /// included, is not a candidate.
+    private static func isISOBaseMedia(_ bytes: Data) -> Bool {
+        let prefix = Array(bytes.prefix(batchSize))
+        func word(_ at: Int) -> UInt64 { prefix[at..<(at + 4)].reduce(0) { $0 << 8 | UInt64($1) } }
+        var offset = 0
+        while offset + 8 <= prefix.count {
+            guard let type = String(bytes: prefix[(offset + 4)..<(offset + 8)], encoding: .ascii) else { return false }
+            var size = word(offset), header: UInt64 = 8
+            if size == 1 {
+                guard offset + 16 <= prefix.count else { return false }
+                size = word(offset + 8) << 32 | word(offset + 12); header = 16
+            }
+            switch type {
+            case "ftyp": return size >= header + 4
+            case "moov", "mdat": return size == 0 || size >= header // 0: the box runs to the end of the file.
+            case "free", "skip", "wide", "pnot", "uuid", "pdin":
+                guard size >= header, size <= UInt64(prefix.count - offset) else { return false }
+                offset += Int(size)
+            default: return false
+            }
+        }
+        return false
     }
 
     private static func isBufferedMediaCandidate(_ bytes: Data) -> Bool {

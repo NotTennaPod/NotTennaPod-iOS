@@ -22,8 +22,9 @@ class SyntheticClient:
         contribution = 0 if self.stage < 2 else 2500 if self.stage == 2 else 3000
         if self.fault == "missing_effect":
             contribution = 0
+        # A queued episode, as the seed listens to one: its start leaves it queued.
         return [{"episode_id": "episode", "podcast_id": "podcast", "title": "Synthetic episode",
-                 "in_queue": self.stage > 0, "played_ms": 7000 + contribution,
+                 "in_queue": True, "played_ms": 7000 + contribution,
                  "position": 4500 if self.stage == 2 else 5000 if self.stage == 3 else 2000}]
 
     def value(self, entity, _id, group):

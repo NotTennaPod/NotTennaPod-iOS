@@ -2,7 +2,8 @@ import Foundation
 import SQLite3
 import Synchronization
 
-/// The routine-work meter of the budgets (tests only; off in the app): SQL and host work summed over every connection
+#if NTP_TEST_SEAMS
+/// The routine-work meter of the budgets (test builds only, `NTP_TEST_SEAMS`; the app has none of it): SQL and host work summed over every connection
 /// of the process (a store's writer, planning and read-only connections, shadow and staging libraries, the sync
 /// database and archive readers), whichever opened during the measured interval. Each statement adds its VM steps, the
 /// pages its connection fetched while it ran (page-cache hits and misses: the B-tree work one VM step can hide), the rows
@@ -28,13 +29,6 @@ public final class SQLWorkMeter: Sendable {
         public var recordsDecoded: Int64 = 0
         public var bytesDecoded: Int64 = 0
         public var keys: Int64 = 0
-
-        public static func - (a: Totals, b: Totals) -> Totals {
-            Totals(steps: a.steps - b.steps, pages: a.pages - b.pages, statements: a.statements - b.statements,
-                   rowsRead: a.rowsRead - b.rowsRead, bytesRead: a.bytesRead - b.bytesRead, rowsWritten: a.rowsWritten - b.rowsWritten,
-                   sessionsDecoded: a.sessionsDecoded - b.sessionsDecoded, recordsDecoded: a.recordsDecoded - b.recordsDecoded,
-                   bytesDecoded: a.bytesDecoded - b.bytesDecoded, keys: a.keys - b.keys)
-        }
 
         public var description: String {
             "\(steps) VM steps, \(pages) pages, \(statements) statements, \(rowsRead) rows and \(bytesRead) bytes read, \(rowsWritten) rows written, "
@@ -66,8 +60,6 @@ public final class SQLWorkMeter: Sendable {
         var totals = Totals()
         var recording = false
         var operation = ""
-        var statements: Set<String> = []
-        var steps: [String: Int64] = [:]
         var explained: Set<String> = []
         var plans: [Plan] = []
     }
@@ -89,27 +81,16 @@ public final class SQLWorkMeter: Sendable {
 
     /// Starts keeping and explaining every distinct statement run (cleared).
     public func startRecordingStatements() {
-        state.withLock { $0.recording = true; $0.statements = []; $0.steps = [:]; $0.explained = []; $0.plans = [] }
+        state.withLock { $0.recording = true; $0.explained = []; $0.plans = [] }
     }
 
     /// The operation the next statements belong to (their plans are labelled with it).
     public func setOperation(_ name: String) { state.withLock { $0.operation = name } }
 
-    /// The VM steps of each statement run since recording started (for a budget's diagnosis).
-    public var stepsByStatement: [String: Int64] { state.withLock { $0.steps } }
-
-    /// The statements run since recording started; recording stops.
-    public func takeStatements() -> Set<String> {
-        state.withLock { state in
-            defer { state.recording = false; state.statements = [] }
-            return state.statements
-        }
-    }
-
     /// The statements explained since recording started, with their operations and connections; recording stops.
     public func takePlans() -> [Plan] {
         state.withLock { state in
-            defer { state.recording = false; state.statements = []; state.plans = []; state.explained = [] }
+            defer { state.recording = false; state.plans = []; state.explained = [] }
             return state.plans
         }
     }
@@ -124,7 +105,6 @@ public final class SQLWorkMeter: Sendable {
             state.totals.rowsRead += rows
             state.totals.bytesRead += bytes
             state.totals.rowsWritten += written
-            if state.recording { state.statements.insert(sql); state.steps[sql, default: 0] += steps }
         }
     }
 
@@ -231,11 +211,14 @@ public final class SQLWorkMeter: Sendable {
         return result.sorted { ($0.schema, $0.table) < ($1.schema, $1.table) }
     }
 }
+#endif
 
 extension JSONDecoder {
-    /// A library row's record (an episode, a feed) decoded, counted by the work meter.
+    /// A library row's record (an episode, a feed) decoded; counted by the work meter in test builds.
     static func libraryRecord<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+#if NTP_TEST_SEAMS
         SQLWorkMeter.shared.noteDecoded(bytes: data.count)
+#endif
         return try JSONDecoder().decode(type, from: data)
     }
 }

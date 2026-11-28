@@ -9,7 +9,6 @@ struct PlaybackLoadControl: Sendable {
     static let backBufferMicroseconds: Int64 = 300_000_000
     static let retainBackBufferFromKeyframe = true
     static let audioTargetBytes: Int64 = 200 * 65_536
-    static let streamingCacheBytes: Int64 = 100 * 1024 * 1024
     private(set) var isLoading = false
 
     mutating func shouldContinueLoading(bufferedMicroseconds: Int64, speed: Float,
@@ -48,6 +47,26 @@ struct PlaybackLoadControl: Sendable {
         if value >= Double(Int64.max) { return .max }
         return Int64(floor(value + 0.5))
     }
+}
+
+/// The waits of a streamed media transfer, for both streaming sessions: the relay the processed path streams through
+/// (`NativeStreamingRelay`) and AVPlayer's progressive source (`ProgressiveHTTPMediaSource`). A source reads them when
+/// it is created.
+enum PlaybackHTTPWaits {
+    /// Media3's media-read inactivity limit (`DefaultHttpDataSource`'s eight-second read timeout): a transfer that
+    /// receives nothing this long fails with `URLError.timedOut`, without limiting its total duration. The feed and
+    /// HEAD client's 30 s is a separate policy.
+    static let defaultIdleSeconds: TimeInterval = 8
+    /// How a progressive retry waits its delay (`PlaybackLoadRetryPolicy`), in milliseconds.
+    static let defaultRetryWait: PCMSourceRetry.Sleep = { try await Task.sleep(for: .milliseconds($0)) }
+#if NTP_TEST_SEAMS
+    /// Host tests shorten the idle limit, or record and gate the retry waits, for one test (`withValue`).
+    @TaskLocal static var idleSeconds: TimeInterval = defaultIdleSeconds
+    @TaskLocal static var retryWait: PCMSourceRetry.Sleep = defaultRetryWait
+#else
+    static let idleSeconds = defaultIdleSeconds
+    static let retryWait = defaultRetryWait
+#endif
 }
 
 /// Decisions for already-classified source causes. URLSession-to-source classification,

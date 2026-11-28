@@ -29,51 +29,54 @@ struct FeedInformationFlowTests {
         if server {
             // A server library (PROTOCOL §15.4), provisioned and reopened as the graph opens it; the subscription below
             // waits for its registration.
-            let provisioning = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
             let id = { ContractIdentity.randomUUID() }
-            try await provisioning.initializeServerLibrary(ServerLibraryIdentity(libraryID: id(), serverURL: "http://127.0.0.1:1", serverID: nil,
-                                                                                 accountID: id(), namespace: id(), username: "alice", installID: id(),
-                                                                                 deviceMarker: nil))
-            try await provisioning.close()
+            try FeedLibraryStore.initializeServerLibrary(at: root.appendingPathComponent("library.sqlite"), ServerLibraryIdentity(
+                libraryID: id(), serverURL: "http://127.0.0.1:1", serverID: nil, accountID: id(), namespace: id(), username: "alice",
+                installID: id(), deviceMarker: nil))
         }
         let library = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
-        let feed: LibraryFeed
-        if local {
-            let folder = root.appendingPathComponent("Original folder")
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let selection = try await LocalFolderSelection.prepare(directory: folder)
-            feed = try await library.registerLocalFolder(title: "Local podcast", directoryIdentity: selection.identity, bookmark: selection.bookmark).feed
-        } else {
-            feed = try await library.insert(FetchedFeed(feed: .init(format: .rss, title: "Information podcast",
-                description: "<p>First paragraph.</p><p>Second paragraph.</p>", author: "Publisher", link: "https://example.org/podcast",
-                episodes: (1...30).map { index in
-                    ParsedEpisode(identifier: "episode-\(index)", title: "Episode \(index)",
-                        media: ParsedMedia(url: "https://example.org/\(index).mp3", size: 1000, durationMilliseconds: 3_600_000))
-                }), source: "https://example.org/feed", responseURL: URL(string: "https://example.org/feed")!, validator: nil, permanentRedirectURL: nil))
-        }
-        let preferences = try NavigationPreferenceStore(file: root.appendingPathComponent("navigation.json"))
-        var value = preferences.value; value.defaultPage = NavigationDestination.subscriptions.rawValue
-        try preferences.update(value)
-        let controller = LibraryViewController(library: library, startupError: nil, downloads: nil, playback: nil,
-            timeDisplayPreferences: nil, navigationPreferences: preferences, speedPreferences: speedPreferences, mobileNetworkPreferences: nil, usage: nil, feedDeletion: FeedDeletionCoordinator(store: library, retirePlayback: { _ in }, retireDownloads: { _ in }), automaticDownloadPreferences: automaticDownloadPreferences, downloadPreferences: downloadPreferences)
-        try await wait { UIApplication.shared.connectedScenes.contains { $0.activationState == .foregroundActive } }
-        try await withViewTestWindow { host, _ in
-            host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
-            defer {
-                controller.dismiss(animated: false)
-                controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent()
+        // The library is closed as the app closes it (`ViewTestLibrary`), on success and on every throw, before `root` goes.
+        do {
+            let feed: LibraryFeed
+            if local {
+                let folder = root.appendingPathComponent("Original folder")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let selection = try await LocalFolderSelection.prepare(directory: folder)
+                feed = try await library.registerLocalFolder(title: "Local podcast", directoryIdentity: selection.identity, bookmark: selection.bookmark).feed
+            } else {
+                // A server library's fetch carries its record-level parse (`asFetched(by:)`), as the app's parity fetch does.
+                feed = try await library.insert(await FetchedFeed(feed: .init(format: .rss, title: "Information podcast",
+                    description: "<p>First paragraph.</p><p>Second paragraph.</p>", author: "Publisher", link: "https://example.org/podcast",
+                    episodes: (1...30).map { index in
+                        ParsedEpisode(identifier: "episode-\(index)", title: "Episode \(index)",
+                            media: ParsedMedia(url: "https://example.org/\(index).mp3", size: 1000, durationMilliseconds: 3_600_000))
+                    }), source: "https://example.org/feed", responseURL: URL(string: "https://example.org/feed")!, validator: nil, permanentRedirectURL: nil)
+                    .asFetched(by: library))
             }
-            controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 700)
-            controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
-            await controller.reloadLibrary()?.value
-            try tap("subscriptionFeed-\(feed.id)", in: controller)
-            if let defaultAfterOpening {
-                var updated = preferences.value; updated.defaultPage = defaultAfterOpening
-                try preferences.update(updated)
+            let preferences = try NavigationPreferenceStore(file: root.appendingPathComponent("navigation.json"))
+            var value = preferences.value; value.defaultPage = NavigationDestination.subscriptions.rawValue
+            try preferences.update(value)
+            let controller = LibraryViewController(library: library, startupError: nil, downloads: nil, playback: nil,
+                timeDisplayPreferences: nil, navigationPreferences: preferences, speedPreferences: speedPreferences, mobileNetworkPreferences: nil, usage: nil, feedDeletion: FeedDeletionCoordinator(store: library, retirePlayback: { _ in }, retireDownloads: { _ in }), automaticDownloadPreferences: automaticDownloadPreferences, downloadPreferences: downloadPreferences)
+            try await wait { UIApplication.shared.connectedScenes.contains { $0.activationState == .foregroundActive } }
+            try await withViewTestWindow { host, _ in
+                host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
+                defer {
+                    controller.dismiss(animated: false)
+                    controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent()
+                }
+                controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 700)
+                controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
+                await controller.reloadLibrary()?.value
+                try tap("subscriptionFeed-\(feed.id)", in: controller)
+                if let defaultAfterOpening {
+                    var updated = preferences.value; updated.defaultPage = defaultAfterOpening
+                    try preferences.update(updated)
+                }
+                try await body(controller, library, feed, root)
             }
-            try await body(controller, library, feed, root)
-        }
-        try await library.close()
+        } catch { await ViewTestLibrary.close(library); throw error }
+        await ViewTestLibrary.close(library)
     }
 
     @Test func episodeQueueActionStartsOwnedAutomaticDownloadAfterNavigatingBack() async throws {
@@ -86,7 +89,7 @@ struct FeedInformationFlowTests {
             let selected = preferences
             var gate: CheckedContinuation<Void, Never>?
             let owner = AutomaticDownloadCoordinator(store: library, preferences: { selected },
-                environment: { .init(connection: .ethernet, allowMobile: false, charging: true) },
+                environment: { .init(connection: .ethernet(restricted: false), allowMobile: false, charging: true) },
                 cleanup: { _ in Issue.record("No cached media to clean") }, download: { id in
                     await withCheckedContinuation { gate = $0 }
                     try await downloads.requestAutomatic(episodeID: id)
@@ -187,6 +190,7 @@ struct FeedInformationFlowTests {
 
     @Test(arguments: [NavigationDestination.subscriptions.rawValue, "remember", "unknown"])
     func removalRequiresSecondPressAndReturnsToDefaultBeforeDeleting(defaultPage: String) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await run(defaultAfterOpening: defaultPage) { controller, library, feed, root in
             try tap("feedListMore", in: controller); try tap("removeArchiveFeed", in: controller)
             let sheet = try #require(controller.presentedViewController as? RemoveFeedController)
@@ -196,6 +200,7 @@ struct FeedInformationFlowTests {
             #expect(element("removeFeedConfirm", in: sheet.view, as: UIButton.self) != nil)
             try tap("removeFeedCancel", in: sheet)
             try await wait { controller.presentedViewController == nil }
+            pacing.firstRoundTripEnded()
             #expect(try await library.feed(id: feed.id) != nil)
             try tap("feedListMore", in: controller); try tap("removeArchiveFeed", in: controller)
             let confirmed = try #require(controller.presentedViewController as? RemoveFeedController)
@@ -331,6 +336,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test(arguments: [false, true]) func feedSettingsTagsPersistCancelAndPreserveLocalAndRemoteState(local: Bool) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await run(local: local) { controller, library, feed, _ in
             try await library.updatePreferences(feedID: feed.id) { $0.tags = ["Existing", "#root"] }
             await controller.reloadLibrary()?.value
@@ -352,6 +358,7 @@ struct FeedInformationFlowTests {
             field.text = "  Science  "; try tap("feedTagAdd", in: dialog)
             field.text = "Listening"; try tap("feedTagsSave", in: dialog)
             try await wait { controller.presentedViewController == nil }
+            pacing.firstRoundTripEnded()
             try await wait { Set(try await library.feed(id: feed.id)?.tags ?? []) == Set(["Existing", "Listening", "Science", "#root"]) }
             await controller.reloadLibrary()?.value
             try tap("feedSettingsTags", in: controller)
@@ -414,6 +421,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test(arguments: [false, true]) func feedAutoDeletePersistsChoicesCancelAndSourceOrder(local: Bool) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await run(local: local) { controller, library, feed, root in
             try tap("feedSettings", in: controller)
             let row: UIControl = try #require(element("feedSettingsAutoDelete", in: controller.view))
@@ -436,6 +444,7 @@ struct FeedInformationFlowTests {
                 #expect(labels == ["Global default", "Always", "Never"])
                 try tap("feedAutoDelete-\(value.rawValue)", in: dialog)
                 try await wait { controller.presentedViewController == nil }
+                pacing.firstRoundTripEnded()
                 let reopened = try await open()
                 #expect((element("feedAutoDelete-\(value.rawValue)", in: reopened.view) as UIControl?)?.accessibilityTraits.contains(.selected) == true)
                 try tap("feedAutoDeleteCancel", in: reopened)
@@ -452,6 +461,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test(arguments: [false, true]) func newEpisodeChoicesPersistCancelAndPreserveExistingEpisodes(local: Bool) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await run(local: local) { controller, library, feed, root in
             try tap("feedSettings", in: controller)
             let row: UIControl = try #require(element("feedSettingsNewEpisodes", in: controller.view))
@@ -476,6 +486,7 @@ struct FeedInformationFlowTests {
                 #expect(zip(choices, choices.dropFirst()).allSatisfy { $0.frame.minY < $1.frame.minY })
                 try tap("feedNewEpisodes-\(rawValue)", in: dialog)
                 try await wait { controller.presentedViewController == nil }
+                pacing.firstRoundTripEnded()
                 let reopened = try await open()
                 #expect((element("feedNewEpisodes-\(rawValue)", in: reopened.view) as UIControl?)?.accessibilityTraits.contains(.selected) == true)
                 try tap("feedNewEpisodesCancel", in: reopened)
@@ -526,7 +537,7 @@ struct FeedInformationFlowTests {
         var preferences = automatic.value; preferences.global = true
         try automatic.update(preferences)
         try await run(server: true, automaticDownloadPreferences: automatic) { controller, library, feed, _ in
-            #expect(library.isServerLibraryAtOpen)
+            #expect(library.isServerLibrary)
             try await library.updatePreferences(feedID: feed.id) { $0.newEpisodesAction = .nothing }
             await controller.reloadLibrary()?.value
             try tap("feedSettings", in: controller)
@@ -542,6 +553,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test(arguments: [false, true]) func autoDownloadChoicesControlFilterAndNewEpisodeSummary(local: Bool) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await run(local: local) { controller, library, feed, root in
             try tap("feedSettings", in: controller)
             if local {
@@ -581,6 +593,7 @@ struct FeedInformationFlowTests {
                 #expect((element("feedAutoDownload-\(raw)", in: reopened.view) as UIControl?)?.accessibilityTraits.contains(.selected) == true)
                 try tap("feedAutoDownloadCancel", in: reopened)
                 try await wait { controller.presentedViewController == nil }
+                pacing.firstRoundTripEnded()
                 let database = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
                 #expect(try await database.feed(id: feed.id)?.autoDownload.rawValue == raw)
                 try await database.close()
@@ -589,6 +602,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test func filterConfirmCancelReopenAndOwnedAutomaticDownloadUseSavedTerms() async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await run { controller, library, feed, root in
             try await library.updatePreferences(feedID: feed.id) { $0.autoDownload = .enabled }
             await controller.reloadLibrary()?.value
@@ -603,6 +617,7 @@ struct FeedInformationFlowTests {
             field.text = "Discarded"; try tap("downloadFilterAdd", in: dialog)
             try tap("downloadFilterCancel", in: dialog)
             try await wait { controller.presentedViewController == nil }
+            pacing.firstRoundTripEnded()
             #expect(try await library.feed(id: feed.id)?.automaticDownloadFilter == .init())
             dialog = try await open()
             field = try #require(element("downloadFilterTerm", in: dialog.view))
@@ -652,6 +667,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test(arguments: [false, true]) func feedVolumeSelectsImmediatelyPersistsAndCancels(local: Bool) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await run(local: local) { controller, library, feed, _ in
             try tap("feedSettings", in: controller)
             let row: UIControl = try #require(element("feedSettingsVolume", in: controller.view))
@@ -677,6 +693,7 @@ struct FeedInformationFlowTests {
             }
             try tap("feedVolumeCancel", in: dialog)
             try await wait { controller.presentedViewController == nil }
+            pacing.firstRoundTripEnded()
             #expect(try await library.feed(id: feed.id)?.volumeAdaptation == .off)
             dialog = try await open(); try tap("feedVolume-5", in: dialog)
             try await wait { controller.presentedViewController == nil }
@@ -703,6 +720,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test(arguments: [false, true]) func feedAutoSkipPersistsPairCancelAndConstrainedEditing(local: Bool) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         try await run(local: local) { controller, library, feed, _ in
             try await library.updatePreferences(feedID: feed.id) { $0.skip = .init(introSeconds: 10, endingSeconds: 5) }
             try tap("feedSettings", in: controller)
@@ -735,6 +753,7 @@ struct FeedInformationFlowTests {
             #expect(body.draft.confirmed == .init(introSeconds: 12345, endingSeconds: 7))
             #expect(body.bounds.contains(intro.frame) && body.bounds.contains(ending.frame))
             try tap("feedSkipCancel", in: dialog); try await wait { controller.presentedViewController == nil }
+            pacing.firstRoundTripEnded()
             #expect(try await library.feed(id: feed.id)?.skipPreferences == .init(introSeconds: 10, endingSeconds: 5))
             dialog = try await open()
             intro = try #require(element("feedSkipIntro", in: dialog.view)); ending = try #require(element("feedSkipEnding", in: dialog.view))
@@ -778,6 +797,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test(arguments: [false, true]) func feedPlaybackSpeedConfirmsPairAndPreservesGlobalCurrentAndCancel(local: Bool) async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("FeedSpeedView-\(UUID()).json")
         defer { try? FileManager.default.removeItem(at: file) }
         let speeds = try PlaybackSpeedPreferenceStore(file: file)
@@ -819,6 +839,7 @@ struct FeedInformationFlowTests {
             }
             #expect(speeds.value == before)
             try tap("feedSpeedCancel", in: dialog); try await wait { controller.presentedViewController == nil }
+            pacing.firstRoundTripEnded()
             #expect(speeds.value == before)
             dialog = try await open()
             try tap("feedSpeedUseGlobal", in: dialog); try tap("feedSpeedIncrease", in: dialog)
@@ -841,6 +862,7 @@ struct FeedInformationFlowTests {
     }
 
     @Test func tagOrderRetainsSettingsSessionAndResetsOnFreshNavigation() async throws {
+        let pacing = DialogWalkPacing(); defer { pacing.restore() }
         struct Case: Decodable {
             let `case`: String
             let stored, displayed, edited, saved, reopened, coldReopened: [String]
@@ -870,6 +892,7 @@ struct FeedInformationFlowTests {
             }
             try tap("feedTagsSave", in: dialog)
             try await wait { controller.presentedViewController == nil }
+            pacing.firstRoundTripEnded()
             // Reopen directly; the app must await the preceding preference write.
             (dialog, body) = try await open()
             #expect(body.draft.displayed == sample.reopened)

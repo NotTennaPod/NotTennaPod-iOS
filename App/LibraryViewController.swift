@@ -21,7 +21,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
         case settingsSearch(SettingsSearchView)
     }
     /// Discover's Hide and country (`CountryRegionPrefs`), and the Add screen's suggestions.
-    var discoveryPreferences: DiscoveryPreferenceStore?
+    var discoveryPreferences: DiscoveryPreferenceStore? { get { owners.discoveryPreferences } set { owners.discoveryPreferences = newValue } }
     let addPodcastScreen = AddPodcastScreenState()
     /// The Synchronization log and Needs attention screens (PROTOCOL §15.5).
     let serverSyncScreens = ServerSyncScreensState()
@@ -31,13 +31,15 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     var subscriptionPending = false
     var requestedPreviewAttempts: [Int64: Date] = [:]
     var isPreview: Bool { previewFeedID != nil }
-    let podcastSearch: PodcastSearchClient
-    let library: FeedLibraryStore?
-    let loadSnapshot: (@Sendable () async throws -> FeedLibrarySnapshot)?
-    /// A screen open's full read: the store's screen snapshot (with what patches keep it by), or an injected snapshot.
+    var podcastSearch: PodcastSearchClient { owners.podcastSearch }
+    var library: FeedLibraryStore? { owners.library }
+    /// What this screen is built from, shared with a preview opened over it (`LibraryScreenOwners`).
+    private(set) var owners: LibraryScreenOwners
+    /// A screen open's full read: the store's screen snapshot (with what patches keep it by), a preview's podcast, or an
+    /// injected snapshot.
     private let loadScreen: (@Sendable () async throws -> LibraryScreenSnapshot)?
     /// Queues episodes a refresh asked to queue (the scene's enqueue location), also without a full read.
-    let queueEffects: (@MainActor @Sendable () async throws -> Void)?
+    var queueEffects: (@MainActor @Sendable () async throws -> Void)? { owners.queueEffects }
     var queueEffectEvents: Task<Void, Never>?
     private var libraryReload: Task<Void, Never>?
     private var pendingLibraryReload: LibraryReloadRequest?
@@ -48,8 +50,8 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     var applicationInBackground: @MainActor () -> Bool = { UIApplication.shared.applicationState == .background }
     private let startupError: Error?
     fileprivate(set) lazy var messages = ModalMessagePresenter(owner: self)
-    let feedDeletion: FeedDeletionCoordinator?
-    let manualRefresh: ManualFeedRefreshCoordinator?
+    var feedDeletion: FeedDeletionCoordinator? { owners.feedDeletion }
+    var manualRefresh: ManualFeedRefreshCoordinator? { owners.manualRefresh }
     /// OPML import; the OPML export flow is below. Shell order is export/import.
     lazy var opmlImportFlow: OPMLImportFlow? = {
         guard let library, let manualRefresh else { return nil }
@@ -74,20 +76,17 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     var exportTarget: String?
     /// Where manual exports record their attempts and the background grant they hold while they write. Set by the
     /// scene; nil in screens made without the app (tests), which record nothing.
-    var exportEnvironment: (journal: ExportAttemptJournal, grant: BackgroundWorkGrant)?
+    var exportEnvironment: (journal: ExportAttemptJournal, grant: BackgroundWorkGrant)? { get { owners.exportEnvironment } set { owners.exportEnvironment = newValue } }
     private var databaseExportFlowStorage: DocumentExportFlow?
     var databaseExportFlow: DocumentExportFlow? {
         if let databaseExportFlowStorage { return databaseExportFlowStorage }
         guard library != nil else { return nil }
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("database-export", isDirectory: true)
         let flow = DocumentExportFlow(host: self, makeOperation: { [weak self] in
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.timeZone = .current; formatter.dateFormat = "yyyy-MM-dd"
             // Bound to the chosen library's identity now; read after the destination is chosen, like the source exporter,
             // from one source collected under the library gate (PROTOCOL §11.5).
             guard let payload = try self?.exportPayload(.database) else { throw LibraryExportError.libraryNotFound }
-            return try DocumentExportOperation(stagingRoot: staging, name: "NotTennaPodBackup-\(formatter.string(from: Date())).db",
+            return try DocumentExportOperation(stagingRoot: staging, name: ExportFileName.database(at: Date(), timeZone: .current),
                                                payload: payload, write: DocumentExportOperation.sizeVerifiedWrite,
                                                journal: self?.exportEnvironment?.journal, grant: self?.exportEnvironment?.grant)
         })
@@ -103,11 +102,8 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
         guard library != nil else { return nil }
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("html-export", isDirectory: true)
         let flow = DocumentExportFlow(host: self, makeOperation: { [weak self] in
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.timeZone = .current; formatter.dateFormat = "yyyy-MM-dd"
             guard let payload = try self?.exportPayload(favorites ? .favorites : .html) else { throw LibraryExportError.libraryNotFound }
-            return try DocumentExportOperation(stagingRoot: staging, name: "nottennapod-\(key)-\(formatter.string(from: Date())).html", payload: payload,
+            return try DocumentExportOperation(stagingRoot: staging, name: ExportFileName.html(favorites: favorites, at: Date(), timeZone: .current), payload: payload,
                                                journal: self?.exportEnvironment?.journal, grant: self?.exportEnvironment?.grant)
         })
         htmlExportFlows[key] = flow
@@ -133,35 +129,35 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
         return flow
     }
 
-    let refreshNetwork: @Sendable () async throws -> DownloadNetworkState
+    var refreshNetwork: @Sendable () async throws -> DownloadNetworkState { owners.refreshNetwork }
     var feedURLEdit: FeedURLEditFlow?
     var feedCredentialEdit: FeedCredentialEditFlow?
     let refreshIndicator = FeedRefreshIndicator()
     private var notificationRouteID = UUID()
-    let downloads: DownloadCoordinator?
-    let downloadPreferences: DownloadPreferenceStore?
-    let inboxSwipePreferences: SwipePreferenceStore?
-    let allEpisodesFilterPreferences: AllEpisodesFilterPreferenceStore?
+    var downloads: DownloadCoordinator? { owners.downloads }
+    var downloadPreferences: DownloadPreferenceStore? { owners.downloadPreferences }
+    var inboxSwipePreferences: SwipePreferenceStore? { owners.inboxSwipePreferences }
+    var allEpisodesFilterPreferences: AllEpisodesFilterPreferenceStore? { owners.allEpisodesFilterPreferences }
     var inboxSwipeCoordinator: EpisodeSwipeCoordinator?
     var inboxSwipeOffers: SwipeOfferPresenter?
     var lastInboxSwipe: Task<Void, Never>?
-    let proxyPreferences: ProxyPreferenceStore?
-    let proxyTransport: any FeedHTTPTransport
-    let transcriptLoader: TranscriptLoader
-    let chapterAccess: EpisodeChapterAccess?
-    let playback: PlaybackCoordinator?
-    let timeDisplayPreferences: TimeDisplayPreferenceStore?
-    private let shownotesScroll: ShownotesScrollStore?
+    var proxyPreferences: ProxyPreferenceStore? { owners.proxyPreferences }
+    var proxyTransport: any FeedHTTPTransport { owners.proxyTransport }
+    var transcriptLoader: TranscriptLoader { owners.transcriptLoader }
+    var chapterAccess: EpisodeChapterAccess? { owners.chapterAccess }
+    var playback: PlaybackCoordinator? { owners.playback }
+    var timeDisplayPreferences: TimeDisplayPreferenceStore? { owners.timeDisplayPreferences }
+    private var shownotesScroll: ShownotesScrollStore? { owners.shownotesScroll }
     /// What show notes may load by themselves on the current network.
-    let shownotesNetwork: ShownotesNetworkPolicy
-    let speedPreferences: PlaybackSpeedPreferenceStore?
-    let intervalPreferences: PlaybackIntervalPreferenceStore?
-    let sleepTimerPreferences: SleepTimerPreferenceStore?
-    let playbackQueuePreferences: PlaybackQueuePreferenceStore?
-    let playbackHardwarePreferences: PlaybackHardwarePreferenceStore?
-    let mobileNetworkPreferences: MobileNetworkPreferenceStore?
-    let automaticDownloadPreferences: AutomaticDownloadPreferenceStore?
-    let usage: StreamDownloadUsageStore?
+    var shownotesNetwork: ShownotesNetworkPolicy { owners.shownotesNetwork }
+    var speedPreferences: PlaybackSpeedPreferenceStore? { owners.speedPreferences }
+    var intervalPreferences: PlaybackIntervalPreferenceStore? { owners.intervalPreferences }
+    var sleepTimerPreferences: SleepTimerPreferenceStore? { owners.sleepTimerPreferences }
+    var playbackQueuePreferences: PlaybackQueuePreferenceStore? { owners.playbackQueuePreferences }
+    var playbackHardwarePreferences: PlaybackHardwarePreferenceStore? { owners.playbackHardwarePreferences }
+    var mobileNetworkPreferences: MobileNetworkPreferenceStore? { owners.mobileNetworkPreferences }
+    var automaticDownloadPreferences: AutomaticDownloadPreferenceStore? { owners.automaticDownloadPreferences }
+    var usage: StreamDownloadUsageStore? { owners.usage }
     let localFolders: LocalFolderCoordinator?
     let localFolderPicker = LocalFolderPicker()
     let allEpisodesFilterLabel = Appearance.label(nil, size: 12)
@@ -175,9 +171,9 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     /// §6.8), and the episode whose podcast was last asked for.
     var heldPlayerFeed: (episode: Int64, feed: LibraryFeed)?
     var heldPlayerFeedRequest: Int64?
-    let queueInteractionPreferences: QueueInteractionPreferenceStore?
+    var queueInteractionPreferences: QueueInteractionPreferenceStore? { owners.queueInteractionPreferences }
     /// The global new-episodes action, enqueue location and Keep sorted (PROTOCOL §15.4).
-    let accountPolicy: AccountPolicy
+    var accountPolicy: AccountPolicy { owners.accountPolicy }
     var queueDragController: QueueDragController?
     var queueMoveTask: Task<Void, Never>?
     var queuePresentationID = UUID()
@@ -188,7 +184,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     }
     var queueVisible: Bool { if case .destination(.queue) = path.last { true } else { false } }
     private var playbackEvents: Task<Void, Never>?
-    private let castRuntime: CastApplicationRuntime?
+    private var castRuntime: CastApplicationRuntime? { owners.castRuntime }
     private var castObservation: CastChooserCancellation?
     var playerView: PlayerView?
     /// A single screen may attach the shared session layer across application scenes.
@@ -249,22 +245,24 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     /// Source `EpisodesSurpriseSection.seed`: process-wide, drawn once and by Shuffle only.
     static var homeSurpriseSeed: Int32 = 0
     /// `HomePreferences` (installed per scene).
-    var homePreferences: HomeSectionPreferenceStore?
+    var homePreferences: HomeSectionPreferenceStore? { get { owners.homePreferences } set { owners.homePreferences = newValue } }
     /// Inbox and Episodes sorts (Favorites follows Episodes) and the Remove-all prompt choice.
-    var episodeListPreferences: EpisodeListPreferenceStore?
+    var episodeListPreferences: EpisodeListPreferenceStore? { get { owners.episodeListPreferences } set { owners.episodeListPreferences = newValue } }
     /// Settings → Notifications switches (installed per scene).
-    var notificationPreferences: NotificationPreferenceStore?
+    var notificationPreferences: NotificationPreferenceStore? { get { owners.notificationPreferences } set { owners.notificationPreferences = newValue } }
     /// Theme, Full black and Use episode cover (installed per scene; `LibraryViewController+Interface.swift`).
-    var interfacePreferences: InterfacePreferenceStore? { didSet { observeInterfacePreferences() } }
+    var interfacePreferences: InterfacePreferenceStore? { get { owners.interfacePreferences } set { owners.interfacePreferences = newValue; observeInterfacePreferences() } }
     /// Settings search history (installed per scene; kept in memory when absent).
-    var settingsSearchHistory: SettingsSearchHistoryStore?
+    var settingsSearchHistory: SettingsSearchHistoryStore? { get { owners.settingsSearchHistory } set { owners.settingsSearchHistory = newValue } }
     lazy var settingsSearchHistoryFallback = SettingsSearchHistoryStore()
     /// The Download log sheet on screen or waiting to be shown, so a notification tap never adds a second one.
     weak var downloadLogSheet: DownloadLogController?
     var episodeListFallback = EpisodeListPreferences()
     var episodeLists: EpisodeListPreferences { episodeListPreferences?.value ?? episodeListFallback }
     /// Subscriptions/Archive/drawer order, counter, filter, titles and columns (installed per scene).
-    var subscriptionPreferences: SubscriptionDisplayPreferenceStore? { didSet { if isViewLoaded { rebuildDrawer() } } }
+    var subscriptionPreferences: SubscriptionDisplayPreferenceStore? {
+        get { owners.subscriptionPreferences } set { owners.subscriptionPreferences = newValue; if isViewLoaded { rebuildDrawer() } }
+    }
     var subscriptionFallback = SubscriptionDisplayPreferences()
     /// Subscriptions/Archive multi-select (feed ids), its screen and its floating actions.
     var subscriptionSelection = EpisodeListSelection()
@@ -303,6 +301,8 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     var lastEpisodeActionDeletion: Task<Void, Never>?
     var lastEpisodeActionReconciliation: Task<Void, Never>?
     var episodeActionDeletionWait: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
+    /// Edit feed URL's fifteen-second guard (`FeedURLConfirmationCountdown`); mounted tests give it their own clock.
+    var makeFeedURLCountdown: () -> FeedURLConfirmationCountdown = { .init() }
     // A persistence boundary lets mounted tests suspend an action while real data reloads.
     var beforeEpisodeActionCommit: (@MainActor () async throws -> Void)?
 
@@ -483,11 +483,17 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     let synchronizationSettings: SynchronizationSettingsPresentation?
     var nextcloudRestoration: NextcloudAuthenticationRestoration?
     /// The application owns library replacement and the graph restart (installed per scene).
-    var importDatabase: (@MainActor (URL) async throws -> Void)?
-    var restartApplication: (() -> Void)?
+    var importDatabase: (@MainActor (URL) async throws -> Void)? { get { owners.importDatabase } set { owners.importDatabase = newValue } }
+    var restartApplication: (() -> Void)? { get { owners.restartApplication } set { owners.restartApplication = newValue } }
     /// Automatic database export owner (installed per scene).
     var automaticBackup: AutomaticDatabaseExportRuntime? {
-        didSet { automaticBackup?.onChange = { [weak self] in self?.automaticBackupChanged() } }
+        get { owners.automaticBackup } set { owners.automaticBackup = newValue; observeAutomaticBackup() }
+    }
+    /// The main screen redraws Backup & restore as the export's state changes; a preview never shows that page and
+    /// leaves the owner's one change hook to the main screen.
+    private func observeAutomaticBackup() {
+        guard !isPreview else { return }
+        automaticBackup?.onChange = { [weak self] in self?.automaticBackupChanged() }
     }
     private func automaticBackupChanged() {
         if case .settings(.importExport)? = path.last { render() }
@@ -565,7 +571,6 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
         return whole
     }
     /// The statistics units of the loaded library (schema 20): Home's classics count them as rows, as Android does.
-    var statisticsUnits: [Int64: [LibraryStatisticsUnit]] { mirror.statisticsUnits }
     /// Changes whenever the library the screens show changes.
     var libraryRevision: UInt64 = 0
     /// The download jobs and library the Downloads list was last checked against.
@@ -604,7 +609,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     private(set) var rootDestination = NavigationDestination.home
     private(set) var rootNavigationTag = NavigationDestination.home.rawValue
     private var recordedStartup = false
-    let statisticsPreferences: StatisticsPreferenceStore?
+    var statisticsPreferences: StatisticsPreferenceStore? { owners.statisticsPreferences }
     let subscriptionStatistics: SubscriptionStatisticsLoader?
     // The Years and Downloads pages and the screen's current tab (never stored).
     let yearStatistics: StatisticsPageLoader<YearsStatisticsSnapshot>?
@@ -749,9 +754,9 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     }
     var layoutPopup: (() -> Void)?
     var fetchTask: Task<Void, Never>?
-    let feedAuthentication: FeedAuthentication?
+    var feedAuthentication: FeedAuthentication? { owners.feedAuthentication }
     private var renderedSize = CGSize.zero
-    let navigationPreferences: NavigationPreferenceStore?
+    var navigationPreferences: NavigationPreferenceStore? { owners.navigationPreferences }
     private var configuration: NavigationConfiguration { navigationPreferences?.value.configuration ?? .init() }
     var bottomNavigationEnabled: Bool { !isPreview && (navigationPreferences?.value.bottomNavigation ?? true) }
     private var navigationEvents: Task<Void, Never>?
@@ -772,18 +777,36 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     private var persistentDrawer: Bool { !isPreview && !bottomNavigationEnabled && min(view.bounds.width, view.bounds.height) >= 720 }
 
 
-    init(library: FeedLibraryStore?, startupError: Error?, downloads: DownloadCoordinator?, playback: PlaybackCoordinator?, timeDisplayPreferences: TimeDisplayPreferenceStore?, navigationPreferences: NavigationPreferenceStore?, speedPreferences: PlaybackSpeedPreferenceStore?, mobileNetworkPreferences: MobileNetworkPreferenceStore?, usage: StreamDownloadUsageStore?, loadSnapshot: (@Sendable () async throws -> FeedLibrarySnapshot)? = nil, feedDeletion: FeedDeletionCoordinator? = nil, manualRefresh: ManualFeedRefreshCoordinator? = nil, podcastSearch: PodcastSearchClient = .init(), previewFeedID: Int64? = nil, feedAuthentication: FeedAuthentication? = nil, automaticDownloadPreferences: AutomaticDownloadPreferenceStore? = nil, downloadPreferences: DownloadPreferenceStore? = nil, inboxSwipePreferences: SwipePreferenceStore? = nil, allEpisodesFilterPreferences: AllEpisodesFilterPreferenceStore? = nil, proxyPreferences: ProxyPreferenceStore? = nil, proxyTransport: (any FeedHTTPTransport)? = nil, transcriptLoader: TranscriptLoader? = nil, chapterAccess: EpisodeChapterAccess? = nil, intervalPreferences: PlaybackIntervalPreferenceStore? = nil, sleepTimerPreferences: SleepTimerPreferenceStore? = nil, shownotesScroll: ShownotesScrollStore? = nil, shownotesNetwork: ShownotesNetworkPolicy = .unrestricted, playbackQueuePreferences: PlaybackQueuePreferenceStore? = nil, playbackHardwarePreferences: PlaybackHardwarePreferenceStore? = nil, queueInteractionPreferences: QueueInteractionPreferenceStore? = nil, queueEffects: (@MainActor @Sendable () async throws -> Void)? = nil, castRuntime: CastApplicationRuntime? = nil, synchronizationAccounts: SynchronizationAccounts? = nil, synchronization: SynchronizationCoordinator? = nil, synchronizationDelivery: SynchronizationDelivery? = nil, statisticsPreferences: StatisticsPreferenceStore? = nil, accountPolicy: AccountPolicy? = nil, refreshNetwork: @escaping @Sendable () async throws -> DownloadNetworkState = { try await DownloadNetworkMonitor.shared.observedState() }, serverAccounts: ServerAccounts? = (UIApplication.shared.delegate as? AppDelegate)?.serverAccounts) {
-        if let library, let synchronizationAccounts, let synchronization, let synchronizationDelivery {
-            synchronizationSettings = SynchronizationSettingsPresentation(store: library, accounts: synchronizationAccounts, coordinator: synchronization, delivery: synchronizationDelivery,
-                                                                          server: serverAccounts)
+    /// A screen made without the application (view tests): the owners it gives, with their defaults
+    /// (`LibraryScreenOwners.init`). `loadSnapshot`: an injected library in place of the store's reads.
+    convenience init(library: FeedLibraryStore?, startupError: Error?, downloads: DownloadCoordinator?, playback: PlaybackCoordinator?, timeDisplayPreferences: TimeDisplayPreferenceStore?, navigationPreferences: NavigationPreferenceStore?, speedPreferences: PlaybackSpeedPreferenceStore?, mobileNetworkPreferences: MobileNetworkPreferenceStore?, usage: StreamDownloadUsageStore?, loadSnapshot: (@Sendable () async throws -> FeedLibrarySnapshot)? = nil, feedDeletion: FeedDeletionCoordinator? = nil, manualRefresh: ManualFeedRefreshCoordinator? = nil, podcastSearch: PodcastSearchClient = .init(), previewFeedID: Int64? = nil, feedAuthentication: FeedAuthentication? = nil, automaticDownloadPreferences: AutomaticDownloadPreferenceStore? = nil, downloadPreferences: DownloadPreferenceStore? = nil, inboxSwipePreferences: SwipePreferenceStore? = nil, allEpisodesFilterPreferences: AllEpisodesFilterPreferenceStore? = nil, proxyPreferences: ProxyPreferenceStore? = nil, proxyTransport: (any FeedHTTPTransport)? = nil, transcriptLoader: TranscriptLoader? = nil, chapterAccess: EpisodeChapterAccess? = nil, intervalPreferences: PlaybackIntervalPreferenceStore? = nil, sleepTimerPreferences: SleepTimerPreferenceStore? = nil, shownotesScroll: ShownotesScrollStore? = nil, shownotesNetwork: ShownotesNetworkPolicy = .unrestricted, playbackQueuePreferences: PlaybackQueuePreferenceStore? = nil, playbackHardwarePreferences: PlaybackHardwarePreferenceStore? = nil, queueInteractionPreferences: QueueInteractionPreferenceStore? = nil, queueEffects: (@MainActor @Sendable () async throws -> Void)? = nil, castRuntime: CastApplicationRuntime? = nil, synchronizationAccounts: SynchronizationAccounts? = nil, synchronization: SynchronizationCoordinator? = nil, synchronizationDelivery: SynchronizationDelivery? = nil, statisticsPreferences: StatisticsPreferenceStore? = nil, accountPolicy: AccountPolicy? = nil, refreshNetwork: @escaping @Sendable () async throws -> DownloadNetworkState = { try await DownloadNetworkMonitor.shared.observedState() }, serverAccounts: ServerAccounts? = (UIApplication.shared.delegate as? AppDelegate)?.serverAccounts) {
+        self.init(owners: LibraryScreenOwners(library: library, downloads: downloads, playback: playback,
+            timeDisplayPreferences: timeDisplayPreferences, navigationPreferences: navigationPreferences, speedPreferences: speedPreferences,
+            mobileNetworkPreferences: mobileNetworkPreferences, usage: usage, feedDeletion: feedDeletion, manualRefresh: manualRefresh,
+            podcastSearch: podcastSearch, feedAuthentication: feedAuthentication, automaticDownloadPreferences: automaticDownloadPreferences,
+            downloadPreferences: downloadPreferences, inboxSwipePreferences: inboxSwipePreferences,
+            allEpisodesFilterPreferences: allEpisodesFilterPreferences, proxyPreferences: proxyPreferences, proxyTransport: proxyTransport,
+            transcriptLoader: transcriptLoader, chapterAccess: chapterAccess, intervalPreferences: intervalPreferences,
+            sleepTimerPreferences: sleepTimerPreferences, shownotesScroll: shownotesScroll, shownotesNetwork: shownotesNetwork,
+            playbackQueuePreferences: playbackQueuePreferences, playbackHardwarePreferences: playbackHardwarePreferences,
+            queueInteractionPreferences: queueInteractionPreferences, queueEffects: queueEffects, castRuntime: castRuntime,
+            synchronizationAccounts: synchronizationAccounts, synchronization: synchronization, synchronizationDelivery: synchronizationDelivery,
+            statisticsPreferences: statisticsPreferences, accountPolicy: accountPolicy, refreshNetwork: refreshNetwork, serverAccounts: serverAccounts),
+            startupError: startupError, previewFeedID: previewFeedID, loadSnapshot: loadSnapshot)
+    }
+
+    /// A library's screen from its owners: the main screen of a window, or, with `previewFeedID`, the preview of a
+    /// podcast over it, which reads only that podcast.
+    init(owners: LibraryScreenOwners, startupError: Error? = nil, previewFeedID: Int64? = nil,
+         loadSnapshot: (@Sendable () async throws -> FeedLibrarySnapshot)? = nil) {
+        self.owners = owners
+        let library = owners.library, queueEffects = owners.queueEffects
+        if previewFeedID == nil, let library, let accounts = owners.synchronizationAccounts, let synchronization = owners.synchronization,
+           let delivery = owners.synchronizationDelivery {
+            synchronizationSettings = SynchronizationSettingsPresentation(store: library, accounts: accounts, coordinator: synchronization,
+                                                                          delivery: delivery, server: owners.serverAccounts)
         } else { synchronizationSettings = nil }
-        self.chapterAccess = chapterAccess
-        self.automaticDownloadPreferences = automaticDownloadPreferences
-        self.feedAuthentication = feedAuthentication ?? library.map { FeedAuthentication(store: $0) }
         self.previewFeedID = previewFeedID
-        self.podcastSearch = podcastSearch
-        self.library = library
-        self.statisticsPreferences = statisticsPreferences
         if let library { subscriptionStatistics = SubscriptionStatisticsLoader(store: library) }
         else if let loadSnapshot {
             subscriptionStatistics = SubscriptionStatisticsLoader(readStatistics: {
@@ -800,16 +823,12 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
             else { nil }
         yearStatistics = statisticsRows.map { StatisticsPageLoader(readStatistics: $0, make: { YearsStatisticsSnapshot(feeds: $0.feeds, units: $0.units) }) }
         downloadStatistics = statisticsFeeds.map { StatisticsPageLoader(read: $0, make: DownloadStatisticsSnapshot.init(feeds:)) }
-        self.loadSnapshot = loadSnapshot ?? library.map { library in
-            { @Sendable in
-                if let queueEffects { try await queueEffects() }
-                else { _ = try await library.consumeFeedRefreshQueueEffects() }
-                return try await library.snapshot()
-            }
-        }
-        self.queueEffects = queueEffects
         if let loadSnapshot { loadScreen = { LibraryScreenSnapshot(snapshot: try await loadSnapshot()) } }
-        else {
+        else if let previewFeedID, let library {
+            // A preview reads its podcast (and the queue's membership) at each reload, nothing of the other podcasts; it
+            // leaves the refresh's queue effects to the main screen.
+            loadScreen = { LibraryScreenSnapshot(snapshot: try await library.previewSnapshot(feedID: previewFeedID)) }
+        } else {
             loadScreen = library.map { library in
                 { @Sendable in
                     if let queueEffects { try await queueEffects() }
@@ -823,31 +842,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
             if let library { screenUpdater = LibraryScreenUpdater(subscription: library.changes.subscribe()) }
         }
         self.startupError = startupError
-        self.downloads = downloads
-        self.downloadPreferences = downloadPreferences
-        self.inboxSwipePreferences = inboxSwipePreferences
-        self.allEpisodesFilterPreferences = allEpisodesFilterPreferences
-        self.proxyPreferences = proxyPreferences; self.proxyTransport = proxyTransport ?? URLSessionFeedTransport()
-        self.transcriptLoader = transcriptLoader ?? TranscriptLoader(transport: proxyTransport ?? URLSessionFeedTransport(),
-            cache: URLCache(memoryCapacity: 8 * 1024 * 1024, diskCapacity: 0),
-            userAgent: HTTPUserAgent.current, admission: .unrestricted)
-        self.feedDeletion = feedDeletion
-        self.manualRefresh = manualRefresh
-        self.refreshNetwork = refreshNetwork
-        self.playback = playback
-        self.timeDisplayPreferences = timeDisplayPreferences
-        self.shownotesScroll = shownotesScroll
-        self.shownotesNetwork = shownotesNetwork
-        self.speedPreferences = speedPreferences
-        self.intervalPreferences = intervalPreferences
-        self.queueInteractionPreferences = queueInteractionPreferences
-        let accountPolicy = accountPolicy ?? .standalone(download: downloadPreferences, queue: queueInteractionPreferences)
-        self.accountPolicy = accountPolicy
-        self.sleepTimerPreferences = sleepTimerPreferences; self.playbackQueuePreferences = playbackQueuePreferences
-        self.playbackHardwarePreferences = playbackHardwarePreferences
-        self.mobileNetworkPreferences = mobileNetworkPreferences
-        self.navigationPreferences = navigationPreferences
-        self.usage = usage
+        let accountPolicy = owners.accountPolicy
         localFolders = library.map { LocalFolderCoordinator(store: $0,
             description: Appearance.text("local_feed_description"), author: Appearance.text("local_folder"), options: {
                 await MainActor.run {
@@ -856,21 +851,12 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
                     return options
                 }
             }) }
-        self.castRuntime = castRuntime
         super.init(nibName: nil, bundle: nil)
-        applyQueueInsertionSettings()
+        observeAutomaticBackup()
+        if owners.interfacePreferences != nil { observeInterfacePreferences() }
         if let library, let downloads, let playback, inboxSwipePreferences != nil {
-            let localFolders = self.localFolders
-            let coordinator = EpisodeSwipeCoordinator(store: library, downloads: downloads) { target in
-                switch target.media {
-                case .local:
-                    guard let localFolders else { throw FeedLibraryError.invalidMutation }
-                    return try await localFolders.deleteMedia(target: target, playback: playback,
-                        removeFromQueue: downloads.deletionRemovesFromQueue)
-                case .remote:
-                    return try await downloads.deleteDownloadedMedia(target: target, playback: playback)
-                }
-            }
+            let deletion = CapturedMediaDeletion(downloads: downloads, playback: playback, localFolders: localFolders)
+            let coordinator = EpisodeSwipeCoordinator(store: library, downloads: downloads, delete: deletion.delete)
             connectInboxSwipe(coordinator)
         }
         let start = startPage(existing: nil)
@@ -1407,7 +1393,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func forwardReloadToPreview(preservingEpisodeDetails: Bool, keepsUnchangedScreen: Bool) {
-        // A preview with a library keeps itself current from the same change sets.
+        // A preview reads its podcast again when the main screen reloads (it is not patched from change sets).
         if let preview = presentedViewController as? FeedPreviewController,
            let child = preview.contentController as? LibraryViewController {
             child.reloadLibrary(preservingEpisodeDetails: preservingEpisodeDetails, keepsUnchangedScreen: keepsUnchangedScreen)
@@ -2235,11 +2221,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
                 self?.showListEpisodeMenu(episode.id, feedID: feed.id, anchor: anchor, fraction: fraction, home: home)
             }
         }
-        if isDownloadsRow(episode.id, home: home) {
-            row.swipe = EpisodeRowSwipe(row: row, configuration: { [weak self] direction in
-                self?.downloadsSwipeConfiguration(direction, episodeID: episode.id, home: home)
-            }, accept: { [weak self] direction in self?.acceptDownloadsSwipe(direction, episodeID: episode.id, home: home) })
-        } else if swipeScreen(for: episode.id, home: home) != nil {
+        if swipeScreen(for: episode.id, home: home) != nil {
             row.swipe = EpisodeRowSwipe(row: row, configuration: { [weak self] direction in
                 guard self?.actionBindings[episode.id]?.model === model else { return nil }
                 return self?.inboxSwipeConfiguration(direction, episodeID: episode.id, home: home)
@@ -2334,7 +2316,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     /// What an interrupted database import or export became, until a person has seen it. Set by the scene.
     var takeRecoveryNotices: (() -> [LaunchNotice])?
     /// The database import's result dialog appeared. Set by the scene.
-    var importOutcomeShown: (() -> Void)?
+    var importOutcomeShown: (() -> Void)? { get { owners.importOutcomeShown } set { owners.importOutcomeShown = newValue } }
 
     /// Says so once this screen is in a scene a person sees (foreground and active): as it appears, or as its scene
     /// becomes active (at launch the screen may appear just before). It is shown for its whole time: a notice that

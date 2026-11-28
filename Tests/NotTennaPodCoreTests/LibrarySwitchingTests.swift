@@ -253,17 +253,22 @@ struct LibrarySwitchingTests {
     }
 
     /// The app's own conditions: a Cast receiver holding this library's media, or the app in the background, hold the
-    /// switch until they clear.
+    /// switch until they clear; no check runs it meanwhile, the player observer's re-checks included.
     @Test func castAndBackgroundHoldTheSwitch() async throws {
         let graph = try await Graph()
         graph.castBlocks = true
         try await graph.switcher.request(.server(Self.serverID), reason: .attach)
-        #expect(graph.restarts.isEmpty)
+        #expect(graph.restarts.isEmpty && graph.switcher.isPending)
         graph.castBlocks = false; graph.foreground = false
         #expect(await graph.switcher.attempt() == false)
+        #expect(graph.restarts.isEmpty && graph.switcher.isPending)
         graph.foreground = true
-        #expect(await graph.switcher.attempt())
-        #expect(graph.switcher.openLibrary == .server(Self.serverID))
+        // Checks run one after another, so when this one returns every check queued before it has run. The switch runs
+        // once, in the foreground: by this check, or by the observer's re-check queued just before it (this one then
+        // finds nothing pending).
+        let ranHere = await graph.switcher.attempt()
+        #expect(graph.restarts == ["stop while Optional(standalone)", "open \(Self.serverID)"], "this check ran it: \(ranHere)")
+        #expect(graph.switcher.openLibrary == .server(Self.serverID) && !graph.switcher.isPending)
         await graph.close()
     }
 

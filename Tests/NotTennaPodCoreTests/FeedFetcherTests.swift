@@ -237,7 +237,7 @@ struct FeedFetcherTests {
     }
 
     /// Any root other than rss/feed is a website on Android: TypeGetter hands it to jsoup, whose document
-    /// root is always <html> (Android oracle, Fixtures/HostileFeeds/expected/android.jsonl).
+    /// root is always <html> (Android on the device: the feed vectors' hostile-other-root.xml and hostile-unknown-root.xml).
     @Test func validationPreventsPartialOrTitlelessFeedsFromBeingPublished() async {
         for (xml, expected) in [
             ("<rss><channel/></rss>", FeedFetchError.missingFeedTitle),
@@ -335,14 +335,13 @@ struct FeedFetcherTests {
     }
 }
 
-/// A server library's fetches: what the subscribe flow accepts is what the parity parse
-/// reads, and the server's fetch bounds hold (64 MiB, one 120 s deadline for the fetch and its parse). Standalone
-/// fetching is unchanged.
+/// A server library's fetches: what the subscribe flow accepts is what the parse reads, and the server's fetch bounds
+/// hold (64 MiB, one 120 s deadline for the fetch and its parse). A standalone library's fetch has neither bound.
 @Suite struct ServerLibraryFetchTests {
     private let source = "http://example.test/feed"
 
-    /// Valid RSS the app's parser reads but the server's (and the parity) parser refuses: a `psc:chapter` outside
-    /// `psc:chapters` (`S/internal/feed/handlers.go`).
+    /// RSS Android refuses, and so the server's parser and every library's: a `psc:chapter` outside `psc:chapters`
+    /// (the server's `internal/feed/handlers.go`).
     static let refusedByParity = Data("""
         <?xml version="1.0"?><rss version="2.0" xmlns:psc="http://podlove.org/simple-chapters"><channel><title>Show</title>\
         <item><title>One</title><guid>g1</guid><psc:chapter start="00:00:01" title="Intro"/></item></channel></rss>
@@ -361,10 +360,17 @@ struct FeedFetcherTests {
         } catch FeedDocumentError.broken(let message) {
             #expect(!message.isEmpty, "a parser error, as the subscribe flow shows one")
         }
-        guard case .updated(let standalone) = try await fetch(Self.refusedByParity, parity: false, classifies: true) else {
-            Issue.record("standalone"); return
+        // Every library has one parse: a standalone library's subscribe flow and refresh refuse it as Android does (a
+        // chapter outside a chapter list is Java's NullPointerException in SimpleChapters, which FeedParserTask reports).
+        do {
+            _ = try await fetch(Self.refusedByParity, parity: false, classifies: true)
+            Issue.record("a standalone library's subscribe flow accepted a feed Android refuses")
+        } catch FeedDocumentError.broken(let message) {
+            #expect(message == ParityParseError.unreadableFeed, "\(message)")
         }
-        #expect(standalone.catalog == nil && standalone.feed.title == "Show", "a standalone library reads it as before")
+        await #expect(throws: FeedFetchError.parsing(.limitExceeded(ParityParseError.unreadableFeed))) {
+            _ = try await fetch(Self.refusedByParity, parity: false, classifies: false)
+        }
         // A website still goes to feed discovery, and a feed both read carries the parity catalog.
         await #expect(throws: FeedDocumentError.self) {
             _ = try await fetch(Data("<html><head><title>Site</title></head><body/></html>".utf8), parity: true, classifies: true)

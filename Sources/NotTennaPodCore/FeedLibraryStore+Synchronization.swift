@@ -16,27 +16,23 @@ extension FeedLibraryStore {
             let selected = SynchronizationActionPolicy.remoteOverridingLocal(actions, local: local)
             var queue = try loadQueue(), changed: [Int64] = []
             // The lowest-ID episode for each exact GUID and media URL, built once: matching each remote action by
-            // scanning and decoding the library took minutes on a first sync of a long history.
+            // scanning and decoding the library would take minutes on a first sync of a long history. Each action's GUID (or,
+            // without a valid one, media URL) is matched by its key index, every action in one statement
+            // (`LibrarySchema21.keys`, also while the background fill runs). Each value is a member of the actions' set,
+            // built once: the unfilled episodes are read once per kind, whatever the number of actions.
             var byGUID: [[UInt16]: (id: Int64, feedID: Int64)] = [:], byURL: [[UInt16]: (id: Int64, feedID: Int64)] = [:]
-            // With the derived keys complete, each action is matched by the GUID or media URL index.
-            let keyed = keyedReads
-            func lowest(_ column: String, _ value: String) throws -> (id: Int64, feedID: Int64)? {
-                guard let row = try database.rows("SELECT id, feed_id FROM episode_list_keys WHERE \(column) = ? AND hidden = 0 ORDER BY id LIMIT 1",
-                                                  [.text(value)]).first, let id = row[0].integer, let feed = row[1].integer else { return nil }
-                return (id, feed)
-            }
-            if !selected.isEmpty && !keyed {
-                for feed in try loadFeeds() {
-                    for episode in feed.episodes {
-                        func keep(_ text: String?, in table: inout [[UInt16]: (id: Int64, feedID: Int64)]) {
-                            guard let text else { return }
-                            let key = Array(text.utf16)
-                            if let existing = table[key], existing.id < episode.id { return }
-                            table[key] = (episode.id, feed.id)
-                        }
-                        keep(episode.details.identifier, in: &byGUID)
-                        keep(episode.details.media?.url, in: &byURL)
-                    }
+            if !selected.isEmpty {
+                let guids = selected.compactMap { SynchronizationActionPolicy.validGUID($0.guid) }
+                let urls = selected.filter { SynchronizationActionPolicy.validGUID($0.guid) == nil }.map(\.episode)
+                func list(_ values: [String]) -> LibrarySQLValue { .text(ContractJSON.array(values.map(ContractJSON.string)).canonicalText) }
+                let matches = LibrarySchema21.keys {
+                    "SELECT 'g' AS kind, k.guid AS value, k.id AS id, k.feed_id AS feed_id FROM \($0) k WHERE k.guid IN (SELECT value FROM json_each(?1)) AND k.hidden = 0"
+                        + " UNION ALL SELECT 'u', k.media_url, k.id, k.feed_id FROM \($0) k WHERE k.media_url IN (SELECT value FROM json_each(?2)) AND k.hidden = 0"
+                }
+                // The lowest ID of each value; its feed is that row's (SQLite takes a bare column from the min row).
+                for row in try database.rows("SELECT kind, value, min(id), feed_id FROM (\(matches)) GROUP BY kind, value", [list(guids), list(urls)]) {
+                    guard let value = row[1].text, let id = row[2].integer, let feed = row[3].integer else { continue }
+                    if row[0].text == "g" { byGUID[Array(value.utf16)] = (id, feed) } else { byURL[Array(value.utf16)] = (id, feed) }
                 }
             }
             for action in selected {
@@ -46,8 +42,7 @@ extension FeedLibraryStore {
                 guard milliseconds >= 0, milliseconds <= Int64(Int32.max) else { continue }
                 let guid = SynchronizationActionPolicy.validGUID(action.guid)
                 // A valid GUID matches only by GUID; otherwise the media URL is matched.
-                let match = keyed ? try (guid.map { try lowest("guid", $0) } ?? lowest("media_url", action.episode))
-                    : guid.map { byGUID[Array($0.utf16)] } ?? byURL[Array(action.episode.utf16)]
+                let match = guid.map { byGUID[Array($0.utf16)] } ?? byURL[Array(action.episode.utf16)]
                 guard let match, var episode = try loadEpisode(match.id), let media = episode.details.media else { continue }
                 let id = match.id, feedID = match.feedID
                 episode.userState.positionMilliseconds = Int32(milliseconds)

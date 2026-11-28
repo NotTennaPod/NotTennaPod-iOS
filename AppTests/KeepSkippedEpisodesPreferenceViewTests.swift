@@ -241,7 +241,7 @@ struct KeepSkippedEpisodesPreferenceViewTests {
         try #require(index + 1 < arguments.count && UUID(uuidString: arguments[index + 1]) != nil)
         try #require(arguments.contains("-test-muted-playback"))
         let app = try #require(UIApplication.shared.delegate as? AppDelegate)
-        try #require(app.startupError == nil)
+        try #require(app.libraryStartup.isStarted)
         let store = try #require(app.library), playback = try #require(app.playback)
         let queue = try #require(app.playbackQueuePreferences), downloads = try #require(app.downloadPreferences)
         let deletion = try #require(app.feedDeletion)

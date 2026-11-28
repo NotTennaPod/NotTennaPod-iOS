@@ -16,7 +16,7 @@ extension LibraryViewController {
         }
         let settings = FeedSettingsView(feed: feed, deletionPreferences: downloadPreferences?.value.playbackEnd ?? .init(),
             globalNewEpisodesAction: accountPolicy.newEpisodesAction, globalAutoDownload: automaticDownloadPreferences?.value.global ?? false,
-            serverLibrary: library?.isServerLibraryAtOpen ?? false)
+            serverLibrary: library?.isServerLibrary ?? false)
         settings.onAction = { [weak self] action in
             guard let self, library != nil else { return }
             switch action {
@@ -114,7 +114,7 @@ extension LibraryViewController {
                       case .feedSettings(let currentID) = path.last, currentID == feedID,
                       presentedViewController == nil else { return }
                 // In a server library automatic download never forces the Inbox (PROTOCOL §9.10): the action stays the person's.
-                if !library.isServerLibraryAtOpen, feed.newEpisodeActionIsAutomatic(globalAutoDownload: automaticDownloadPreferences?.value.global ?? false) {
+                if !library.isServerLibrary, feed.newEpisodeActionIsAutomatic(globalAutoDownload: automaticDownloadPreferences?.value.global ?? false) {
                     if showSnackbar(Appearance.text("feed_new_episodes_action_snackbar")) {
                         visibleSnackbar?.accessibilityIdentifier = "feedNewEpisodesSnackbar"
                     }

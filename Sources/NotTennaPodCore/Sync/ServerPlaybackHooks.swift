@@ -14,8 +14,8 @@ extension FeedLibraryStore {
     @discardableResult
     func recordPlaybackIntent(sessionID: UUID, positionMilliseconds: Int32, durationMilliseconds: Int32, baseline: UUID,
                               intentional: Bool, now: Date = Date()) throws -> Bool {
-        guard serverContext != nil, intentional, let live = try liveSyncSession(local: sessionID),
-              live.state == .pending || (live.state == .open && live.incarnation == playbackIncarnation) else { return false }
+        guard isServerLibrary, intentional, let live = try liveSyncSession(local: sessionID),
+              live.state == .pending || (live.state == .open && live.incarnation == serverState.playbackIncarnation) else { return false }
         let time = try milliseconds(now)
         // Durable: a start or claim is never lost (PROTOCOL §8.1).
         return try write(.playbackSave, durable: true, now: now) {
@@ -30,7 +30,7 @@ extension FeedLibraryStore {
     /// same baseline; the local session's start moves to the target, so the jump is not counted as listening. Returns
     /// the rebased local session after a takeover, nil otherwise (the seek is then part of the open session).
     func recordSeekIntent(sessionID: UUID, from: Int32, to: Int32, wantsPlayback: Bool, now: Date = Date()) throws -> LibraryPlaybackSession? {
-        guard serverContext != nil else { return nil }
+        guard isServerLibrary else { return nil }
         if !wantsPlayback {
             // A paused seek is the person's choice against what this phone knows now: a version already here (an adoption
             // still queued, or one found to be a rebaseline) is decided by it and never adopted over it later.
@@ -38,7 +38,7 @@ extension FeedLibraryStore {
             return nil
         }
         guard let local = try playbackSession(), local.id == sessionID,
-              let live = try liveSyncSession(local: sessionID), live.state == .open, live.incarnation == playbackIncarnation,
+              let live = try liveSyncSession(local: sessionID), live.state == .open, live.incarnation == serverState.playbackIncarnation,
               case .adopt = try positionCheck(episodeID: local.episodeID) else { return nil }
         let time = try milliseconds(now)
         return try write(.playbackSave, durable: true, now: now) { () throws -> LibraryPlaybackSession? in
@@ -46,13 +46,13 @@ extension FeedLibraryStore {
                   case .adopt(let waiting, let version) = try positionCheck(episodeID: local.episodeID) else { return nil }
             var transitions = try transitionState()
             let previous = transitions.current?.episodeID == local.episodeID ? transitions.current : nil
-            old.addSave(position: from, time: time, incarnation: playbackIncarnation)
+            old.addSave(position: from, time: time, incarnation: serverState.playbackIncarnation)
             old.end = .init(op: ContractIdentity.randomUUID(), reason: "superseded", completed: false, thresholdMs: 0, removeFromQueue: false,
-                            history: false, time: time, dependencies: waiting.provenance, incarnation: playbackIncarnation, recorded: false,
+                            history: false, time: time, dependencies: waiting.provenance, incarnation: serverState.playbackIncarnation, recorded: false,
                             sequence: transitions.next())
             old.state = .sealed
             try storeSyncSession(old, journal)
-            var new = ServerSyncSession(localSession: sessionID, episodeID: local.episodeID, incarnation: playbackIncarnation, start: to)
+            var new = ServerSyncSession(localSession: sessionID, episodeID: local.episodeID, incarnation: serverState.playbackIncarnation, start: to)
             new.state = .open
             new.startTime = time
             new.exportedAt = time
@@ -65,7 +65,7 @@ extension FeedLibraryStore {
             }
             new.claims = [new.startOp]
             new.startSequence = transitions.next()
-            new.addSave(position: to, time: time, incarnation: playbackIncarnation)
+            new.addSave(position: to, time: time, incarnation: serverState.playbackIncarnation)
             try storeSyncSession(new, journal)
             let rebased = try rebasePlaybackSession(local, to: to)
             // The superseded version is settled: this takeover decided against it.
@@ -81,7 +81,10 @@ extension FeedLibraryStore {
     /// A paused seek's settlement (PROTOCOL §8.6): the version the paused player could adopt or rebaseline now becomes its
     /// settled baseline, so a later check finds nothing new in it and the person's position stands. Nothing is recorded.
     private func settleChosenVersion(sessionID: UUID, now: Date) throws {
-        guard !adoptionFaults.contains(.ignoreChosenSeek), let local = try playbackSession(), local.id == sessionID else { return }
+#if NTP_TEST_SEAMS
+        if adoptionFaults.contains(.ignoreChosenSeek) { return }
+#endif
+        guard let local = try playbackSession(), local.id == sessionID else { return }
         let episodeID = local.episodeID
         switch try positionCheck(episodeID: episodeID) {
         case .none: return
@@ -143,7 +146,7 @@ extension FeedLibraryStore {
     /// 7. another lineage or generation (a restored or replaced server, a new subscription), or no baseline: adopt only
     ///    listening newer than everything known (`listenedHighWater` and this device's own listening), else rebaseline.
     func positionCheck(episodeID: Int64) throws -> AdoptionCheck {
-        guard serverContext != nil, let wire = try wireEpisode(local: episodeID),
+        guard let wire = try wireEpisode(local: episodeID),
               let row = try database.rows("SELECT value, provenance FROM ntp_records WHERE entity = 'episode' AND id = ? AND field_group = 'position'", [.text(wire)]).first,
               let data = row[0].data else { return .none }
         let record = try ContractJSON.decode(data)
@@ -152,23 +155,35 @@ extension FeedLibraryStore {
         let sessions = try ServerSyncSession.load(database, episode: episodeID)
         guard let version = try positionVersion(episodeID, wire: wire, record: record, provenance: row[1].text) else { return .none }
         if try pendingOwnPositionIntent(episodeID, wire: wire, sessions: sessions) {
-            return adoptionFaults.contains(.rebaselineWhilePending) ? .rebaseline(version) : .none
+#if NTP_TEST_SEAMS
+            if adoptionFaults.contains(.rebaselineWhilePending) { return .rebaseline(version) }
+#endif
+            return .none
         }
         let transition = try transitionState().current.flatMap { $0.episodeID == episodeID ? $0 : nil }
+#if NTP_TEST_SEAMS
+        let lastPlayedIsVersion = adoptionFaults.contains(.lastPlayedIsVersion)
+#else
+        let lastPlayedIsVersion = false
+#endif
         if try database.scalar("SELECT count(*) FROM ntp_nodes WHERE node_id = ? AND kind IN ('local', 'draft')", [.text(claim)]) > 0
             || sessions.contains(where: { $0.claims.contains(claim) }) {
             // Already the settled baseline: nothing to write again.
             if let observed = transition?.observed, observed.settled,
-               observed.sameVersion(as: version, lastPlayed: adoptionFaults.contains(.lastPlayedIsVersion)) { return .none }
+               observed.sameVersion(as: version, lastPlayed: lastPlayedIsVersion) { return .none }
             return .rebaseline(version)
         }
         let provenance = (row[1].text.flatMap { try? ContractJSON.decode(Data($0.utf8)).arrayValue } ?? []).compactMap(\.stringValue)
             .filter(ContractIdentity.isUUID)
         let waiting = WaitingPosition(position: max(0, position), claim: claim, provenance: provenance)
         if let observed = transition?.observed {
+#if NTP_TEST_SEAMS
             var seen = observed
             if adoptionFaults.contains(.ignoreProvenance) { seen.provenance = version.provenance }
-            if seen.settled, seen.sameVersion(as: version, lastPlayed: adoptionFaults.contains(.lastPlayedIsVersion)) { return .none }
+#else
+            let seen = observed
+#endif
+            if seen.settled, seen.sameVersion(as: version, lastPlayed: lastPlayedIsVersion) { return .none }
             if observed.sameLineage(as: version) { return .adopt(waiting, version) }
         } else if let transition, let standing = transition.claim {
             // A transition persisted before baselines: the claim the player stood under at the position it took under it is
@@ -177,12 +192,15 @@ extension FeedLibraryStore {
             return .adopt(waiting, version)
         }
         let known = max(transition?.listenedHighWater ?? 0, ownListening(sessions))
+#if NTP_TEST_SEAMS
         if adoptionFaults.contains(.alwaysAdopt) { return .adopt(waiting, version) }
         if adoptionFaults.contains(.neverAdopt) { return .rebaseline(version) }
+#endif
         return (version.lastPlayed ?? 0) > known ? .adopt(waiting, version) : .rebaseline(version)
     }
 
-    /// Test-only faults in the decision (mutation checks): each must fail a named witness.
+#if NTP_TEST_SEAMS
+    /// Test-only faults in the decision (mutation checks): each must fail a named witness. Test builds only.
     enum AdoptionFault: Hashable, Sendable {
         /// A change of the separate last played record alone makes the position record a new version.
         case lastPlayedIsVersion
@@ -219,10 +237,11 @@ extension FeedLibraryStore {
     }
 
     func setAdoptionFaultsForTesting(_ faults: Set<AdoptionFault>) { adoptionFaults = faults }
+#endif
 
     /// The version of the episode's position record now, settled; nil without a mapping.
     func positionVersion(_ episodeID: Int64) throws -> ServerObservedPosition? {
-        guard serverContext != nil, let wire = try wireEpisode(local: episodeID) else { return nil }
+        guard let wire = try wireEpisode(local: episodeID) else { return nil }
         let row = try database.rows("SELECT value, provenance FROM ntp_records WHERE entity = 'episode' AND id = ? AND field_group = 'position'", [.text(wire)]).first
         let record = try row?[0].data.map { try ContractJSON.decode($0) }
         return try positionVersion(episodeID, wire: wire, record: record, provenance: row?[1].text)
@@ -250,7 +269,6 @@ extension FeedLibraryStore {
     /// This device's own position intent on the episode is still pending (PROTOCOL §8.6: adoption waits for a view that
     /// includes it): an unretired claim or register overlay, an owed start, an owed resume claim.
     func pendingOwnPositionIntent(_ episodeID: Int64) throws -> Bool {
-        guard serverContext != nil else { return false }
         return try pendingOwnPositionIntent(episodeID, wire: try wireEpisode(local: episodeID),
                                             sessions: ServerSyncSession.load(database, episode: episodeID))
     }
@@ -258,18 +276,21 @@ extension FeedLibraryStore {
     private func pendingOwnPositionIntent(_ episodeID: Int64, wire: String?, sessions: [ServerSyncSession]) throws -> Bool {
         if try database.scalar("SELECT count(*) FROM ntp_overlays WHERE entity = 'episode' AND id IN (?, ?) AND property = 'position' AND kind IN ('claim', 'register')",
                                [wire.map(LibrarySQLValue.text) ?? .null, .text("local-episode:\(episodeID)")]) > 0 { return true }
-        return sessions.contains { $0.owesServer && (!$0.startRecorded || $0.unexported.contains { $0.claim != nil }) }
+        // A session kept on this device owes the server nothing (PROTOCOL §6.13).
+        let refusals = try self.refusals()
+        return sessions.contains { refusals.state(session: $0.id) != .kept && (!$0.startRecorded || $0.unexported.contains { $0.claim != nil }) }
     }
 
     /// The newest listening this device journaled for the episode: its sessions' starts and listening saves. An end is not
     /// listening of its own (a passive seal at an adoption is stamped when it happens, not when anyone listened).
     func ownListening(_ episodeID: Int64) throws -> Int64 {
-        guard serverContext != nil else { return 0 }
         return ownListening(try ServerSyncSession.load(database, episode: episodeID))
     }
 
     private func ownListening(_ sessions: [ServerSyncSession]) -> Int64 {
+#if NTP_TEST_SEAMS
         if adoptionFaults.contains(.endsAreListening) { return sessions.reduce(0) { max($0, $1.startTime, $1.last?.time ?? 0, $1.end?.time ?? 0) } }
+#endif
         return sessions.reduce(0) { max($0, $1.startTime, $1.last?.time ?? 0) }
     }
 
@@ -290,15 +311,14 @@ extension FeedLibraryStore {
         }
     }
 
-    /// Whether the episode has a remote position to adopt (PROTOCOL §8.6).
-    public func serverAdoptionWaiting(episodeID: Int64) throws -> Bool { try serverAdoptionCheck(episodeID: episodeID) == .adopt }
-
     /// A rebaseline: the version is the player's baseline now; nothing moves, nothing is recorded. Checked again
     /// inside its transaction. Returns whether it was written.
     @discardableResult
     public func noteAdoptionBaseline(episodeID: Int64, now: Date = Date()) throws -> Bool {
-        guard serverContext != nil, case .rebaseline = try positionCheck(episodeID: episodeID),
-              !adoptionFaults.contains(.skipRebaselineWrite) else { return false }
+        guard case .rebaseline = try positionCheck(episodeID: episodeID) else { return false }
+#if NTP_TEST_SEAMS
+        if adoptionFaults.contains(.skipRebaselineWrite) { return false }
+#endif
         return try write(.playbackSave, durable: true, now: now) { () throws -> Bool in
             guard case .rebaseline(let version) = try positionCheck(episodeID: episodeID) else { return false }
             var transitions = try transitionState()
@@ -320,9 +340,9 @@ extension FeedLibraryStore {
     /// (`PlaybackCoordinator.adoptRemotePosition`), while the player is not playing; `stillPaused` is checked last, inside
     /// the transaction: when playback began meanwhile, nothing is written and nil is returned.
     public func adoptRemotePosition(episodeID: Int64, now: Date = Date(), stillPaused: @Sendable () -> Bool = { true }) throws -> Int32? {
-        guard serverContext != nil else { return nil }
         switch try positionCheck(episodeID: episodeID) {
         case .none:
+#if NTP_TEST_SEAMS
             if adoptionFaults.contains(.highWaterOnNone), let version = try positionVersion(episodeID) {
                 try write(.playbackSave, durable: true, now: now) {
                     var transitions = try transitionState()
@@ -332,6 +352,7 @@ extension FeedLibraryStore {
                     try storeTransitionState(transitions, journal)
                 }
             }
+#endif
             return nil
         case .rebaseline:
             try noteAdoptionBaseline(episodeID: episodeID, now: now)
@@ -355,7 +376,7 @@ extension FeedLibraryStore {
             if let local, var live = try liveSyncSession(local: local.id) {
                 if live.state == .open {
                     live.end = .init(op: ContractIdentity.randomUUID(), reason: "superseded", completed: false, thresholdMs: 0, removeFromQueue: false,
-                                     history: false, time: time, dependencies: waiting.provenance, incarnation: playbackIncarnation, recorded: false,
+                                     history: false, time: time, dependencies: waiting.provenance, incarnation: serverState.playbackIncarnation, recorded: false,
                                      sequence: transitions.next())
                     live.state = .sealed
                     try storeSyncSession(live, journal)
@@ -367,7 +388,7 @@ extension FeedLibraryStore {
             // An open session of an earlier opening (a restored player) is sealed the same way.
             for var open in try syncSessions("state = 'open' AND episode_id = ?", [.integer(episodeID)]) {
                 open.end = .init(op: ContractIdentity.randomUUID(), reason: "superseded", completed: false, thresholdMs: 0, removeFromQueue: false,
-                                 history: false, time: time, dependencies: waiting.provenance, incarnation: playbackIncarnation, recorded: false,
+                                 history: false, time: time, dependencies: waiting.provenance, incarnation: serverState.playbackIncarnation, recorded: false,
                                  sequence: transitions.next())
                 open.state = .sealed
                 try storeSyncSession(open, journal)
@@ -384,7 +405,7 @@ extension FeedLibraryStore {
             }
             if let local {
                 let rebased = try rebasePlaybackSession(local, to: adopted)
-                var pending = ServerSyncSession(localSession: rebased.id, episodeID: episodeID, incarnation: playbackIncarnation, start: adopted)
+                var pending = ServerSyncSession(localSession: rebased.id, episodeID: episodeID, incarnation: serverState.playbackIncarnation, start: adopted)
                 pending.observedClaim = waiting.claim
                 pending.startDependencies = waiting.provenance
                 try storeSyncSession(pending, journal)
@@ -407,8 +428,7 @@ extension FeedLibraryStore {
     /// The restart export and what earlier playback writes owe (PROTOCOL §8.2, §8.1), in one playback write, when
     /// either is waiting. Called when a server library opens and by the exchange before it pushes.
     public func flushServerPlayback() throws {
-        guard serverContext != nil else { return }
-        guard try playbackRestartPending || database.scalar("SELECT export_owed FROM ntp_library WHERE id = 1") == 1 else { return }
+        guard try serverState.playbackRestartPending || database.scalar("SELECT export_owed FROM ntp_library WHERE id = 1") == 1 else { return }
         try write(.playbackSave) {}
     }
 }

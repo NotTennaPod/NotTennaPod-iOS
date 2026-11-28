@@ -14,6 +14,19 @@ public struct ServerSyncLogEntry: Equatable, Sendable {
     public var date: Date { Date(timeIntervalSince1970: Double(time) / 1_000) }
 }
 
+/// A copy of the queue kept before a pull removed most of it (PROTOCOL §15), as the shared log shows it: when it was kept
+/// and its episodes' titles in queue order (nil for an episode without one).
+public struct ServerQueueSafeguard: Equatable, Sendable {
+    /// Milliseconds since 1970.
+    public var time: Int64
+    /// Nil when the stored copy cannot be read (damaged bytes): it is still listed, as unreadable.
+    public var titles: [String?]?
+
+    public init(time: Int64, titles: [String?]?) { self.time = time; self.titles = titles }
+
+    public var date: Date { Date(timeIntervalSince1970: Double(time) / 1_000) }
+}
+
 /// What the log may say about a server's answer or a failure (PROTOCOL §15.5: never payloads, passwords, tokens or secrets). A
 /// server's words are logged only when they are the protocol's own (PROTOCOL §10, §3 and 4): error codes, push
 /// result statuses, receipt outcomes and reasons, each from a fixed vocabulary; anything else, which may echo a password
@@ -122,6 +135,22 @@ public enum ServerSyncLog {
         }
     }
 
+    /// The queue copies kept in the last 30 days (`ServerArchive.logAge`), newest first, with their titles only. Each is
+    /// read on its own: one that cannot be read is listed without titles and hides none of the others. A library whose
+    /// sync database does not exist yet has none; reading never creates the file.
+    public static func queueSafeguards(syncDatabase url: URL, now: Date) throws -> [ServerQueueSafeguard] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let database = try SyncSQLite(url: url)
+        defer { try? database.close() }
+        guard try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'queue_safeguards'") > 0 else { return [] }
+        let since = Int64((now.timeIntervalSince1970 * 1_000).rounded(.down)) - ServerArchive.logAge
+        return try database.rows("SELECT time, record FROM queue_safeguards WHERE time >= ? ORDER BY id DESC", [.integer(since)]).map {
+            let record = $0[1].data.flatMap { try? ContractJSON.decode($0) }
+            return ServerQueueSafeguard(time: $0[0].integer ?? 0,
+                                        titles: record?["episodes"]?.arrayValue?.map { $0["title"]?.stringValue })
+        }
+    }
+
     private static let redactions: [(NSRegularExpression, String)] = [
         // URL userinfo (`scheme://user:password@host`), up to the last `@` before the path.
         (#"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/?#]*@"#, "$1"),
@@ -155,16 +184,28 @@ public enum ServerSyncLog {
     }
 
     /// The text the Share button exports: the header lines, an empty line, then one line per entry, newest first:
-    /// the time with its offset (unambiguous wherever it is read), what happened and the detail.
-    public static func shareText(_ entries: [ServerSyncLogEntry], header: [String], label: (String) -> String,
-                                 timeZone: TimeZone = .current) -> String {
+    /// the time with its offset (unambiguous wherever it is read), what happened and the detail. Then, after an empty
+    /// line, each queue copy kept (`queue_safeguard`), newest first, in the same form with its episode count, and its
+    /// episodes' titles in queue order, one per line; a copy that cannot be read is one fixed line, never its bytes.
+    public static func shareText(_ entries: [ServerSyncLogEntry], safeguards: [ServerQueueSafeguard] = [], header: [String],
+                                 label: (String) -> String, timeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss xxx"
-        let lines = entries.map { entry in
+        var lines = entries.map { entry in
             redacted("\(formatter.string(from: entry.date))  \(label(entry.kind))  \(entry.detail)")
+        }
+        if !safeguards.isEmpty { lines.append("") }
+        for safeguard in safeguards {
+            let line = "\(formatter.string(from: safeguard.date))  \(label("queue_safeguard"))  "
+            guard let titles = safeguard.titles else {
+                lines.append(redacted(line + "a copy that could not be read"))
+                continue
+            }
+            lines.append(redacted(line + (titles.count == 1 ? "1 episode" : "\(titles.count) episodes")))
+            for (index, title) in titles.enumerated() { lines.append(redacted("  \(index + 1). \(title ?? "?")")) }
         }
         return (header.map(redacted) + [""] + lines).joined(separator: "\n") + "\n"
     }

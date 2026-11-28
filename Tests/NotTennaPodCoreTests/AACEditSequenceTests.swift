@@ -57,8 +57,9 @@ import Testing
     /// Every captured edit case runs once. The four network routes (direct/proxy ×
     /// known/unknown length) rotate over profile, edit shape and start, so each route
     /// plays six cases, every edit shape meets every route, and both starts (including
-    /// the 1.5× speed check at 0 ms) meet every route. Edit-list handling does not
-    /// depend on the route, whose own behaviour other suites cover.
+    /// the 1.5× speed check at 0 ms) meet every route. This checks the native source on
+    /// its own; `StreamedMP4AppRouteTests` checks that the app's selection plays a streamed
+    /// file through it.
     @Test(arguments: 0..<24)
     func capturedEditSequenceMatchesOriginalRenderer(index: Int) async throws {
         let configuration = (index / 8 + (index % 8) / 2 + index % 2) % 4

@@ -48,7 +48,14 @@ import Testing
             return .init(headers: ["Content-Type": "audio/mpeg"], body: data)
         }
         defer { server.stop() }
-        let engine = AVPlayerPlaybackEngine(muted: true, credentials: { _ in login })
+        // A playlist plays the way the app routes it (identification, then AVPlayer on the playlist's address); bytes
+        // AVPlayer's progressive source serves are the route for streams identification leaves undecided.
+        let root = URL.temporaryDirectory.appendingPathComponent("private-hls-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let routed = mode == "playlist" ? HLSRouteTests.appEngine(root: root, login: login) : nil
+        let direct = mode == "playlist" ? nil : AVPlayerPlaybackEngine(muted: true, credentials: { _ in login })
+        let engine: any PlaybackEngine = routed ?? direct!
+        func nativePlayer() -> AVPlayer? { routed?.avPlayer?.nativePlayer ?? direct?.nativePlayer }
         var failures: [String] = [], ready = 0
         engine.onEvent = {
             if case .failed(_, let message) = $0 { failures.append(message) }
@@ -64,13 +71,13 @@ import Testing
             try #require(failures.isEmpty, "\(failures)")
             try await wait { (engine.reading?.sample.positionMilliseconds ?? 0) > 500 || !failures.isEmpty }
         } catch {
-            print("Authenticated stream \(mode): ready=\(ready), failures=\(failures), reading=\(String(describing: engine.reading)), native=\(String(describing: engine.nativePlayer?.currentItem?.status)), rate=\(String(describing: engine.nativePlayer?.rate)), requests=\(server.requests.map { ($0.path, $0.headers["authorization"] != nil) })")
+            print("Authenticated stream \(mode): ready=\(ready), failures=\(failures), reading=\(String(describing: engine.reading)), native=\(String(describing: nativePlayer()?.currentItem?.status)), rate=\(String(describing: nativePlayer()?.rate)), requests=\(server.requests.map { ($0.path, $0.headers["authorization"] != nil) })")
             throw error
         }
         #expect(failures.isEmpty && ready == 1)
         #expect(engine.reading?.generation == generation && engine.reading?.speed == speed)
         engine.pause(commandID: UUID())
-        #expect(engine.reading?.sample.status == .paused && engine.nativePlayer?.rate == 0)
+        #expect(engine.reading?.sample.status == .paused && nativePlayer()?.rate == 0)
         let authorized = server.requests.filter { $0.headers["authorization"] != nil }
         #expect(!authorized.isEmpty && authorized.allSatisfy { $0.headers["authorization"] == login.authorization(utf8: false) })
         if mode == "playlist" { #expect(authorized.contains { $0.path.hasSuffix(".ts") }) }
@@ -219,7 +226,9 @@ import Testing
             return .init(headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: playlist)
         }
         defer { origin.stop() }
-        let engine = AVPlayerPlaybackEngine(muted: true, credentials: { _ in login })
+        let root = URL.temporaryDirectory.appendingPathComponent("foreign-hls-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = HLSRouteTests.appEngine(root: root, login: login)
         var failed = false
         engine.onEvent = { if case .failed = $0 { failed = true } }
         defer { engine.unload() }
@@ -229,7 +238,7 @@ import Testing
             try await wait { !other.requests.isEmpty }
             try await wait { failed }
         } catch {
-            print("Foreign HLS segment: origin=\(origin.requests.map { ($0.path, $0.headers["authorization"] != nil) }), other=\(other.requests.map { ($0.path, $0.headers["authorization"] != nil) }), failed=\(failed), item=\(String(describing: engine.nativePlayer?.currentItem?.status.rawValue))")
+            print("Foreign HLS segment: origin=\(origin.requests.map { ($0.path, $0.headers["authorization"] != nil) }), other=\(other.requests.map { ($0.path, $0.headers["authorization"] != nil) }), failed=\(failed), item=\(String(describing: engine.avPlayer?.nativePlayer?.currentItem?.status.rawValue))")
             throw error
         }
         #expect(other.requests.allSatisfy { $0.headers["authorization"] == nil })

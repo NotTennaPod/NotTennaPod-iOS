@@ -20,6 +20,8 @@ from hub.control import Hub
 from .support import call, get, raw
 
 PASSWORD = "hub-test-password-1"
+# An Android 3.12.1 backup with nine queued episodes among 58, imported into the scenarios' accounts.
+QUEUED_LIBRARY = "TestSupport/Data/database-restore/android-3.12.1/emulator-parity-library.db"
 
 
 class IsolatedHubTestCase(unittest.TestCase):
@@ -75,15 +77,15 @@ class IsolatedHubTestCase(unittest.TestCase):
         return int(data.split(b" ")[1]) if outcome == "answer" else 0
 
     def seed_library(self) -> dict:
-        """Each continuity scenario owns a populated library, facts, queue/history and sealed credentials."""
-        account = self.post("/accounts", {"username": "lifecycle-listener", "password": PASSWORD,
-                                          "import": "TestSupport/Data/subscriptions-screen/databases/mixed.db"}, 201)
+        """Each continuity scenario owns a populated library, facts, queue/history and sealed credentials: an Android
+        backup with a queue, and listening to one of its queued episodes, whose start leaves it queued (PROTOCOL §7.6)."""
+        account = self.post("/accounts", {"username": "lifecycle-listener", "password": PASSWORD, "import": QUEUED_LIBRARY}, 201)
         self.assertEqual(account["import"]["status"], "published")
         client = self.hub.client("continuity")
         client.login(account["username"], PASSWORD)
         episodes = client.episodes()
         self.assertTrue(episodes, "continuity cannot be established on an empty library")
-        episode = next(item for item in episodes if item["title"] and not item["in_queue"])
+        episode = next(item for item in episodes if item["title"] and item["in_queue"])
         before_history = copy.deepcopy(client.value("episode", episode["episode_id"], "history"))
         started = client.play(episode["episode_id"], 2000)
         self.assert_receipt(started["results"], "session.start")
@@ -201,30 +203,39 @@ class LifecycleTests(IsolatedHubTestCase):
         self.assertEqual(self.public("/v1/info")[0], "answer")
         self.assert_library(seed)
 
-    def test_r_listens_and_the_server_queues_through_a_crash_after_the_push(self) -> None:
-        account = self.post("/accounts", {"password": PASSWORD,
-                                          "import": "TestSupport/Data/subscriptions-screen/databases/mixed.db"}, 201)
+    def test_r_listens_through_a_crash_after_the_push_and_completing_a_queued_episode_removes_it(self) -> None:
+        """PROTOCOL §16 row 25: a client without the queue capability plays an episode and the queue stays as it was;
+        completing a queued episode removes it."""
+        account = self.post("/accounts", {"password": PASSWORD, "import": QUEUED_LIBRARY}, 201)
         self.assertEqual(account["import"]["status"], "published")
         known = self.post("/r/r1/login", {"username": account["username"], "password": PASSWORD})
         self.assertFalse(known["capabilities_queue"])
+        r = self.hub.client("r1")
+        def queued() -> set[str]:
+            return {item["episode_id"] for item in r.episodes() if item["in_queue"]}
         status, state = call(self.base, "GET", "/r/r1")
         episode = next(item for item in state["episodes"] if item["title"] and not item["in_queue"])
+        before = queued()
+        self.assertTrue(before, "the imported library has a queue")
         # The server commits the push and is killed before its answer is relayed; R retries the same slot.
         self.post("/proxy/rules", {"mode": "crash_after", "method": "POST", "path": "/v1/push"})
         status, failed = call(self.base, "POST", "/r/r1/play", {"episode": episode["episode_id"]})
         self.assertNotEqual(status, 200, failed)
         self.assertTrue(self.hub.events.wait(0, {"kind": "started", "reason": "restart after crash"}, timeout=60))
         self.hub.server.await_restart()
-        retried = self.hub.client("r1").push()
+        retried = r.push()
         self.assertEqual([result["status"] for result in retried], ["duplicate"], "the slot was consumed once")
-        self.hub.client("r1").pull()
-        self.assertTrue(next(item for item in self.hub.client("r1").episodes()
-                             if item["episode_id"] == episode["episode_id"])["in_queue"])
-        session = next(iter(self.hub.client("r1").sessions))
+        r.pull()
+        self.assertEqual(queued(), before, "a start without a bundle leaves the queue as it was")
+        session = next(iter(r.sessions))
         self.post("/r/r1/end", {"session": session, "position_ms": 1000, "completed": True})
         self.post("/r/r1/pull")
-        self.assertFalse(next(item for item in self.hub.client("r1").episodes()
-                              if item["episode_id"] == episode["episode_id"])["in_queue"])
+        self.assertEqual(queued(), before, "completing an episode that is not queued leaves the queue as it was")
+        member = sorted(before)[0]
+        session = self.post("/r/r1/play", {"episode": member})["session"]
+        self.post("/r/r1/end", {"session": session, "position_ms": 1000, "completed": True})
+        self.post("/r/r1/pull")
+        self.assertEqual(queued(), before - {member}, "completing a queued episode removes it, and only it")
 
     def test_crash_after_on_the_servers_live_event_stream_kills_at_its_first_event(self) -> None:
         account = self.post("/accounts", {"password": PASSWORD}, 201)
