@@ -922,6 +922,7 @@
 "ntp_server_status_restoring_sum" = "The server was restored from a backup. Your changes are being sent again.";
 "ntp_server_status_restored_title" = "Synchronization restored";
 "ntp_server_status_restored_sum" = "Some changes could not be restored. See the synchronization log.";
+"ntp_server_status_restoring_wifi_sum" = "Waiting for Wi-Fi: restoring downloads your whole library, and synchronization over mobile data is off in Settings → Downloads → Mobile updates (Low Data Mode counts as mobile data). Your changes are kept.";
 "ntp_server_status_restore_waiting_sum" = "Some changes are waiting for another device to restore them. See the synchronization log.";
 "ntp_server_status_sign_in_title" = "Sign in again";
 "ntp_server_status_sign_in_sum" = "The server no longer accepts this device's login. Your changes are kept and sent after you sign in.";
@@ -938,6 +939,8 @@
 "ntp_server_status_waiting_background_title" = "Waiting to apply changes";
 "ntp_server_status_waiting_background_sum" = "Large changes from the server are applied when NotTennaPod is in the background and not playing, so they never slow it down while you use it.";
 "ntp_server_status_offline_sum" = "Changes are kept and sent when the connection returns.";
+"ntp_server_status_unreachable_sum" = "The server cannot be reached. Changes are kept and sent when it can.";
+"ntp_server_status_no_answer_sum" = "The server did not answer in time. Changes are kept and sent again shortly.";
 "ntp_server_status_wifi_title" = "Waiting for Wi-Fi";
 "ntp_server_status_wifi_sum" = "Synchronization over mobile data is off in Settings → Downloads → Mobile updates. Changes are kept and sent on Wi-Fi.";
 "ntp_server_status_attach_wifi_sum" = "Synchronization over mobile data is off in Settings → Downloads → Mobile updates, and Low Data Mode counts as mobile data. The account's library continues downloading on Wi-Fi.";

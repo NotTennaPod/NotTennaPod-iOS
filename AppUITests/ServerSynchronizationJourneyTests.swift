@@ -626,13 +626,17 @@ import XCTest
         waitTitle("Synchronization")
     }
 
-    /// The hub's proxy as every journey expects it: passing, no fault armed.
-    private static func restoreProxy(_ control: URL) async {
+    /// The hub's proxy as every journey expects it: passing, no fault armed. Synchronous, as every teardown block of
+    /// the UI tests is: a failure unwinds the test at once and its teardown still finishes, bounded by the requests'
+    /// timeouts.
+    nonisolated private static func restoreProxy(_ control: URL) {
         for (path, body) in [("proxy/rules/clear", [String: Any]()), ("proxy/state", ["state": "pass"])] {
-            var request = URLRequest(url: control.appendingPathComponent(path), timeoutInterval: 60)
+            var request = URLRequest(url: control.appendingPathComponent(path), timeoutInterval: 20)
             request.httpMethod = "POST"
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-            _ = try? await URLSession.shared.data(for: request)
+            let done = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: request) { _, _, _ in done.signal() }.resume()
+            _ = done.wait(timeout: .now() + 30)
         }
     }
 
@@ -677,8 +681,8 @@ import XCTest
     /// The server library's exchange runs from the app: a change made on this device reaches the server; another
     /// installation's listening to a queued episode arrives, its completion taking the episode out of the queue; while
     /// the server cannot be reached the page says so with the change still to send, and "Synchronize now" sends it once
-    /// it can; a server restored from a backup asks to sign in again, then recovers (PROTOCOL §6.11): the changes the
-    /// restored server lost reach it again, and the library keeps everything.
+    /// it can; a server restored from a backup that lost no sign-out recovers by itself, nobody signing in again
+    /// (PROTOCOL §6.11, §11.3): the changes the restored server lost reach it again, and the library keeps everything.
     func test06TheExchangeRunsFromTheApp() async throws {
         let password = "journey-password-1"
         let account = try await account(password: password, library: "TestSupport/Data/subscriptions-screen/databases/mixed.db")
@@ -717,7 +721,7 @@ import XCTest
 
         // The server cannot be reached (no new connection, and the open one drops what the app sends): the change waits
         // and the page says so; Synchronize now sends it when it can. The hub is restored whatever happens.
-        addTeardownBlock { [control] in await Self.restoreProxy(control) }
+        addTeardownBlock { [control] in Self.restoreProxy(control) }
         _ = try await call("POST", "proxy/state", ["state": "refuse"])
         _ = try await call("POST", "proxy/rules", ["mode": "drop_request", "path": "/v1/push", "count": 1_000])
         queueFromZebra("Episode 14")
@@ -725,7 +729,7 @@ import XCTest
         waitStatus("Waiting for the server", timeout: 90)
         waitValue("pref_synchronization_sync", contains: "1 change not yet synchronized")
         screenshot("waiting-for-the-server")
-        await Self.restoreProxy(control)
+        Self.restoreProxy(control)
         tap("pref_synchronization_sync")
         waitStatus("Successful (", timeout: 90)
         let sync = element("pref_synchronization_sync")
@@ -735,25 +739,22 @@ import XCTest
         XCTAssertTrue(sentLater, "Synchronize now sent the change")
         screenshot("synchronized")
 
-        // The server is restored from the backup made before these changes: sign in again, then the recovery sends
-        // back what the restored server lost (PROTOCOL §6.11), and synchronization is successful again.
+        // The server is restored from the backup made before these changes, with nothing signed out since: this device
+        // keeps its sign-in, its recovery sends back what the restored server lost (PROTOCOL §6.11), and synchronization
+        // is successful again without the person doing anything but the tap that starts it now.
         _ = try await call("POST", "server/restore", ["name": backup])
         tap("pref_synchronization_sync")
-        waitStatus("Sign in again", timeout: 90)
-        tap("ntp_server_status")
-        fill("feedPassword", password, secure: true)
-        tap("serverPasswordConfirm")
-        // iOS may offer to save the password just entered; it covers the page until answered.
-        app.dismissSavePasswordPrompt()
         waitStatus("Successful (", timeout: 120)
-        XCTAssertFalse(app.buttons["ntp_server_status"].exists, "a complete recovery leaves nothing to explain")
-        screenshot("recovered")
         // Another installation that signs in now (R itself does not recover) sees this device's changes on the server.
         _ = try await r("login", ["username": account.username, "password": password], client: "-after")
         let restored = try await serverHas("Episode 14", queued: true, client: "-after")
         XCTAssertTrue(restored, "the restored server has this device's changes again")
         let kept = try await serverHas("Episode 12", queued: true, client: "-after")
         XCTAssertTrue(kept)
+        waitStatus("Successful (", timeout: 30)
+        XCTAssertFalse(app.buttons["ntp_server_status"].exists, "a complete recovery leaves nothing to explain")
+        XCTAssertFalse(app.secureTextFields["feedPassword"].exists, "nobody was asked for the password")
+        screenshot("recovered")
         leaveSettings()
         destination("QueueFragment", title: "Queue")
         XCTAssertTrue(episodeRow("Episode 12").waitUntilExists(timeout: 20), "the library is kept")

@@ -9,8 +9,9 @@ import Foundation
 extension ServerSyncEngine {
     /// Pushes until nothing more can be pushed now.
     func push(_ report: inout ServerExchangeReport) async throws {
-        // After `invalid_part` nothing more is sent in this exchange, whatever the time (one request per refusal).
-        guard !pushRefusedThisExchange else { return }
+        // After `invalid_part` nothing more is sent in this exchange, whatever the time (one request per refusal); nor
+        // after a push that got no answer in time or `server_busy` (the next exchange sends less).
+        guard !pushRefusedThisExchange, !pushStalledThisExchange else { return }
         // Nor before the refusal's retry time, at a later exchange whatever started it (a hint, the network, a local
         // change); pulls go on. It survives a restart.
         if let notBefore = try await store.serverPushRetryNotBefore(), notBefore > now() {
@@ -52,11 +53,16 @@ extension ServerSyncEngine {
         guard let cursor = state.cursor else { return false }
         // Nothing to send (what the steps above recorded included): no barrier, which only makes durable what a request
         // carries. Every request still follows one.
-        guard try await store.serverOutboxHasEntries(after: state.acked) else { return false }
+        guard try await store.serverOutboxHasEntries(after: state.acked) else {
+            // Everything sent: the next changes learn the path's size again (from the window and ceiling kept).
+            pushStall = nil
+            return false
+        }
         try await store.serverDurabilityBarrier()
         try crash("push.barrier")
         let bounds = state.bounds
         let limit = min(operationLimit ?? bounds.maxOperations, bounds.maxOperations)
+        let window = min(pushWindow ?? bounds.maxRequestBytes, bounds.maxRequestBytes)
         let entries = try await store.serverOutbox(after: state.acked, limit: limit)
         guard !entries.isEmpty else { return false }
         var operations: [ContractJSON] = []
@@ -84,14 +90,17 @@ extension ServerSyncEngine {
                 }
                 framed = (entry.installSeq, entry.opID, framing.transactionID)
                 let index = (0..<parts.count).first { !framing.present.contains($0) } ?? parts.count - 1
+                let data = ContractBase64URL.encode(parts[index])
                 operations.append(["install_seq": .integer(entry.installSeq),
                                    "part": ["transaction_id": .string(framing.transactionID), "part_index": .integer(Int64(index)),
                                             "part_count": .integer(Int64(parts.count)), "content_hash": .string(entry.contentHash),
-                                            "data": .string(ContractBase64URL.encode(parts[index]))]])
+                                            "data": .string(data)]])
                 included.append(entry)
+                bytes += data.utf8.count + 256
                 break
             }
             if operations.count >= limit || bytes + entry.bytes.count + 64 > bounds.maxRequestBytes { break }
+            if !operations.isEmpty, bytes + entry.bytes.count + 64 > window { break }
             operations.append(["install_seq": .integer(entry.installSeq), "fact": try ContractJSON.decode(entry.bytes)])
             included.append(entry)
             bytes += entry.bytes.count + 64
@@ -107,6 +116,7 @@ extension ServerSyncEngine {
                                     "acked_install_seq": .integer(state.acked), "operations": .array(operations)]
         if !secrets.isEmpty { body["secrets"] = .array(secrets) }
         let answer: ContractJSON
+        let timer = ContinuousClock(), started = timer.now
         do {
             answer = try await ServerRequestRefused.mapping(.push) { try await transport.push(.object(body)) }
         } catch let error as ServerExchangeError where error.status == 413 {
@@ -114,6 +124,36 @@ extension ServerSyncEngine {
             operationLimit = max(1, operations.count / 2)
             log("retry", "payload_too_large")
             return operations.count > 1
+        } catch let error as ServerExchangeError where error == .timedOut || error.code == "server_busy" {
+            // The server (or the path to it) gave up waiting, or worked on this push for a while and is still at it: the
+            // next push carries half of this one, down to one operation, never the same request whole again. A server
+            // that was busy at once was busy with something else: the size stays. Nothing more is pushed in this exchange,
+            // and the pull goes on.
+            if error == .timedOut || started.duration(to: timer.now) >= Self.pushQuickAnswer {
+                pushCeiling = max(1, bytes / 2)
+                pushWindow = pushCeiling
+                if bytes > Self.pushProbeBytes { pushStall = min(pushStall ?? .max, bytes) }
+            }
+            pushStalledThisExchange = true
+            if error == .timedOut {
+                report.timedOut = true
+                log("retry", "push of \(operations.count) changes: \(error.description)")
+                backoff(&report)
+            } else {
+                report.serverBusy = error.retryAfter != nil
+                log("retry", "push of \(operations.count) changes: HTTP \(error.status ?? 503) server_busy")
+                if let wait = error.retryAfter { report.retryAfter = max(report.retryAfter ?? 0, Double(wait)) } else { backoff(&report) }
+            }
+            return false
+        }
+        // A quick answer to a push that filled most of the window lets the next one carry more, up to what the server's
+        // bounds allow: twice as much below the ceiling, an eighth more from there on, never as much as a push that stalled.
+        if let current = pushWindow, bytes * 4 >= current * 3, started.duration(to: timer.now) < Self.pushQuickAnswer {
+            var next = current * 2
+            if let ceiling = pushCeiling { next = current >= ceiling ? current + max(4 << 10, current / 8) : min(next, ceiling) }
+            if let stall = pushStall { next = max(current, min(next, stall - stall / 8)) }
+            if let ceiling = pushCeiling { pushCeiling = max(ceiling, next) }
+            pushWindow = next >= bounds.maxRequestBytes ? nil : next
         }
         try crash("push.response")
         extraSecrets.subtract(secretIDs)
@@ -169,6 +209,7 @@ extension ServerSyncEngine {
                 else if report.pause == nil { log("waiting", "\(ServerLogValue.type(entry?.type)) for \(missing.count) dependencies"); backoff(&report) }
             case "version_unsupported":
                 try await store.refuseServerRequest(.push, refusedProtocol: nil)
+                if state.pause != .versionUnsupported, report.pause != .versionUnsupported { await noteVersionRefusal(info: nil) }
                 report.pause = .versionUnsupported
                 log("paused", "\(ServerPauseReason.versionUnsupported.rawValue) \(ServerLogValue.type(entry?.type))")
             case "gap":

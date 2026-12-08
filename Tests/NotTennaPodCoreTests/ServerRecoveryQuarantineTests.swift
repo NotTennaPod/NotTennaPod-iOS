@@ -58,8 +58,6 @@ import Testing
             try Self.tamperReceipt(b, refused)
             await a.close()
             try await world.restore(backup)
-            #expect(await b.engine.exchange().pause == .signIn)
-            try await b.signInAgain()
             if let point { await b.engine.setCrashPoint(PushPull.crashOnce(at: point)) }
             let report = await b.engine.exchange()
             if point != nil {
@@ -101,8 +99,6 @@ import Testing
             await b.exchange()
             try Self.removeFromArchive(b, dependency)
             try await world.restore(backup)
-            #expect(await b.engine.exchange().pause == .signIn)
-            try await b.signInAgain()
             let first = await b.engine.exchange()
             #expect(first.recovery == .waiting, "\(String(describing: first.recovery))")
             let waiting = try #require(try await Recovery.recovery(b))
@@ -151,9 +147,7 @@ import Testing
         try Self.removeFromArchive(b, lost)
         let author = try #require(try b.rows("SELECT main_author FROM ntp_library").first?.first ?? nil)
         try await world.restore(backup)
-        #expect(await b.engine.exchange().pause == .signIn)
         try await b.store.setFavorite(episodeID: onB[3], favorite: true)
-        try await b.signInAgain()
         if let point { await b.engine.setCrashPoint(PushPull.crashOnce(at: point)) }
         let report = await b.engine.exchange()
         if point != nil {

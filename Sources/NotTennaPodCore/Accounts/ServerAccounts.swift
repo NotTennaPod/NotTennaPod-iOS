@@ -151,6 +151,12 @@ public enum ServerAccountQuestion: Equatable, Sendable {
     public var onFailure: (@MainActor (any Error) -> Void)?
     /// The person signed in again: the app's exchange continues.
     public var onSignedInAgain: (@MainActor () -> Void)?
+    /// Sync of the open library stopped for something only the person can do ("Sign in again", an update, "Start over"),
+    /// found by an exchange: called once when it starts, with the status row's condition, and with nil once it ended.
+    /// The app posts the "Synchronization failed" notification for it, as Android does for a sync error.
+    public var onPersonNeeded: (@MainActor (ServerSynchronizationPage.Condition?) -> Void)?
+    /// What `onPersonNeeded` was last told (or a stored pause found at launch, which is not news).
+    private var personNeeded: ServerSynchronizationPage.Condition?
 
     /// Tokens the logout cut-off could not remove from their Keychain item (PROTOCOL §15.4), recorded on
     /// disk by digest: a later retry, at the latest at the next launch, removes each only while the item still holds
@@ -601,6 +607,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             signOuts.append(Task { try? await client.signOut(token: token) })
         }
         exchange = ServerSynchronizationSignals()
+        endPersonNeeded()
         await refresh()
         // 5. Until the activation rule holds, the library stays the open one; what is done meanwhile is kept.
         switch choice {
@@ -685,13 +692,16 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             await dependencies.pauseSync(.lineageUnknown)
             exchange.pause = .lineageUnknown
             await refresh()
+            notePersonNeeded(fromExchange: false)
             return
         }
         try dependencies.secrets.saveInstallation(.init(transportNonce: nonce, token: answer.token, device: dependencies.device),
                                                   library: entry.id, install: install)
         exchange.unreachable = false
+        exchange.timedOut = false
         lastCheck = dependencies.clock()
         await refresh()
+        notePersonNeeded(fromExchange: false)
         onSignedInAgain?()
     }
 
@@ -709,6 +719,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         }
         await dependencies.stopSync()
         exchange = ServerSynchronizationSignals()
+        endPersonNeeded()
         try await beginAttachment(pending, scene: scene)
     }
 
@@ -737,6 +748,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
                 _ = try await client.installations(token: token)
             }
             exchange.unreachable = false
+            exchange.timedOut = false
         } catch let error as ServerClientError {
             if error.rejectsCredentials { markRejected(id, install: install) }
             exchange.unreachable = error == .unreachable
@@ -775,10 +787,12 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         // A stored state says nothing about reachability; an exchange does.
         if !report.stateOnly {
             signals.unreachable = report.unreachable
+            signals.timedOut = report.timedOut && !report.unreachable
             signals.waitingForBackground = report.waitingForBackground
             signals.insufficientSpace = report.insufficientSpace
             signals.fullSynchronizing = report.fullSynchronizationHolds
             signals.fullSynchronizationWaits = report.fullSynchronizationWaitsForNetwork
+            signals.recoveryNetworkWait = report.recoveryWaitsForNetwork
         }
         signals.attentionItems = report.attentionItems
         signals.recovery = switch report.recovery {
@@ -804,16 +818,41 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             summary.hasUsableToken = false
         }
         // "Successful (…)" after an exchange that completed, "Failed (…)" after one the server or the phone failed;
-        // an unreachable server says "Waiting for the server" instead, and a pause explains itself.
-        let failed = report.error != nil || (report.retryAfter != nil && !report.unreachable && report.pause == nil)
-        if report.completed || failed {
+        // an unreachable server, or one that did not answer in time, says "Waiting for the server" instead, a busy server
+        // that asked to come back later failed nothing, and a pause explains itself. While a recovery runs, an exchange
+        // that leaves it running records nothing: the page says "Restoring synchronization" until one ends it.
+        let failed = report.error != nil
+            || (report.retryAfter != nil && !report.unreachable && !report.timedOut && !report.serverBusy && report.pause == nil)
+        let successful = report.completed && report.recovery != .running
+        if successful || failed {
             let file = ServerLibraryStatusFile(location: location)
-            try? file.record(at: dependencies.clock(), successful: report.completed)
+            try? file.record(at: dependencies.clock(), successful: successful)
             summary.lastSynchronization = file.read()
         }
         summaries[id] = summary
         exchange = signals
         changed()
+        notePersonNeeded(fromExchange: !report.stateOnly)
+    }
+
+    /// The conditions only the person can end, which `onPersonNeeded` reports.
+    static let needsPerson: [ServerSynchronizationPage.Condition] = [.needsSignIn, .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown]
+
+    /// Tells `onPersonNeeded` when what only the person can do starts (found by an exchange) or ends. One the person
+    /// met on the page (signing in again found the account's history gone) is not news, but what was told before it ended.
+    private func notePersonNeeded(fromExchange: Bool) {
+        let need = page(otherProvider: false).condition.flatMap { Self.needsPerson.contains($0) ? $0 : nil }
+        guard need != personNeeded else { return }
+        let told = personNeeded
+        personNeeded = need
+        if fromExchange || need == nil { onPersonNeeded?(need) } else if told != nil { onPersonNeeded?(nil) }
+    }
+
+    /// Logout and "Start over" end the open library's sync: whatever was told about it goes (also a notification an earlier
+    /// run posted), and the same stop found later, in this library or the next, is told again.
+    private func endPersonNeeded() {
+        personNeeded = nil
+        onPersonNeeded?(nil)
     }
 
     /// Background processing time: an unfinished first attachment continues. Returns whether none is left.
@@ -943,6 +982,13 @@ public enum ServerAccountQuestion: Equatable, Sendable {
     }
 
     // MARK: - Helpers
+
+    /// The open server library while it is the one that syncs (active): the sync provider Settings → Notifications'
+    /// "Synchronization failed" belongs to.
+    public var syncingLibraryID: String? {
+        guard case .server(let id) = dependencies.openLibrary(), registry.library(id)?.state == .active else { return nil }
+        return id
+    }
 
     /// The attaching, ready or active library (at most one, PROTOCOL §11.5).
     func currentLibrary() -> LibraryRegistry.ServerLibrary? {

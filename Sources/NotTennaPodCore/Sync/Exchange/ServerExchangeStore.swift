@@ -173,6 +173,19 @@ extension FeedLibraryStore {
         try database.scalar("SELECT EXISTS(SELECT 1 FROM ntp_outbox WHERE install_seq > ?)", [.integer(acked)]) == 1
     }
 
+    /// Every outbox entry's op ID, and the nodes the entries name (their dependencies and `previous_op_id`).
+    func serverOutboxNames() throws -> (ops: Set<String>, names: Set<String>) {
+        var ops = Set<String>(), names = Set<String>()
+        for row in try database.rows("SELECT op_id, fact FROM ntp_outbox") {
+            guard let op = row[0].text, let data = row[1].data else { throw ServerRecordingError.corruptState("ntp_outbox") }
+            ops.insert(op)
+            let fact = try ContractJSON.decode(data)
+            names.formUnion(fact["dependencies"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+            if let previous = fact["previous_op_id"]?.stringValue { names.insert(previous) }
+        }
+        return (ops, names)
+    }
+
     /// Unacknowledged outbox entries after `acked`, in slot order.
     func serverOutbox(after acked: Int64, limit: Int) throws -> [ServerOutboxEntry] {
         try database.rows("SELECT install_seq, op_id, type, fact, content_hash, secret_ids, framing, waiting FROM ntp_outbox WHERE install_seq > ? ORDER BY install_seq LIMIT ?",

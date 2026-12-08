@@ -18,6 +18,9 @@ import Testing
         world.pauseSync = { paused.append($0) }
         var stopped = 0
         world.stopSync = { stopped += 1 }
+        // "Synchronization failed", as the app posts it for a stop only the person can end.
+        var told: [ServerSynchronizationPage.Condition?] = []
+        world.accounts.onPersonNeeded = { told.append($0) }
         let account = try await world.admin.account("alice", password: "alice-password-1")
         let old = try await world.attachEmpty(username: "alice", password: "alice-password-1")
         let oldInstall = try #require(try StoreServerLibraryProvisioning().installID(of: world.location(old)))
@@ -29,10 +32,16 @@ import Testing
         // The account goes, and one is made again under the same name: a new lineage (PROTOCOL §11).
         try await world.admin.send("POST", "v1/admin/accounts/\(account)/delete", ["confirm_username": "alice"])
         _ = try await world.admin.account("alice", password: "alice-password-1")
+        // The exchange in the background finds the login refused: told.
+        var refused = ServerExchangeReport()
+        refused.pause = .signIn
+        world.accounts.exchangeReported(refused)
+        #expect(told == [.needsSignIn])
         await world.accounts.checkAccount(force: true)
         #expect(world.accounts.page(otherProvider: false).condition == .needsSignIn)
         try await world.accounts.signInAgain(password: "alice-password-1")
         #expect(paused == [.lineageUnknown], "the exchange pauses")
+        #expect(told == [.needsSignIn, nil], "signed in: that notice goes; the person sees Start over on the page")
         var page = world.accounts.page(otherProvider: false)
         #expect(page.condition == .lineageUnknown && page.subtitle == .paused)
         #expect(page.rows == [.provider, .status, .startOver, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
@@ -44,6 +53,7 @@ import Testing
         #expect(pending.kind == .firstAttachment && pending.installID != oldInstall)
         try await world.accounts.startOver(pending, scene: "scene-1")
         #expect(stopped == 1, "this library's exchange stops")
+        #expect(told.last == .some(nil), "nothing told about the library that stopped stays: \(told)")
         #expect(world.registry.library(old)?.state == .inactive, "kept, inactive")
         page = world.accounts.page(otherProvider: false)
         #expect(page.mode == .attaching, "the server's library is prepared while this one stays open: \(page.mode)")
@@ -58,6 +68,13 @@ import Testing
         // The old library and its unsent changes stay on the device; nothing of the old lineage is replayed.
         #expect(try StoreServerLibraryProvisioning().unsentChanges(of: world.location(old)) >= 1)
         #expect(try StoreServerLibraryProvisioning().unsentChanges(of: world.location(new)) == 0)
+        // The same stop found later by the new library's exchange (the account made again once more): told, though the
+        // person met it on the page for the old library.
+        let toldBefore = told.count
+        var unknown = ServerExchangeReport()
+        unknown.pause = .lineageUnknown
+        world.accounts.exchangeReported(unknown)
+        #expect(Array(told.dropFirst(toldBefore)) == [.lineageUnknown], "\(told)")
         try await world.accounts.logout(.goBack, scene: nil)
         #expect(Set(world.accounts.page(otherProvider: false).keptLibraries.map(\.entry.id)) == [old, new])
     }

@@ -158,8 +158,7 @@ import Testing
             _ = try world.server.command(["restore", "--data-dir", world.server.data.path, "--from", backup.path, "--keys", keys.path,
                                           "--passphrase-file", passphrase.path])
             try await world.server.launch()
-            #expect(await a.engine.exchange().pause == .signIn, "a restore removes every token")
-            try await a.signInAgain(world.server)
+            // Nothing was signed out since the backup: the phone keeps its token (PROTOCOL §11.3).
             #expect(await a.engine.exchange().pause == .lineageMismatch, "the history differs: recovery handles it")
             #expect(try await a.view() == before, "nothing local changed")
             #expect(try a.rows("SELECT pause_reason FROM ntp_library") == [["lineage_mismatch"]])

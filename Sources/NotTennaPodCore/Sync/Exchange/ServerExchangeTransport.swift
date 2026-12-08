@@ -2,8 +2,10 @@ import Foundation
 
 /// What a sync request can answer besides success (PROTOCOL §10, §6.4).
 public enum ServerExchangeError: Error, Equatable, Sendable, CustomStringConvertible {
-    /// No answer: no network, the host is unknown, refused or timed out.
+    /// No connection: no network, the host is unknown or refused the connection.
     case unreachable
+    /// The server (or the path to it) took the request and gave no answer in time: it may still be working on it.
+    case timedOut
     /// An answer that is not a NotTennaPod server's (not protocol JSON).
     case notAServer
     /// An error body `{error, message, retry_after?, missing?}` with its HTTP status.
@@ -17,6 +19,7 @@ public enum ServerExchangeError: Error, Equatable, Sendable, CustomStringConvert
     public var description: String {
         switch self {
         case .unreachable: "the server is unreachable"
+        case .timedOut: "the server did not answer in time"
         case .notAServer: "not a NotTennaPod server's answer"
         case .server(let status, let code, _): "HTTP \(status) \(code)"
         case .noToken: "no token"
@@ -51,6 +54,10 @@ extension ServerExchangeTransport {
 /// The app's transport: HTTP through the synchronization transport (so proxy settings apply as for gpodder.net),
 /// with `NotTennaPod-Protocol: 1` and the token the provider gives at each request. Bodies are never logged.
 public struct HTTPServerExchangeTransport: ServerExchangeTransport {
+    /// How long a request waits for the server's answer (and between parts of it). Every sync write is answered within
+    /// 20 seconds, with `server_busy` when its work goes on (PROTOCOL §6.4), so a working server always answers in time;
+    /// the transport given must use it too (`URLSessionSynchronizationTransport(requestTimeout:)`).
+    public static let requestTimeout: TimeInterval = 60
     public let base: URL
     private let transport: any SynchronizationHTTPTransport
     private let token: @Sendable () async throws -> String?
@@ -59,7 +66,7 @@ public struct HTTPServerExchangeTransport: ServerExchangeTransport {
 
     /// `network`: every request first checks that sync may use the network now, and asks the system not to use an
     /// expensive (mobile) network unless the "Synchronization" mobile-data preference allows it.
-    public init(base: URL, transport: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport(),
+    public init(base: URL, transport: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport(requestTimeout: Self.requestTimeout),
                 userAgent: String = HTTPUserAgent.unversioned, network: (any ServerSyncNetworkGate)? = nil,
                 token: @escaping @Sendable () async throws -> String?) {
         self.base = base; self.transport = transport; self.token = token; self.userAgent = userAgent; self.network = network
@@ -72,7 +79,7 @@ public struct HTTPServerExchangeTransport: ServerExchangeTransport {
         if let network, bulk ? await !network.permittedForBulk() : await !network.permitted() { throw ServerExchangeError.networkNotPermitted }
         guard let token = try await token() else { throw ServerExchangeError.noToken }
         var request = URLRequest(url: base.appendingPathComponent(path), cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-                                 timeoutInterval: 60)
+                                 timeoutInterval: Self.requestTimeout)
         if let network {
             let mobile = await network.allowsMobile()
             request.allowsExpensiveNetworkAccess = mobile
@@ -93,7 +100,7 @@ public struct HTTPServerExchangeTransport: ServerExchangeTransport {
         catch is CancellationError { throw CancellationError() }
         catch {
             try Task.checkCancellation()
-            throw ServerExchangeError.unreachable
+            throw (error as? URLError)?.code == .timedOut ? ServerExchangeError.timedOut : ServerExchangeError.unreachable
         }
         // The logout cut-off (PROTOCOL §15.4): a response that arrives after the exchange was stopped
         // is discarded without anything being written, so a change whose answer is lost stays unconfirmed.
@@ -112,6 +119,8 @@ public struct HTTPServerExchangeTransport: ServerExchangeTransport {
     static func decode(status: Int, body: Data) throws -> ContractJSON {
         let decoded = try? ContractJSON.decode(body)
         guard (200..<300).contains(status) else {
+            // A proxy in front of the server (`tailscale serve`, a reverse proxy) that gave up waiting for it.
+            if status == 504, decoded?["error"] == nil { throw ServerExchangeError.timedOut }
             guard let code = decoded?["error"]?.stringValue else { throw ServerExchangeError.notAServer }
             throw ServerExchangeError.server(status: status, code: code,
                                              retryAfter: decoded?["retry_after"]?.integerValue.map { Int(clamping: $0) })

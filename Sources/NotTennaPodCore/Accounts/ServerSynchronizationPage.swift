@@ -45,6 +45,8 @@ public struct ServerSynchronizationSignals: Equatable, Sendable {
     public var recovery: Recovery?
     /// The last request found no server (network, DNS, refused).
     public var unreachable = false
+    /// The last exchange's request reached the server and got no answer in time.
+    public var timedOut = false
     /// Items of the "Needs attention" list.
     public var attentionItems = 0
     /// Large changes from the server wait for the app to leave the foreground.
@@ -58,10 +60,12 @@ public struct ServerSynchronizationSignals: Equatable, Sendable {
     public var fullSynchronizing = false
     /// A requested Force full synchronization waits for a network its download may use.
     public var fullSynchronizationWaits: ServerNetworkWait?
-    public init(pause: Pause? = nil, recovery: Recovery? = nil, unreachable: Bool = false, attentionItems: Int = 0,
+    /// A full recovery's download of the server's library waits for a network it may use (Low Data Mode, mobile data).
+    public var recoveryNetworkWait: ServerNetworkWait?
+    public init(pause: Pause? = nil, recovery: Recovery? = nil, unreachable: Bool = false, timedOut: Bool = false, attentionItems: Int = 0,
                 waitingForBackground: Bool = false, networkWait: ServerNetworkWait? = nil) {
-        self.pause = pause; self.recovery = recovery; self.unreachable = unreachable; self.attentionItems = attentionItems
-        self.waitingForBackground = waitingForBackground; self.networkWait = networkWait
+        self.pause = pause; self.recovery = recovery; self.unreachable = unreachable; self.timedOut = timedOut
+        self.attentionItems = attentionItems; self.waitingForBackground = waitingForBackground; self.networkWait = networkWait
     }
 }
 
@@ -113,7 +117,10 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         /// Pushing waits for an explicit retry: a change is too large for the server, or the server refused it.
         case changeTooLarge
         case changeRefused
+        /// No connection to the server (no route, the host unknown, refused).
         case unreachable
+        /// The server took the last request and did not answer in time.
+        case noAnswer
         /// Large changes from the server are applied when the app is in the background.
         case waitingForBackground
         /// No network, or only mobile data sync may not use: changes are kept and sent when it may.
@@ -124,6 +131,9 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         case fullSynchronizing
         /// A requested Force full synchronization waits for Wi-Fi (or Wi-Fi without Low Data Mode); other changes go on.
         case fullSynchronizationWaitsForNetwork(ServerNetworkWait)
+        /// A running recovery has sent what it could and waits for Wi-Fi (or Wi-Fi without Low Data Mode) to download the
+        /// server's library.
+        case recoveryWaitsForNetwork(ServerNetworkWait)
     }
 
     public enum Row: Equatable, Sendable {
@@ -232,25 +242,29 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
                                                  keptLibraries: otherProvider ? [] : kept, exchange: exchange)
             }
             let library = summary(entry)
+            let server: Condition? = exchange.unreachable ? .unreachable : exchange.timedOut ? .noAnswer : nil
             // A server that no longer has this library's history explains itself first: signing in again cannot help.
             let condition: Condition? = if exchange.pause == .lineageUnknown { .lineageUnknown }
                 else if !library.hasUsableToken { .needsSignIn }
                 // What only freeing space unblocks comes first: nothing else moves until then.
                 else if exchange.insufficientSpace { .waitingForSpace }
-                // A running recovery explains itself ("Restoring…"); otherwise the pause that waits for it does.
+                // A running recovery resolves its own pauses ("Restoring…"); otherwise the pause that waits for it explains itself.
                 else if exchange.recovery != .running, let stopped = exchange.pause?.stopped { stopped }
                 else if exchange.pause == .serverNeedsUpdate { .serverNeedsUpdate }
                 else if exchange.pause == .appNeedsUpdate { .appNeedsUpdate }
-                else if exchange.recovery == .running { .recovering }
-                // Pushing waits for an explicit retry; changes from the server keep arriving.
+                // What holds sync back comes before "Restoring…", which alone would hide it. Pushing waits for an
+                // explicit retry; changes from the server keep arriving.
                 else if exchange.pause == .changeTooLarge { .changeTooLarge }
                 else if exchange.pause == .changeRefused { .changeRefused }
                 // Nothing can be sent or received now: that comes before what the last exchange found.
                 else if let wait = exchange.networkWait { .waitingForNetwork(wait) }
+                else if exchange.recovery == .running, let wait = exchange.recoveryNetworkWait { .recoveryWaitsForNetwork(wait) }
+                else if exchange.recovery == .running, let server { server }
+                else if exchange.recovery == .running { .recovering }
                 else if let wait = exchange.fullSynchronizationWaits { .fullSynchronizationWaitsForNetwork(wait) }
                 else if exchange.recovery == .waiting { .recoveryWaiting }
                 else if exchange.recovery == .incomplete { .recoveryIncomplete }
-                else if exchange.unreachable { .unreachable }
+                else if let server { server }
                 else if exchange.waitingForBackground { .waitingForBackground }
                 else if exchange.fullSynchronizing { .fullSynchronizing }
                 else { nil }
@@ -279,7 +293,7 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
             return [.provider, .status] + stop + [.logout] + previous
         case .server:
             var rows: [Row] = [.provider]
-            if condition != nil && condition != .unreachable { rows.append(.status) }
+            if condition != nil { rows.append(.status) }
             if condition == .lineageUnknown { rows.append(.startOver) }
             rows += [.changeLogin, .synchronize, .fullSynchronization, .log]
             if exchange.attentionItems > 0 { rows.append(.attention) }
@@ -298,13 +312,13 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         case .attachingWaits(.space): return .preparing
         case .ready, .readyCast: return .ready
         case .loggedOut, .loggedOutCast, .keeping, .keepingCast, .keepStalled: return nil
-        case .recovering: return .restoring
+        case .recovering, .recoveryWaitsForNetwork: return .restoring
         // A recovery that waits for space is still restoring; the status row says what unblocks it.
         case .waitingForSpace where exchange.recovery == .running: return .restoring
         case .needsSignIn: return .signInAgain
         case .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .serverRestored, .sharedInstallation, .serverLostChanges,
              .changeTooLarge, .changeRefused: return .paused
-        case .unreachable: return .waitingForServer
+        case .unreachable, .noAnswer: return .waitingForServer
         case .waitingForNetwork(let wait): return .waitingForNetwork(wait)
         case .recoveryWaiting, .recoveryIncomplete, .waitingForBackground, .waitingForSpace, .fullSynchronizing,
              .fullSynchronizationWaitsForNetwork, nil:

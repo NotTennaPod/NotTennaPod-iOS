@@ -50,12 +50,13 @@ public final class URLSessionSynchronizationTransport: SynchronizationHTTPTransp
         }
     }
     private let session: URLSession
-    public init() {
+    /// `requestTimeout`: how long a request waits for data (the session's, which a request's own default does not override).
+    public init(requestTimeout: TimeInterval = 30) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
         configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForRequest = requestTimeout
         configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
         session = URLSession(configuration: configuration)
     }

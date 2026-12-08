@@ -5,8 +5,9 @@ import NotTennaPodCore
 // notification or the message's Details action.
 extension LibraryViewController {
     func renderNotificationSettings() {
-        let screen = NotificationSettingsView(preferences: notificationPreferences,
-            synchronizationAccount: synchronizationSettings?.saved.accountID, width: content.bounds.width)
+        let account = NotificationPreferences.synchronizationAccount(provider: synchronizationSettings?.saved.accountID,
+                                                                     serverLibrary: owners.serverAccounts?.syncingLibraryID)
+        let screen = NotificationSettingsView(preferences: notificationPreferences, synchronizationAccount: account, width: content.bounds.width)
         screen.onFailure = { [weak self] in self?.showError($0) }
         content.addSubview(screen)
         screen.frame.origin = .zero

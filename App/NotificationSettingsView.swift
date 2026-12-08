@@ -18,7 +18,8 @@ import NotTennaPodCore
     }
     private var rows: [Row] = []
 
-    /// `account` is the selected synchronization account; the sync row is enabled only with one.
+    /// `account` is the selected synchronization account (or the server library that syncs); the sync row is enabled only
+    /// with one.
     /// Like Android, the enabled state is fixed when the screen is created.
     init(preferences: NotificationPreferenceStore?, synchronizationAccount account: UUID?, width: CGFloat) {
         self.preferences = preferences; self.account = account

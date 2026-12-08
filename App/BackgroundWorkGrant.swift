@@ -53,8 +53,10 @@ extension AppDelegate {
             }, park: { [weak self] in self?.synchronization?.suspend() },
                changed: { [weak self] background in self?.synchronization?.setExpedited(background) }),
             // A server library's exchange; while a server-sync background task of its own runs, that task's
-            // time covers it, so the grant's refusal or exhaustion never stops it.
-            .serverSync({ [weak self] in self?.serverSync }, inWindow: { [weak self] in self?.serverSyncWindows.isEmpty == false }),
+            // time covers it, so the grant's refusal or exhaustion never stops it. Parked, it asks for processing time
+            // for what it left before the grant is given back.
+            .serverSync({ [weak self] in self?.serverSync }, inWindow: { [weak self] in self?.serverSyncWindows.isEmpty == false },
+                        successors: { [weak self] in self?.scheduleServerSyncBackgroundTasks(refresh: false) }),
             // A download parked until saved state can be read holds no background time.
             .init(hasWork: { [weak self] in self?.downloads?.hasProcessWork == true },
                   park: { [weak self] in self?.downloadRouter?.pauseForegroundTransfers() },

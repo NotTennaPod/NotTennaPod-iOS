@@ -190,6 +190,8 @@ extension ServerSyncEngine {
         guard !retained.isEmpty, let live = try await store.serverExchangeState().cursor else { return }
         var applied: [String] = []
         for entry in retained where !entry.unrestored && !entry.parked {
+            // The archive holding only a later receipt of the fact: the entry is the original's only copy, kept.
+            if try archiveHoldsLaterReceipt(than: entry) { continue }
             // The archived receipt is the one the server stands by (a recovered original replaces a provisional one).
             let receipt = try archive.receipt(opID: entry.opID) ?? entry.receipt
             guard let epoch = receipt?["epoch"]?.integerValue, let seq = receipt?["seq"]?.integerValue else {

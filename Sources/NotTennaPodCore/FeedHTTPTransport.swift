@@ -117,15 +117,16 @@ public final class URLSessionFeedTransport: FeedHTTPTransport {
 
     public convenience init() { self.init(configuration: nil) }
 
-    public convenience init(proxy: PodcastProxy, cache: URLCache? = nil) throws {
+    public convenience init(proxy: PodcastProxy, cache: URLCache? = nil, requestTimeout: TimeInterval = 30) throws {
         let configuration = URLSessionConfiguration.ephemeral
         try proxy.apply(to: configuration)
         let secure = URLSessionConfiguration.ephemeral
         try proxy.apply(to: secure, scheme: "https")
-        self.init(configuration: configuration, secureConfiguration: secure, proxy: proxy, cache: cache)
+        self.init(configuration: configuration, secureConfiguration: secure, proxy: proxy, cache: cache, requestTimeout: requestTimeout)
     }
 
-    private init(configuration supplied: URLSessionConfiguration?, secureConfiguration: URLSessionConfiguration? = nil, proxy: PodcastProxy = .init(), cache: URLCache? = nil) {
+    private init(configuration supplied: URLSessionConfiguration?, secureConfiguration: URLSessionConfiguration? = nil, proxy: PodcastProxy = .init(), cache: URLCache? = nil,
+                 requestTimeout: TimeInterval = 30) {
         self.proxy = proxy
         // HTTP and HTTPS sessions form one client; redirects between them must
         // retain that client's cookies without sharing them with another account.
@@ -136,7 +137,7 @@ public final class URLSessionFeedTransport: FeedHTTPTransport {
             configuration.urlCredentialStorage = nil
             configuration.httpCookieStorage = cookies
             configuration.requestCachePolicy = cache == nil ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
-            configuration.timeoutIntervalForRequest = 30
+            configuration.timeoutIntervalForRequest = requestTimeout
             configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
             configuration.httpMaximumConnectionsPerHost = 8
             configuration.waitsForConnectivity = false

@@ -12,6 +12,8 @@ struct ServerSynchronizationSettingsViewTests {
     enum PageState: String, CaseIterable, Sendable {
         case keptLibraries, loggedOut, attaching, ready, server, needsSignIn, serverNeedsUpdate, appNeedsUpdate
         case lineageUnknown, recovering, recoveryIncomplete, unreachable, attention
+        /// The server took the last request and did not answer in time.
+        case noAnswer
         /// An account without this library's history explains itself even with no usable token;
         /// starting over, the server's library is prepared while this one, now inactive, stays
         /// open.
@@ -26,6 +28,8 @@ struct ServerSynchronizationSettingsViewTests {
         case attachingWaitsForWiFi, attachingWaitsForSpace, waitingForSpace, fullSynchronizing, fullSynchronizationWaitsForWiFi
         /// The repair waits for any connection; a recovery that waits for space says so before "Restoring…".
         case fullSynchronizationWaitsOffline, recoveryWaitingForSpace
+        /// A recovery that sent what it could waits for Wi-Fi (Low Data Mode) to download the server's library.
+        case recoveryWaitsForWiFi
         /// Pushing waits for an explicit retry: a change too large for the server, or one it refused (with Needs attention).
         case changeTooLarge, changeRefused
 
@@ -70,6 +74,7 @@ struct ServerSynchronizationSettingsViewTests {
             case .recovering: return make([active], open: .server(Self.open), signals: .init(recovery: .running))
             case .recoveryIncomplete: return make([active], open: .server(Self.open), signals: .init(recovery: .incomplete))
             case .unreachable: return make([active], open: .server(Self.open), signals: .init(unreachable: true))
+            case .noAnswer: return make([active], open: .server(Self.open), signals: .init(timedOut: true))
             case .attention: return make([active], open: .server(Self.open), signals: .init(attentionItems: 2))
             case .serverRestored: return make([active], open: .server(Self.open), signals: .init(pause: .serverRestored))
             case .sharedInstallation: return make([active], open: .server(Self.open), signals: .init(pause: .sharedInstallation))
@@ -99,6 +104,10 @@ struct ServerSynchronizationSettingsViewTests {
                 var signals = ServerSynchronizationSignals(recovery: .running)
                 signals.insufficientSpace = true
                 return make([active], open: .server(Self.open), signals: signals)
+            case .recoveryWaitsForWiFi:
+                var signals = ServerSynchronizationSignals(recovery: .running)
+                signals.recoveryNetworkWait = .mobileDataOff
+                return make([active], open: .server(Self.open), signals: signals)
             case .changeTooLarge: return make([active], open: .server(Self.open), signals: .init(pause: .changeTooLarge))
             case .changeRefused: return make([active], open: .server(Self.open), signals: .init(pause: .changeRefused, attentionItems: 1))
             case .readyPlaying: return make([Self.entry(Self.open, .ready)], hold: .playing)
@@ -120,12 +129,13 @@ struct ServerSynchronizationSettingsViewTests {
             case .loggedOut: return status(ordinary) + ["ntp_server_libraries"]
             case .attaching, .ready, .startingOver, .attachingWaitsForWiFi, .attachingWaitsForSpace:
                 return ["preference_synchronization_description", "ntp_server_status", "pref_synchronization_logout"]
-            case .server, .unreachable: return server
+            case .server: return server
+            case .unreachable, .noAnswer: return status(server)
             case .needsSignIn, .serverNeedsUpdate, .appNeedsUpdate, .recovering, .recoveryIncomplete, .recoveryWaiting: return status(server)
             case .serverRestored, .sharedInstallation, .serverLostChanges, .waitingForBackground, .changeTooLarge: return status(server)
             case .changeRefused: return status(Array(server.dropLast())) + ["ntp_server_attention", "pref_synchronization_logout"]
             case .offline, .waitingForWiFi, .waitingForSpace, .fullSynchronizing, .fullSynchronizationWaitsForWiFi, .fullSynchronizationWaitsOffline,
-                 .recoveryWaitingForSpace: return status(server)
+                 .recoveryWaitingForSpace, .recoveryWaitsForWiFi: return status(server)
             case .lineageUnknown, .lineageUnknownSignedOut: return status(server, extra: ["ntp_server_start_over"])
             case .attention: return Array(server.dropLast()) + ["ntp_server_attention", "pref_synchronization_logout"]
             case .readyPlaying, .readyInterrupted:
@@ -137,7 +147,9 @@ struct ServerSynchronizationSettingsViewTests {
         /// The status row's title and summary as a person reads them.
         var status: (String, String)? {
             switch self {
-            case .keptLibraries, .server, .unreachable, .attention: nil
+            case .keptLibraries, .server, .attention: nil
+            case .unreachable: ("Waiting for the server", "The server cannot be reached. Changes are kept and sent when it can.")
+            case .noAnswer: ("Waiting for the server", "The server did not answer in time. Changes are kept and sent again shortly.")
             case .loggedOut: ("Logged out", "This device's library will be used when playback is paused or stopped.")
             case .attaching, .startingOver: ("Preparing the server library", "Downloading the account's library (12 items so far)…")
             case .ready: ("Server library ready", "It will be used when playback is paused or stopped.")
@@ -166,6 +178,7 @@ struct ServerSynchronizationSettingsViewTests {
             case .fullSynchronizing: ("Force full synchronization", "In progress. Changes from other devices appear when it finishes.")
             case .fullSynchronizationWaitsOffline: ("Force full synchronization", "Waiting for a network connection: it downloads your whole library when the connection returns.")
             case .recoveryWaitingForSpace: ("There is not enough space left on your device.", "Synchronization continues when space is free.")
+            case .recoveryWaitsForWiFi: ("Restoring synchronization", "Waiting for Wi-Fi: restoring downloads your whole library, and synchronization over mobile data is off in Settings → Downloads → Mobile updates (Low Data Mode counts as mobile data). Your changes are kept.")
             case .fullSynchronizationWaitsForWiFi: ("Force full synchronization", "Waiting for Wi-Fi: it downloads your whole library, and synchronization over mobile data is off in Settings → Downloads → Mobile updates (Low Data Mode counts as mobile data). Other changes keep synchronizing.")
             }
         }
@@ -181,12 +194,12 @@ struct ServerSynchronizationSettingsViewTests {
             case .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .lineageUnknownSignedOut, .serverRestored, .sharedInstallation,
                  .serverLostChanges, .changeTooLarge, .changeRefused: "Paused"
             case .recovering: "Restoring…"
-            case .unreachable: "Waiting for the server"
+            case .unreachable, .noAnswer: "Waiting for the server"
             case .offline: "No network connection"
             case .waitingForWiFi: "Waiting for Wi-Fi"
             case .server, .recoveryIncomplete, .recoveryWaiting, .attention, .waitingForBackground, .waitingForSpace, .fullSynchronizing, .fullSynchronizationWaitsForWiFi,
                  .fullSynchronizationWaitsOffline: "Successful ("
-            case .recoveryWaitingForSpace: "Restoring…"
+            case .recoveryWaitingForSpace, .recoveryWaitsForWiFi: "Restoring…"
             }
         }
     }

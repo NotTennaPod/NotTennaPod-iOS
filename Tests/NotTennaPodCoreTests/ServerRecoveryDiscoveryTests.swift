@@ -76,8 +76,6 @@ import Testing
             try await world.restore(backup)
             _ = try await Recovery.recover(a)
             #expect(try Self.ledger(a).filter { $0[0] == wire }.count == 1, "A's own release, once")
-            #expect(await b.engine.exchange().pause == .signIn)
-            try await b.signInAgain()
             if let point {
                 await b.engine.setCrashPoint(PushPull.crashOnce(at: point))
                 let crashed = await b.engine.exchange()
@@ -324,8 +322,6 @@ extension ServerRecoveryDiscoveryTests {
             try await Self.exchange(until: { try Self.identityRules(b, podcast)?.disputedGUIDs["rg"]?.count == 2 }, [b], label: "the dispute")
             try await world.restore(backup)
             _ = try await Recovery.recover(b)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             let report = await a.engine.exchange()
             #expect(report.error == nil, "\(report.error ?? "")")
             await a.exchange()
@@ -468,8 +464,6 @@ extension ServerRecoveryDiscoveryTests {
             Discovery.serve(world, "/nr.xml", "NR", Discovery.items("nr", 1...3))
             try await world.restore(backup)
             _ = try await Recovery.recover(b)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             if let point {
                 await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
                 #expect(await a.engine.exchange().error == "InjectedCrash()")
@@ -565,8 +559,6 @@ extension ServerRecoveryDiscoveryTests {
             Discovery.serve(world, "/ne.xml", "NE", Discovery.items("ne", 1...3))
             try await world.restore(backup)
             _ = try await Recovery.recover(b)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             // A uploads; the server fetches the subscription's catalog (old URL) before A's snapshot is taken.
             await a.engine.setCrashPoint(PushPull.crashOnce(at: "recovery.uploaded"))
             #expect(await a.engine.exchange().error == "InjectedCrash()")
@@ -617,8 +609,6 @@ extension ServerRecoveryDiscoveryTests {
             Discovery.serve(world, "/ne.xml", "NE Canonical", Discovery.items("ne", 1...3))
             try await world.restore(backup)
             _ = try await Recovery.recover(b)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             await a.engine.setCrashPoint(PushPull.crashOnce(at: "recovery.uploaded"))
             #expect(await a.engine.exchange().error == "InjectedCrash()")
             // The catalog's first episode by its whole GUID: "ne-1" alone also matches the other feed's "one-1".

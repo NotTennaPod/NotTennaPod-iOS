@@ -152,7 +152,7 @@ struct ServerSynchronizationPageTests {
         let incomplete = page(.init(recovery: .incomplete))
         #expect(incomplete.condition == .recoveryIncomplete && incomplete.subtitle == .report(status) && incomplete.rows.contains(.status))
         let unreachable = page(.init(unreachable: true))
-        #expect(unreachable.condition == .unreachable && unreachable.subtitle == .waitingForServer && !unreachable.rows.contains(.status))
+        #expect(unreachable.condition == .unreachable && unreachable.subtitle == .waitingForServer && unreachable.rows.contains(.status))
         let attention = page(.init(attentionItems: 2))
         #expect(attention.rows == [.provider, .changeLogin, .synchronize, .fullSynchronization, .log, .attention, .logout])
         // Large changes waiting for the app to leave the foreground say so in the status row.
@@ -161,14 +161,15 @@ struct ServerSynchronizationPageTests {
         #expect(waiting.rows == [.provider, .status, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
         #expect(page(.init(pause: .serverRestored, waitingForBackground: true)).condition == .serverRestored, "a pause explains itself first")
         // A change too large for the server, or refused by it, pauses pushing alone (PROTOCOL §6.13): the page says so, with
-        // Needs attention when it lists something, and signing in or a running recovery still explains itself first.
+        // Needs attention when it lists something, also while a recovery runs (it would hide that a retry is needed); signing
+        // in still explains itself first.
         for (pause, condition) in [(ServerSynchronizationSignals.Pause.changeTooLarge, ServerSynchronizationPage.Condition.changeTooLarge),
                                    (.changeRefused, .changeRefused)] {
             let paused = page(.init(pause: pause, attentionItems: 1))
             #expect(paused.condition == condition && paused.subtitle == .paused, "\(pause)")
             #expect(paused.rows == [.provider, .status, .changeLogin, .synchronize, .fullSynchronization, .log, .attention, .logout], "\(pause)")
             #expect(page(token: false, .init(pause: pause)).condition == .needsSignIn)
-            #expect(page(.init(pause: pause, recovery: .running)).condition == .recovering)
+            #expect(page(.init(pause: pause, recovery: .running)).condition == condition, "not hidden by a running recovery")
             #expect(page(.init(pause: pause, unreachable: true)).condition == condition, "the pause before what the last exchange found")
         }
     }
@@ -181,8 +182,8 @@ struct ServerSynchronizationPageTests {
     }
 
     /// No network, or only mobile data sync may not use: the status row and the subtitle say so instead of the last
-    /// "Successful (…)", before what the last exchange found (an unreachable server, waiting changes), and after a pause
-    /// or a running recovery, which explain themselves first.
+    /// "Successful (…)", before what the last exchange found (an unreachable server, waiting changes) and a running
+    /// recovery, and after a pause, which explains itself first.
     @Test func noPermittedNetworkSaysWhyInsteadOfTheLastResult() {
         let open = registry([entry(a, .active)], active: .server(a))
         let status = ServerLibraryStatus(lastSynchronizedAt: 1_000, successful: true)
@@ -201,7 +202,7 @@ struct ServerSynchronizationPageTests {
             #expect(page(token: false, .init(networkWait: wait)).condition == .needsSignIn, "signing in comes first")
             #expect(page(.init(pause: .serverRestored, networkWait: wait)).condition == .serverRestored, "a pause explains itself first")
             #expect(page(.init(pause: .appNeedsUpdate, networkWait: wait)).condition == .appNeedsUpdate)
-            #expect(page(.init(recovery: .running, networkWait: wait)).condition == .recovering)
+            #expect(page(.init(recovery: .running, networkWait: wait)).condition == .waitingForNetwork(wait), "not hidden by a running recovery")
         }
         #expect(page(.init()).subtitle == .report(status), "the network back: the last result again")
     }

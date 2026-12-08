@@ -48,9 +48,10 @@ extension AppDelegate {
         return false
     }
 
-    /// A background backup failure, with "Synchronization failed" as it applies now (On without an account).
+    /// A background backup failure, with "Synchronization failed" as it applies now (On without a sync provider).
     func backupFailureDelivery(authorized: Bool) async -> NotificationPreferences.BackupFailureDelivery {
-        let account = (try? await library?.synchronizationState())?.accountID
+        let account = NotificationPreferences.synchronizationAccount(provider: (try? await library?.synchronizationState())?.accountID,
+                                                                     serverLibrary: serverAccounts?.syncingLibraryID)
         return (notificationPreferences?.value ?? .init()).backupFailureDelivery(authorized: authorized, account: account)
     }
 

@@ -54,8 +54,6 @@ import Testing
             try await a.store.setFavorite(episodeID: ids[0], favorite: true)
             await a.exchange()
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
 
             let observed = await Self.observe(a, refusing: path)
             let refused = try #require(observed.refused)
@@ -81,7 +79,7 @@ import Testing
         return scheduler
     }
 
-    /// A on a server restored from a backup taken before A favorited an episode, signed in again. Pushed but not pulled,
+    /// A on a server restored from a backup taken before A favorited an episode, still signed in. Pushed but not pulled,
     /// the restored server still holds A's history (a prefix recovery); pulled as well, it does not (a full recovery, whose
     /// snapshot becomes the base). With `otherDeviceLogin`, another device set a login for the podcast after the restore:
     /// what A catches up with, or its full snapshot, names a secret A does not hold.
@@ -100,8 +98,6 @@ import Testing
             await b.exchange()
             await b.close()
         }
-        #expect(await a.engine.exchange().pause == .signIn)
-        try await a.signInAgain()
         return (a, ids)
     }
 

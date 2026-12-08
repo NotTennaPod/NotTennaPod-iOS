@@ -290,12 +290,18 @@ import Testing
             #expect(page.condition == .needsSignIn && page.subtitle == .signInAgain)
             #expect(page.rows == [.provider, .status, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
             await #expect(throws: ServerClientError.wrongCredentials) { try await world.accounts.signInAgain(password: "carol-password-1") }
+            // An exchange meanwhile got no answer in time: the server answering the sign-in ends that too.
+            var slow = ServerExchangeReport()
+            slow.timedOut = true
+            world.accounts.exchangeReported(slow)
             try await world.accounts.signInAgain(password: "carol-password-2")
             page = world.accounts.page(otherProvider: false)
-            #expect(page.condition == nil)
+            #expect(page.condition == nil, "\(String(describing: page.condition))")
             #expect(try StoreServerLibraryProvisioning().installID(of: world.location(id)) == install, "the same installation resumes")
+            world.accounts.exchangeReported(slow)
+            #expect(world.accounts.page(otherProvider: false).condition == .noAnswer)
             await world.accounts.checkAccount(force: true)
-            #expect(world.accounts.page(otherProvider: false).condition == nil)
+            #expect(world.accounts.page(otherProvider: false).condition == nil, "the server answered the account check")
         }
     }
 
@@ -493,12 +499,22 @@ import Testing
             let engine = try ServerSyncEngine(store: store, location: location, transport: HTTPServerExchangeTransport(base: world.server.base, token: {
                 try secrets.installation(library: id, install: install)?.usableToken
             }), vault: world.feedVault)
+            // What only the person can end is told once when an exchange finds it, and once more when it ended.
+            final class Told { var conditions: [ServerSynchronizationPage.Condition?] = [] }
+            let told = Told()
+            world.accounts.onPersonNeeded = { told.conditions.append($0) }
             let completed = await engine.exchange()
             #expect(completed.completed)
             world.accounts.exchangeReported(completed)
             var page = world.accounts.page(otherProvider: false)
             guard case .report(let status)? = page.subtitle else { Issue.record("no report: \(String(describing: page.subtitle))"); return }
             #expect(status.successful && page.condition == nil)
+            // A busy server that asked to come back later failed nothing: the last result stays.
+            var busy = ServerExchangeReport()
+            busy.retryAfter = 10
+            busy.serverBusy = true
+            world.accounts.exchangeReported(busy)
+            #expect(world.accounts.page(otherProvider: false).subtitle == .report(status), "server_busy is not a failed synchronization")
             // The network goes and comes back with nothing to send: the page says why meanwhile, then shows the same last
             // result again; the network never stands for an exchange's result.
             world.accounts.networkWaitChanged(.offline)
@@ -528,9 +544,12 @@ import Testing
             try await world.admin.resetPassword(account, to: "hana-password-2")
             let refused = await engine.exchange()
             #expect(refused.pause == .signIn)
+            #expect(told.conditions.isEmpty, "nothing the person must do so far")
             world.accounts.exchangeReported(refused)
             page = world.accounts.page(otherProvider: false)
             #expect(page.condition == .needsSignIn && page.subtitle == .signInAgain)
+            world.accounts.exchangeReported(refused)
+            #expect(told.conditions == [.needsSignIn], "told once, however often the exchange finds it")
             world.accounts.networkWaitChanged(.mobileDataOff)
             page = world.accounts.page(otherProvider: false)
             #expect(page.condition == .needsSignIn && page.unsentChanges == refused.unsentChanges, "the network never hides a pause or the unsent changes")
@@ -542,6 +561,7 @@ import Testing
             #expect(again.completed && again.unsentChanges == 0, "signed in again, the change is sent")
             world.accounts.exchangeReported(again)
             #expect(world.accounts.page(otherProvider: false).condition == nil)
+            #expect(told.conditions == [.needsSignIn, nil], "signed in again: the notice goes")
             // Large changes wait for the app to leave the foreground: the status row says so until they are applied.
             var waiting = ServerExchangeReport()
             waiting.waitingForBackground = true
@@ -554,8 +574,58 @@ import Testing
             world.accounts.exchangeReported(update)
             page = world.accounts.page(otherProvider: false)
             #expect(page.condition == .serverNeedsUpdate && page.subtitle == .paused)
+            #expect(told.conditions == [.needsSignIn, nil, .serverNeedsUpdate])
+            // A pause stored by an earlier run, read at launch without an exchange, is not news.
+            world.accounts.exchangeReported(again)
+            var stored = ServerExchangeReport()
+            stored.stateOnly = true
+            stored.pause = .versionUnsupported
+            world.accounts.exchangeReported(stored)
+            #expect(world.accounts.page(otherProvider: false).condition == .serverNeedsUpdate)
+            #expect(told.conditions == [.needsSignIn, nil, .serverNeedsUpdate, nil], "a stored pause posts nothing")
             await engine.close()
             try await store.close()
+        }
+    }
+
+    /// "Synchronization failed" for a refused login goes at a logout (it is about a library that no longer syncs), and the
+    /// same stop found after logging in again is told again.
+    @Test func aStopToldOutsideThePageGoesAtLogoutAndIsToldAgainAfterLoggingIn() async throws {
+        try await world { world in
+            let account = try await world.admin.account("jun", password: "jun-password-1")
+            let id = try await world.attachEmpty(username: "jun", password: "jun-password-1")
+            let location = world.location(id)
+            let install = try #require(try StoreServerLibraryProvisioning().installID(of: location))
+            let secrets = world.secrets
+            final class Told { var conditions: [ServerSynchronizationPage.Condition?] = [] }
+            let told = Told()
+            world.accounts.onPersonNeeded = { told.conditions.append($0) }
+            /// One exchange of the open library, reported to the page, as the scheduler runs it.
+            @MainActor func exchange() async throws -> ServerExchangeReport {
+                let store = try FeedLibraryStore(url: location.database)
+                let engine = try ServerSyncEngine(store: store, location: location, transport: HTTPServerExchangeTransport(base: world.server.base, token: {
+                    try secrets.installation(library: id, install: install)?.usableToken
+                }), vault: world.feedVault)
+                let report = await engine.exchange()
+                await engine.close()
+                try await store.close()
+                world.accounts.exchangeReported(report)
+                return report
+            }
+            try await world.admin.resetPassword(account, to: "jun-password-2")
+            #expect(try await exchange().pause == .signIn)
+            #expect(told.conditions == [.needsSignIn])
+            try await world.accounts.logout(scene: nil)
+            #expect(world.open == .standalone)
+            #expect(told.conditions.last == .some(nil), "logged out: the notice goes (\(told.conditions))")
+            let info = try await world.accounts.info(world.address)
+            let resume = try await world.accounts.signIn(world.address, info: info, username: "jun", password: "jun-password-2")
+            try await world.accounts.confirmResume(resume, scene: nil)
+            #expect(world.open == .server(id))
+            let before = told.conditions.count
+            try await world.admin.resetPassword(account, to: "jun-password-3")
+            #expect(try await exchange().pause == .signIn)
+            #expect(Array(told.conditions.dropFirst(before)) == [.needsSignIn], "the same stop is told again: \(told.conditions)")
         }
     }
 

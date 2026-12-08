@@ -263,6 +263,14 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
     /// audio plays too if within the background budget.
     private var waitingForBackground = false
     private var waitingForNetwork = false
+    /// A full recovery's download waits for a network it may use (`ServerExchangeReport.recoveryWaitsForNetwork`): only the
+    /// network's change, the person and the app's own starts try it again, not every hint, poll or local change.
+    private var recoveryNetworkWait: ServerNetworkWait?
+    /// A pull view was cut off before its last page: its pages are kept, and processing time is asked for to finish it.
+    private var pullUnfinished = false
+    /// The background time ended while an exchange ran (a pull, a recovery or a publication part-way): processing time is
+    /// asked for to finish what it left, whatever its report says once it has stopped.
+    private var cutOff = false
     /// The background task running now, if any: a refresh task never starts or continues a snapshot download.
     private var backgroundWork: BackgroundWork?
     /// The last known answer of the network gate: hints connect only on a permitted network.
@@ -343,6 +351,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
         watchers.append(Task { [weak self] in
             guard let state = await self?.engine.storedState(), let self, self.lastReport == nil else { return }
             self.fullRefused = state.refusedRequests.contains(.snapshot)
+            self.pullUnfinished = state.pullUnfinished
             self.callbacks.reported(state)
         })
         let changes = network.changes()
@@ -418,6 +427,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
     public func suspendForBackground() {
         guard started, !foreground, !playing else { return }
         parked = true
+        if loop != nil { cutOff = true }
         if debounce != nil { pending.insert(.localChange) }
         debounce?.cancel(); debounce = nil
         retry?.cancel(); retry = nil
@@ -541,29 +551,52 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
     public func runInBackground(_ work: BackgroundWork) async -> Bool {
         guard started else { return false }
         unpark()
-        // Before the retry deadline (the engine's backoff, the server's Retry-After) a background task sends nothing:
-        // its work joins what the retry runs, and the task ends at once (Synchronize now keeps its own policy). The
-        // app schedules the next one no earlier than the deadline.
+        // Before the retry deadline (the engine's backoff, the server's Retry-After) a refresh task sends nothing: its work
+        // joins what the retry runs, and the task ends at once (Synchronize now keeps its own policy). The app schedules
+        // the next one no earlier than the deadline. A processing task has minutes: it waits out a short deadline.
         if backingOff(.background) {
-            pending.insert(.background)
-            return false
+            guard work == .processing, await waitOutRetry() else {
+                pending.insert(.background)
+                return false
+            }
         }
         backgroundWork = work
         defer { backgroundWork = nil }
-        // A processing task continues while the heavy work advances; playing audio (it may run then) or a failure
+        // A processing task continues while the heavy work advances, and waits out a server busy with it (a restore's
+        // derivation, a large push) or a short backoff instead of ending; playing audio (it may run then) or a failure
         // leaves it for later.
-        for _ in 0..<(work == .processing ? 8 : 1) {
+        var exchanges = 0, waits = 0
+        while exchanges < (work == .processing ? 8 : 1) {
             let before = exchangesRun
             pending.insert(.background)
             if loop == nil { startLoop() }
             await loop?.value
             if Task.isCancelled || exchangesRun == before { return false }
-            guard work == .processing, needsProcessingTime, !playing,
-                  lastReport?.completed == true || lastReport?.waitingForPause == true || lastReport?.waitingForBackground == true,
-                  pause == nil, lastReport?.retryAfter == nil else { break }
+            guard work == .processing, needsProcessingTime, !playing, pause == nil else { break }
+            if lastReport?.retryAfter != nil {
+                guard waits < Self.processingWaits, await waitOutRetry() else { break }
+                waits += 1
+                continue
+            }
+            guard lastReport?.completed == true || lastReport?.waitingForPause == true || lastReport?.waitingForBackground == true else { break }
+            exchanges += 1
         }
         return lastReport?.completed == true && (work == .refresh || !needsProcessingTime)
     }
+
+    /// Waits within a processing task until the retry deadline, when it is at most `processingWaitLimit` away; the task
+    /// runs what the retry timer would. False when it is further away, or the task ended meanwhile.
+    private func waitOutRetry() async -> Bool {
+        guard let deadline = retryNotBefore else { return true }
+        guard clock.now.duration(to: deadline) <= Self.processingWaitLimit else { return false }
+        retry?.cancel(); retry = nil
+        do { try await clock.sleep(until: deadline) } catch { return false }
+        return !Task.isCancelled && started && !parked
+    }
+
+    /// The longest retry deadline a processing task waits out (a busy server asks 10 to 30 s), and how many times.
+    static let processingWaitLimit: Duration = .seconds(60)
+    static let processingWaits = 30
 
     /// No automatic exchange (background tasks included) starts before this time: the engine's backoff or the server's
     /// Retry-After (PROTOCOL §6.4). The app asks for its next background task no earlier.
@@ -584,8 +617,13 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
     var pendingTriggers: Set<Trigger> { pending }
 
     /// Heavy work a processing background task should finish: a publication or Force full synchronization
-    /// waiting for a pause, or for the app to leave the foreground, and a recovery running (PROTOCOL §6.11).
-    public var needsProcessingTime: Bool { waitingForPause || waitingForBackground || (fullRequested && !fullRefused) || recoveryRuns }
+    /// waiting for a pause, or for the app to leave the foreground, a recovery running (PROTOCOL §6.11), a pull view
+    /// cut off before its last page, and whatever an exchange the end of background time cut off left. None while sync
+    /// is paused: only the person (or an update) ends the pause.
+    public var needsProcessingTime: Bool {
+        guard pause == nil else { return false }
+        return waitingForPause || waitingForBackground || (fullRequested && !fullRefused) || recoveryRuns || pullUnfinished || cutOff
+    }
 
     /// A recovery runs (PROTOCOL §6.11), unless the server refused a request it needs next with `version_unsupported`: that waits
     /// for an explicit retry or an update, as a refused Force full synchronization does.
@@ -634,6 +672,9 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
             // hint, poll or local change while audio plays: those wait for the pause (a recovery holds pushes and pulls
             // anyway).
             if recoveryWaitsForPause, pending.isDisjoint(with: Self.runsWaitingRecovery) { return }
+            // Nor, while its download waits for a network it may use, at every hint, poll or local change: the network's
+            // change runs it.
+            if recoveryNetworkWait != nil, pending.isDisjoint(with: Self.runsRecoveryWaitingForNetwork) { return }
             let reasons = pending
             pending.removeAll()
             if let wait = await network.waitReason() {
@@ -690,12 +731,21 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
             if report.reprojected { fullRequested = false; fullWaiting = false }
             else if report.waitingForPause || report.waitingForBackground { fullWaiting = true }
         }
+        // What a pull left on disk, whatever stopped it.
+        pullUnfinished = report.pullUnfinished
         // A cancelled exchange says nothing about what waits.
         if !report.cancelled {
             waitingForPause = report.waitingForPause
             waitingForBackground = report.waitingForBackground
             fullRefused = report.refusedRequests.contains(.snapshot)
+            recoveryNetworkWait = report.recoveryWaitsForNetwork
+            // What a cut-off left is finished only by an exchange that ran to its end: a server busy with it asked to
+            // come back, and the processing task waits that out.
+            if !report.serverBusy { cutOff = false }
         }
+        // A recovery's download waiting for a network it may use runs when the network changes, also after an exchange
+        // that was cancelled while it waited.
+        if recoveryNetworkWait != nil { waitingForNetwork = true }
         if let reason = report.pause, !reason.pullsContinue {
             pause = reason
             stopHints()
@@ -751,18 +801,21 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
 
     /// Triggers that run an exchange while a recovery waits for playback to pause.
     static let runsWaitingRecovery: Set<Trigger> = [.requested, .playbackPaused, .background, .backgrounded, .launch]
+    /// Triggers that run an exchange while a recovery's download waits for a network it may use.
+    static let runsRecoveryWaitingForNetwork: Set<Trigger> = [.requested, .network, .activation, .background, .launch]
 
     private var recoveryWaitsForPause: Bool {
         playing && lastReport?.recovery == .running && lastReport?.waitingForPause == true
     }
 
     /// Whether `reason` waits for the retry deadline: every automatic trigger does; what the person asks for, a
-    /// background task, the deadline itself and the network's return after it was unreachable do not.
+    /// background task, the deadline itself and the network's return after the server was unreachable or did not answer
+    /// in time do not.
     private func backingOff(_ reason: Trigger) -> Bool {
         guard let deadline = retryNotBefore, clock.now < deadline else { return false }
         switch reason {
         case .requested, .retry: return false
-        case .network: return lastReport?.unreachable != true
+        case .network: return lastReport?.unreachable != true && lastReport?.timedOut != true
         case .launch, .activation, .localChange, .hint, .poll, .playbackPaused, .backgrounded, .background: return true
         }
     }
@@ -789,7 +842,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
         if wait == nil {
             networkAllowed = true
             startHints()
-            if waitingForNetwork || lastReport?.unreachable == true { trigger(.network) }
+            if waitingForNetwork || lastReport?.unreachable == true || lastReport?.timedOut == true { trigger(.network) }
         } else {
             networkAllowed = false
             stopHints()

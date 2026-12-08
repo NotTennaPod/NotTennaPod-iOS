@@ -39,9 +39,14 @@ public struct ServerExchangeReport: Sendable, Equatable {
     public var publishedUnits = 0
     /// Each applied unit's work (row writes) and live-lock hold, for measurements (PROTOCOL §6.8).
     public var units: [ServerUnitTiming] = []
-    /// The last request found no server: no network, the host unknown, refused or timed out, or an answer that is
-    /// not a NotTennaPod server's (a captive portal). The page says "Waiting for the server" (PROTOCOL §15.5).
+    /// The last request found no server: no network, the host unknown or refused, or an answer that is not a
+    /// NotTennaPod server's (a captive portal). The page says "Waiting for the server" (PROTOCOL §15.5).
     public var unreachable = false
+    /// A request reached the server (or the path to it) and got no answer in time. The page says the server did not
+    /// answer in time; a push is sent again in smaller parts.
+    public var timedOut = false
+    /// The server answered `server_busy` with a time to come back: it is working, nothing failed.
+    public var serverBusy = false
     /// The live cursor after the exchange: a change hint naming it needs no exchange.
     public var head: ServerHead?
     /// Facts not yet acknowledged and drafts, after the exchange (PROTOCOL §15.5 "changes not yet synchronized").
@@ -54,6 +59,12 @@ public struct ServerExchangeReport: Sendable, Equatable {
     public var fullSynchronizationHolds = false
     /// A requested Force full synchronization waits for a network its download may use; the ordinary exchange ran.
     public var fullSynchronizationWaitsForNetwork: ServerNetworkWait?
+    /// A full recovery's download of the server's library waits for a network it may use (mobile data, or Low Data Mode,
+    /// while the mobile-data preference does not allow sync); what it could do without it is done.
+    public var recoveryWaitsForNetwork: ServerNetworkWait?
+    /// A pull view was cut off before its last page (the background time ended, the connection was lost): its pages are
+    /// kept and the next exchange continues it, so processing time is asked for to finish it.
+    public var pullUnfinished = false
     /// A snapshot download or its staging stopped before eating into the space the app keeps for its own writes; it
     /// continues once space was freed (`download_error_insufficient_space`). No backoff: never retried in a loop.
     public var insufficientSpace = false
@@ -89,7 +100,7 @@ public struct ServerExchangeReport: Sendable, Equatable {
     /// Nothing went wrong: not cancelled, no pause, no retry, no error, nothing waiting.
     public var completed: Bool {
         !stateOnly && !cancelled && !networkNotPermitted && pause == nil && retryAfter == nil && error == nil && !waitingForPause
-            && !waitingForBackground && !waitingForDependencies && !insufficientSpace
+            && !waitingForBackground && !waitingForDependencies && !insufficientSpace && recoveryWaitsForNetwork == nil
     }
 
     /// A publication waits (for a pause, or for the app to leave the foreground): later commits wait behind it.
@@ -237,14 +248,44 @@ public actor ServerSyncEngine {
     /// The largest recovery inventory request body, in bytes: under the 64 KiB body limit of every deployed server,
     /// halved after `payload_too_large` (down to 4 KiB) for the rest of the engine's life.
     var inventoryBudget = 60 << 10
+    /// The largest recovery upload request body, in bytes, after the server answered `payload_too_large` (nil: the server's
+    /// `max_request_bytes`); halved at each, down to 4 KiB, for the rest of the engine's life.
+    var uploadBudget: Int?
     /// Operations per push; lowered after `payload_too_large` (PROTOCOL §6.4).
     var operationLimit: Int?
     /// The server answered `invalid_part` in this exchange: nothing more is pushed until the next one (PROTOCOL §6.4).
     var pushRefusedThisExchange = false
+    /// A push of this exchange got no answer in time, or `server_busy`: nothing more is pushed until the next one,
+    /// and the pull goes on.
+    var pushStalledThisExchange = false
+    /// The most a push request carries now, in bytes (nil: what the server's bounds allow; a request always carries
+    /// one operation). Each exchange starts at most at the probe size, so nothing large is sent blind into a refused
+    /// token or a restored server (a 401 or 409 costs a small request); it doubles after each push answered quickly up
+    /// to `pushCeiling`, and grows by an eighth past it, never to a size that stalled (`pushStall`). Only a push that
+    /// filled most of the window grows it: a small one (the outbox's tail, the changes before one that goes alone) says
+    /// nothing about a larger one. A push that got no answer in time, or `server_busy` after the server worked on it for
+    /// a while, sets the ceiling and the window to half of what it carried, down to one operation; an immediate
+    /// `server_busy` (the server busy with other work) changes neither.
+    var pushWindow: Int? = ServerSyncEngine.pushProbeBytes
+    /// Half the size of the last push that stalled (nil: none yet), raised as pushes past it are answered quickly.
+    var pushCeiling: Int?
+    /// The smallest push larger than the probe that stalled, until the outbox is next emptied: the window stays an eighth
+    /// below it. (A stall at the probe's size or less says nothing about size: the window alone halves.)
+    var pushStall: Int?
+    /// The largest first push of an exchange, in bytes.
+    static let pushProbeBytes = 16 << 10
+    /// This engine's first push of an exchange (nil: none, every exchange starts at the server's bounds; tests only).
+    var pushProbe: Int? = ServerSyncEngine.pushProbeBytes
+    /// A push answered within this many seconds lets the next one grow.
+    static let pushQuickAnswer: Duration = .seconds(5)
     /// Secrets the server named missing, sent with the next push.
     var extraSecrets: Set<String> = []
     /// The last pull view's `install_watermark` (PROTOCOL §6.6).
     var pullWatermark: Int64?
+    /// This app's version (`ServerDevice.appVersion`): a `version_unsupported` pause that began under another one ends.
+    let appVersion: String
+    /// When a `version_unsupported` pause last asked the server's version (or began).
+    var versionProbedAt: Date?
     /// The recovery caught up in this exchange: its waiting entries are tried again at the next one, not now.
     var caughtUpNow = false
     /// The next commit, known to be over the budget: while it may not run, it is not read and
@@ -318,9 +359,10 @@ public actor ServerSyncEngine {
                 isPlaying: @escaping @Sendable () async -> Bool = { false },
                 isForeground: @escaping @Sendable () async -> Bool = { false },
                 eligibility: ServerPublicationEligibility = ServerPublicationEligibility(),
-                installations: ServerInstallationKeychain? = nil) throws {
+                installations: ServerInstallationKeychain? = nil, appVersion: String? = nil) throws {
         // The one check of the library's kind every engine path relies on: nothing of it runs in a standalone library.
         guard store.isServerLibrary else { throw ServerRecordingError.notAServerLibrary }
+        self.appVersion = appVersion ?? installations?.device.appVersion ?? ServerDevice.current(model: "").appVersion
         let barrier = ServerRequestBarrier()
         self.store = store; self.transport = ServerBarrierTransport(inner: transport, barrier: barrier); self.vault = vault; self.clock = clock
         self.isPlaying = isPlaying
@@ -339,11 +381,11 @@ public actor ServerSyncEngine {
                 isPlaying: @escaping @Sendable () async -> Bool = { false },
                 isForeground: @escaping @Sendable () async -> Bool = { false },
                 eligibility: ServerPublicationEligibility = ServerPublicationEligibility(),
-                installations: ServerInstallationKeychain? = nil) throws {
+                installations: ServerInstallationKeychain? = nil, appVersion: String? = nil) throws {
         guard let sync = location.syncDatabase, let staging = location.staging else { throw ServerRecordingError.notAServerLibrary }
         try self.init(store: store, database: location.database, syncDatabase: sync, staging: staging, transport: transport,
                       vault: vault, clock: clock, isPlaying: isPlaying, isForeground: isForeground, eligibility: eligibility,
-                      installations: installations)
+                      installations: installations, appVersion: appVersion)
     }
 
     func planningConnection() throws -> LibrarySQLite {
@@ -378,6 +420,12 @@ public actor ServerSyncEngine {
 
     func log(_ kind: String, _ detail: String) { try? archive.log(kind, detail, now: now()) }
 
+    /// A wait logged once while it lasts, not at every exchange that finds it again.
+    func logWait(_ kind: String, _ line: String) {
+        if line != lastWaitLogged { log(kind, line) }
+        lastWaitLogged = line
+    }
+
     func crash(_ point: String) throws { try stepCrashPoint?(point) }
 
     // MARK: - The exchange (PROTOCOL §6.14 "Synchronize now" pushes, then pulls)
@@ -407,6 +455,8 @@ public actor ServerSyncEngine {
     func performExchange() async -> ServerExchangeReport {
         var report = ServerExchangeReport()
         pushRefusedThisExchange = false
+        pushStalledThisExchange = false
+        pushWindow = pushProbe.map { min(pushWindow ?? .max, $0) }
         do {
             // A library from before the units' indexes gets them here, off the launch and while nothing plays (until
             // then its queries are correct, only slower).
@@ -418,6 +468,8 @@ public actor ServerSyncEngine {
                 catch { log("apply", "refresh statuses not shown yet: \(ServerLogValue.failure(error))") }
                 indexesEnsured = true
             }
+            // A server or app updated since a `version_unsupported` pause began ends it.
+            await resumeAfterUpdate()
             try await store.releaseServerPins()
             await publishChanges(&report)
             // A copy, another library on this transport and a restored server move this library to a new installation
@@ -453,9 +505,14 @@ public actor ServerSyncEngine {
     }
 
     /// One exchange on the current installation: what waits for the installation first (PROTOCOL §6.10), then apply, push,
-    /// pull, apply and push again, and a recovery's finish once its outbox went out.
+    /// pull, apply and push again. A recovery finishes as soon as it caught up with nothing waiting: its renumbered
+    /// outbox is ordinary sync after that, with ordinary status. Whether it caught up is its stored record's, so a finish
+    /// that failed or was cut off (a crash, the background time ending) is tried again before the outbox at the next exchange.
     private func exchangeSteps(_ report: inout ServerExchangeReport) async throws {
         guard try await prepareInstallation(&report) else { return }
+        if report.pause == nil, !report.waiting, report.retryAfter == nil, try await recoveryMayFinishBeforePush() {
+            try await finishRecovery(&report)
+        }
         try await applyPending(&report)
         // A hidden removal's rows go before anything needs the network (and resume after a crash).
         try await finishHiddenRemovals(&report)
@@ -475,7 +532,10 @@ public actor ServerSyncEngine {
             if !report.waiting { try await push(&report) }
         }
         try await retireAppliedRetained(&report)
-        if report.pause == nil, !report.waiting, report.retryAfter == nil {
+        // A push still on its way (no answer in time, the server busy) holds back no finish the outbox need not precede.
+        var settled = report.retryAfter == nil
+        if !settled, pushStalledThisExchange, !report.waitingForDependencies { settled = try await recoveryMayFinishBeforePush() }
+        if report.pause == nil, !report.waiting, settled {
             if caughtUp { try await finishRecovery(&report) }
             try await releaseLeftHolds(&report, caughtUp: caughtUp)
         }
@@ -493,6 +553,7 @@ public actor ServerSyncEngine {
     private func runSteps(_ steps: [Step]) async -> ServerExchangeReport {
         var report = ServerExchangeReport()
         pushRefusedThisExchange = false
+        pushStalledThisExchange = false
         do {
             try await store.releaseServerPins()
             guard try await prepareInstallation(&report) else { return await finish(report) }
@@ -544,6 +605,7 @@ public actor ServerSyncEngine {
         }
         report.recovery = await recoveryProgress()
         report.recoveryBlocked = await recoveryWaitsForRetry(state)
+        report.pullUnfinished = ServerPullSpool.unfinished(in: staging)
         // Every synchronization transaction's hold of the live write lock, the longest of each kind (PROTOCOL §6.8).
         for (kind, time) in await store.takeSyncTransactionTimes() { report.transactionTimes[kind, default: LibraryTransactionTime()].merge(time) }
         report.unsentChanges = (try? await store.serverUnsentChanges()) ?? report.unsentChanges
@@ -574,6 +636,7 @@ public actor ServerSyncEngine {
         switch error {
         case .server(let status, let code, let wait):
             log("retry", "HTTP \(status) \(ServerLogValue.error(code))")
+            if code == "server_busy", wait != nil { report.serverBusy = true }
             if let wait { report.retryAfter = Double(wait) } else { backoff(&report) }
         case .noToken:
             // No usable token (logged out, or refused before): sync waits for "Sign in again" (PROTOCOL §15.4).
@@ -587,6 +650,10 @@ public actor ServerSyncEngine {
             report.unreachable = true
             log("retry", error.description)
             backoff(&report)
+        case .timedOut:
+            report.timedOut = true
+            log("retry", error.description)
+            backoff(&report)
         }
     }
 
@@ -596,8 +663,9 @@ public actor ServerSyncEngine {
     func refuse(_ request: ServerRefusedRequest, _ report: inout ServerExchangeReport) async {
         let before = try? await store.serverExchangeState()
         let known = before?.pause == .versionUnsupported ? before?.refusingProtocol : nil
-        let refused = await refusingProtocol(known)
+        let (refused, info) = await refusingProtocol(known)
         try? await store.refuseServerRequest(request, refusedProtocol: refused)
+        if before?.pause != .versionUnsupported { keepVersionRefusal(info: info) }
         report.pause = .versionUnsupported
         if known == nil || !(before?.refusedRequests.contains(request) ?? false) {
             let side = refused >= ServerClient.protocolVersions.lowerBound ? "this app" : "the server"
@@ -608,13 +676,51 @@ public actor ServerSyncEngine {
     /// The newest protocol version the server speaks (`GET /v1/info`), once per pause (`known` after the first). When it
     /// cannot say, this app's own newest: a server refusing this app's own version means this app needs updating, as
     /// sign-in reads `version_unsupported` (`ServerClient`).
-    private func refusingProtocol(_ known: Int?) async -> Int {
-        if let known { return known }
-        if let info = try? await transport.send("GET", "v1/info", body: nil), let newest = info["protocol"]?["max"]?.integerValue {
-            return Int(clamping: newest)
-        }
-        return ServerClient.protocolVersions.upperBound
+    private func refusingProtocol(_ known: Int?) async -> (Int, ContractJSON?) {
+        if let known { return (known, nil) }
+        let info = try? await transport.send("GET", "v1/info", body: nil)
+        if let newest = info?["protocol"]?["max"]?.integerValue { return (Int(clamping: newest), info) }
+        return (ServerClient.protocolVersions.upperBound, info)
     }
+
+    /// A `version_unsupported` pause began: what this app and the server were then is kept, so an update of either ends it
+    /// by itself (`resumeAfterUpdate`). `info` is the server's `GET /v1/info` when this exchange asked it already.
+    func noteVersionRefusal(info: ContractJSON?) async {
+        let answer: ContractJSON?
+        if let info { answer = info } else { answer = try? await transport.send("GET", "v1/info", body: nil) }
+        keepVersionRefusal(info: answer)
+    }
+
+    private func keepVersionRefusal(info: ContractJSON?) {
+        ServerVersionRefusal(app: appVersion, info: info).write(in: staging)
+        versionProbedAt = clock()
+    }
+
+    /// A `version_unsupported` pause ends by itself once this app or the server was updated (PROTOCOL §10.2): at the first
+    /// exchange of this engine (an app update starts a new one) and then at most every `versionProbeInterval`, this app's
+    /// version and the server's `GET /v1/info` (its version and protocol range) are compared with what they were when the
+    /// pause began. Anything changed: the pause and what it refused clear, and this exchange tries the refused work again
+    /// (refused once more, it pauses again, without a new notice). Nothing changed: it stays, and nothing refused is sent.
+    func resumeAfterUpdate() async {
+        guard let state = try? await store.serverExchangeState(), state.pause == .versionUnsupported else { return }
+        if let probed = versionProbedAt, clock().timeIntervalSince(probed) < Self.versionProbeInterval { return }
+        versionProbedAt = clock()
+        let kept = ServerVersionRefusal.read(in: staging)
+        let updated: String
+        if kept?.app != appVersion {
+            updated = "this app"
+        } else if let info = try? await transport.send("GET", "v1/info", body: nil),
+                  ServerVersionRefusal(app: appVersion, info: info).serverDiffers(from: kept) {
+            updated = "the server"
+        } else { return }
+        do { try await store.setServerPause(nil) } catch { return }
+        ServerVersionRefusal.remove(in: staging)
+        failures = 0
+        log("resumed", "\(ServerPauseReason.versionUnsupported.rawValue): \(updated) was updated")
+    }
+
+    /// How often a `version_unsupported` pause asks whether the server was updated.
+    static let versionProbeInterval: TimeInterval = 15 * 60
 
     /// Bulk work stopped short of the reserve: it waits, without a backoff, until free space grew by the shortfall
     /// plus 100 MB (checked whenever an exchange runs: at launch, in the foreground, in background tasks).
@@ -657,6 +763,7 @@ public actor ServerSyncEngine {
     public func resume() async throws {
         let paused = try await store.serverExchangeState().pause
         try await store.setServerPause(nil)
+        ServerVersionRefusal.remove(in: staging)
         failures = 0
         if let paused { log("resumed", paused.rawValue) }
     }
@@ -680,6 +787,7 @@ public actor ServerSyncEngine {
         }
         report.recovery = await recoveryProgress()
         report.recoveryBlocked = await recoveryWaitsForRetry(state)
+        report.pullUnfinished = ServerPullSpool.unfinished(in: staging)
         report.unsentChanges = (try? await store.serverUnsentChanges()) ?? 0
         report.attentionItems = (try? await store.serverAttentionCount()) ?? 0
         return report
@@ -794,6 +902,7 @@ public actor ServerSyncEngine {
     }
 
     func setCrashPoint(_ hook: (@Sendable (String) throws -> Void)?) { crashPoint = hook }
+    func setPushProbeForTesting(_ bytes: Int?) { pushProbe = bytes; pushWindow = bytes }
     func setSnapshotTesting(pageLimit: Int? = nil, stagingWhilePlaying: Int? = nil, disk: ServerBulkDiskPolicy? = nil) {
         snapshotPageLimit = pageLimit
         if let stagingWhilePlaying { fullStagingWhilePlaying = stagingWhilePlaying }
@@ -838,4 +947,41 @@ struct ServerBarrierTransport: ServerExchangeTransport {
 
     /// The wrapped transport's network decision (a waiting repair lets ordinary sync go on); its requests still check.
     func bulkWaitReason() async -> ServerNetworkWait? { await inner.bulkWaitReason() }
+}
+
+/// What this app and the server were when a `version_unsupported` pause began (`staging/version-refusal.json`): this app's
+/// version, and the server's version and protocol range from `GET /v1/info`.
+struct ServerVersionRefusal: Codable, Equatable {
+    var app: String
+    var server: String?
+    var protocolMin: Int64?
+    var protocolMax: Int64?
+
+    init(app: String, info: ContractJSON?) {
+        self.app = app
+        server = info?["version"]?.stringValue
+        protocolMin = info?["protocol"]?["min"]?.integerValue
+        protocolMax = info?["protocol"]?["max"]?.integerValue
+    }
+
+    /// The server answered with another version or protocol range than when the pause began (nothing kept: unknown, so it
+    /// differs).
+    func serverDiffers(from kept: ServerVersionRefusal?) -> Bool {
+        guard let kept else { return true }
+        return server != kept.server || protocolMin != kept.protocolMin || protocolMax != kept.protocolMax
+    }
+
+    static func url(in staging: URL) -> URL { staging.appendingPathComponent("version-refusal.json") }
+
+    static func read(in staging: URL) -> ServerVersionRefusal? {
+        guard let data = try? Data(contentsOf: url(in: staging)) else { return nil }
+        return try? JSONDecoder().decode(ServerVersionRefusal.self, from: data)
+    }
+
+    func write(in staging: URL) {
+        try? FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(self) { try? data.write(to: Self.url(in: staging), options: .atomic) }
+    }
+
+    static func remove(in staging: URL) { try? FileManager.default.removeItem(at: url(in: staging)) }
 }

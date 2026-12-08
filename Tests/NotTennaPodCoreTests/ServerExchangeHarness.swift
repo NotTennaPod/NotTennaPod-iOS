@@ -278,33 +278,6 @@ final class ExchangePhone: @unchecked Sendable {
                                     installations: secrets.map { ServerInstallationKeychain(libraryID: libraryID, secrets: $0, device: DevicePhone.device) })
     }
 
-    /// "Sign in again" on a recoverable phone, as `ServerAccounts.signInAgain` does it (PROTOCOL §15.4): the library's own
-    /// installation, or while a transition is planned and the predecessor was replaced, its successor.
-    func signInAgainOnDevice(_ server: ExchangeServer) async throws {
-        guard let secrets else { throw HarnessError.server("not a recoverable phone") }
-        var targets = try StoreServerLibraryProvisioning().signInInstallations(of: location)
-        let client = ServerClient(address: ServerAddress(entered: server.base.absoluteString)!)
-        var index = 0
-        while index < targets.count {
-            let target = targets[index]
-            index += 1
-            let saved = try secrets.installation(library: libraryID, install: target.installID)?.transportNonce
-            let nonce = target.transportNonce ?? saved ?? ContractIdentity.randomUUID()
-            do {
-                let answer = try await client.signIn(username: "alice", password: "alice-password-1", installID: target.installID,
-                                                     transportNonce: nonce, device: DevicePhone.device)
-                try secrets.saveInstallation(.init(transportNonce: nonce, token: answer.token, device: DevicePhone.device), library: libraryID,
-                                             install: target.installID)
-                try await engine.resume()
-                return
-            } catch let error as ServerClientError where error == .installationSuperseded || error == .installationConflict {
-                if index == targets.count, let fresh = await engine.planNewInstallation(), !targets.contains(fresh) { targets.append(fresh) }
-                if index == targets.count { throw error }
-            }
-        }
-        throw HarnessError.server("nothing to sign in with")
-    }
-
     static func attach(_ world: ExchangeWorld, name: String, recoverable: Bool = false,
                        network: (any ServerSyncNetworkGate)? = nil) async throws -> ExchangePhone {
         try await attach(server: world.server, root: world.root, name: name, recoverable: recoverable, network: network)

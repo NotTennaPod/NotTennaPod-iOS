@@ -28,8 +28,6 @@ import Testing
         await a.exchange()
         try await world.restore(backup)
         _ = try await Recovery.recover(a)
-        #expect(await b.engine.exchange().pause == .signIn)
-        try await b.signInAgain()
         #expect(try await b.view().episodes[wires[0]]?.playState != .played, "B never pulled A's change")
         return (a, b, onB, wires)
     }

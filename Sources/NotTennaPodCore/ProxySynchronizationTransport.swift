@@ -4,8 +4,8 @@ import Foundation
 /// lifetime while using the shared client's configuration captured at creation.
 public struct ProxySynchronizationTransport: SynchronizationHTTPTransport {
     private let transport: RedirectingProxyTransport
-    public init(proxy: PodcastProxy) throws {
-        transport = RedirectingProxyTransport(transport: try URLSessionFeedTransport(proxy: proxy))
+    public init(proxy: PodcastProxy, requestTimeout: TimeInterval = 30) throws {
+        transport = RedirectingProxyTransport(transport: try URLSessionFeedTransport(proxy: proxy, requestTimeout: requestTimeout))
     }
     public func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
         let response = try await transport.send(request)

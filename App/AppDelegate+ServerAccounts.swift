@@ -56,8 +56,30 @@ extension AppDelegate {
                 guard let scheduler = self?.serverSync else { return }
                 Task { await scheduler.resume() }
             }
+            // Sync stopped for something only the person can do: "Synchronization failed", once, as Android posts it for a
+            // sync error, behind its switch in Settings → Notifications, which belongs to the open server library.
+            let notice = ServerSyncFailureNotice(publisher: NativeSynchronizationNotifications(), title: Appearance.text("sync_status_error"),
+                prefix: Appearance.text("gpodnetsync_error_descr"), foreground: { Self.showSynchronizationMessage($0) },
+                enabled: { [weak self] in
+                    let account = NotificationPreferences.synchronizationAccount(provider: nil, serverLibrary: self?.serverAccounts?.syncingLibraryID)
+                    return self?.notificationPreferences?.value.synchronizationFailedEnabled(account: account) ?? true
+                })
+            serverAccounts?.onPersonNeeded = { condition in
+                notice.update(condition.map { ServerSynchronizationText.status($0).title })
+            }
         }
         serverAccounts?.graphStarted()
+    }
+
+    /// A synchronization message in the app (a snackbar in the key window of a scene in front); false when no scene took it.
+    static func showSynchronizationMessage(_ message: String) -> Bool {
+        for scene in UIApplication.shared.connectedScenes where scene.activationState == .foregroundActive {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows where window.isKeyWindow {
+                if let controller = window.rootViewController as? LibraryViewController, controller.showSnackbar(message) { return true }
+            }
+        }
+        return false
     }
 
     /// A DEBUG test library keeps its own device marker and installation items (PROTOCOL §15.4).
@@ -67,9 +89,12 @@ extension AppDelegate {
 
     /// Proxy settings apply as for gpodder.net; a proxy that cannot be used never falls back to a direct
     /// connection.
-    func serverTransport() -> any SynchronizationHTTPTransport {
-        guard let proxy = proxyNetwork?.sharedConfiguration(), proxy.isConfigured else { return URLSessionSynchronizationTransport() }
-        return (try? ProxySynchronizationTransport(proxy: proxy)) ?? UnusableProxyTransport()
+    /// `requestTimeout`: how long a request waits for data (the exchange waits longer than the account requests).
+    func serverTransport(requestTimeout: TimeInterval = 30) -> any SynchronizationHTTPTransport {
+        guard let proxy = proxyNetwork?.sharedConfiguration(), proxy.isConfigured else {
+            return URLSessionSynchronizationTransport(requestTimeout: requestTimeout)
+        }
+        return (try? ProxySynchronizationTransport(proxy: proxy, requestTimeout: requestTimeout)) ?? UnusableProxyTransport()
     }
 }
 
@@ -104,7 +129,8 @@ extension AppDelegate {
         let mobile = mobileNetworkPreferences
         let allowsMobile: @Sendable () async -> Bool = { await MainActor.run { mobile?.allows(.sync) ?? false } }
         let network = DownloadNetworkSyncGate(allowMobile: allowsMobile)
-        let transport = HTTPServerExchangeTransport(base: base, transport: serverTransport(), userAgent: HTTPUserAgent.current,
+        let transport = HTTPServerExchangeTransport(base: base, transport: serverTransport(requestTimeout: HTTPServerExchangeTransport.requestTimeout),
+                                                    userAgent: HTTPUserAgent.current,
                                                     network: network, token: token)
         let engine: ServerSyncEngine
         // Moved on at every foreground and playback transition: a large publication queued behind other store work
@@ -250,30 +276,32 @@ extension AppDelegate {
 
     /// `server-sync`: push, then one incremental pull and its units. `server-sync-processing`: an unfinished first
     /// attachment, a publication or Force full synchronization waiting for a pause or for the app to leave the
-    /// foreground. Both stop at expiration; all of it is resumable. Background work never starts a library switch (the
+    /// foreground, a recovery, a pull cut off before its last page. Both stop at expiration; all of it is resumable. The
+    /// successors are asked for before the work, and again before the task completes and at expiration (iOS may suspend
+    /// the app as soon as it completes, `ServerSyncBackgroundWindow`). Background work never starts a library switch (the
     /// switcher only applies in the foreground). The handler of both tasks; in DEBUG also run by the hub bridge's
     /// `run_server_sync`, with a lease standing in for the `BGTask`.
     func runServerSyncInBackground(_ lease: any ServerSyncBackgroundLeasing, work: ServerSyncScheduler.BackgroundWork) {
         let scheduler = serverSync, accounts = serverAccounts
         // While this task's window lasts, the shared background grant neither covers nor parks the exchange.
-        let window = UUID()
-        serverSyncWindows.insert(window)
-        let closeWindow: @MainActor () -> Void = { [weak self] in _ = self?.serverSyncWindows.remove(window) }
-        let run = Task { @MainActor [weak self] in
+        let id = UUID()
+        serverSyncWindows.insert(id)
+        let closeWindow: @MainActor () -> Void = { [weak self] in _ = self?.serverSyncWindows.remove(id) }
+        // The next refresh in 30 minutes, whether this one completed or not: everything left is resumable.
+        let window = ServerSyncBackgroundWindow(submit: { [weak self] in self?.scheduleServerSyncBackgroundTasks(refresh: true) },
+                                                complete: { lease.complete(success: $0) })
+        lease.expiration = { window.expired() }
+        window.start({
             var done = true
             if work == .processing, let accounts, accounts.hasUnfinishedAttachment { done = await accounts.continueAttachments() }
             if let scheduler { done = await scheduler.runInBackground(work) && done }
             closeWindow()
-            lease.complete(success: done && !Task.isCancelled)
-            // The next refresh in 30 minutes, whether this one completed or not: everything left is resumable.
-            self?.scheduleServerSyncBackgroundTasks(refresh: true)
-        }
-        lease.expiration = {
+            return done
+        }, stop: {
             closeWindow()
-            run.cancel()
+            // The running exchange is cut off: what it leaves asks for processing time (`needsProcessingTime`).
             scheduler?.suspendForBackground()
-            lease.complete(success: false)
-        }
+        })
     }
 
     /// The refresh task while a server library is open, 30 minutes after the last successful synchronization

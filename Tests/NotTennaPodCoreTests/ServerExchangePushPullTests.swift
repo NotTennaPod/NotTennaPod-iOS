@@ -232,7 +232,8 @@ import Testing
             let second = await a.engine.exchange()
             #expect((3.0...5.0).contains(second.retryAfter ?? 0), "then doubling: \(String(describing: second.retryAfter))")
             a.transport.handler = { _, _, _, _ in throw ServerExchangeError.server(status: 503, code: "server_busy", retryAfter: 30) }
-            #expect(await a.engine.exchange().retryAfter == 30)
+            let busy = await a.engine.exchange()
+            #expect(busy.retryAfter == 30 && busy.serverBusy, "a busy server asks to come back later")
             // A request the server finds too large is sent in smaller pieces (PROTOCOL §6.4).
             for id in one.episodes.map(\.id) { try await a.store.setFavorite(episodeID: id, favorite: true) }
             a.transport.handler = { method, path, body, server in

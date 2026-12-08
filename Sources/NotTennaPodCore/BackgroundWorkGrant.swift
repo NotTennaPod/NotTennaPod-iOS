@@ -173,12 +173,18 @@ import os
 
 extension BackgroundWorkGrant.Participant {
     /// A server library's exchange: a push waiting or an exchange running holds the grant; parked, it stops
-    /// cleanly (everything is resumable). While it runs in a server-sync background task of its own (`inWindow`), the
-    /// grant neither covers nor parks it: that task's expiration does.
+    /// cleanly (everything is resumable) and asks for its background tasks (`successors`) before the grant is given
+    /// back, so what the cut-off left gets processing time (iOS may suspend the app as soon as the grant ends). While it
+    /// runs in a server-sync background task of its own (`inWindow`), the grant neither covers nor parks it: that task's
+    /// expiration does.
     public static func serverSync(_ scheduler: @escaping @MainActor () -> ServerSyncScheduler?,
-                                  inWindow: @escaping @MainActor () -> Bool) -> Self {
+                                  inWindow: @escaping @MainActor () -> Bool,
+                                  successors: @escaping @MainActor () -> Void) -> Self {
         .init(hasWork: { scheduler()?.hasPendingWork == true },
-              park: { scheduler()?.suspendForBackground() },
+              park: {
+                  scheduler()?.suspendForBackground()
+                  successors()
+              },
               changed: { background in scheduler()?.setExpedited(background) },
               ownTime: inWindow)
     }

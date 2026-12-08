@@ -3,8 +3,8 @@ import Foundation
 /// Recovery after a server restore (PROTOCOL §6.11–9, PROTOCOL §6.11): after the installation
 /// transition committed, the library asks for a recovery snapshot, tells the server what it holds (every archived fact
 /// and decision and every retained entry, in receipt order, `bounds.recovery_inventory` at a time), uploads what the
-/// server lacks with its original receipt, catches up, pushes its renumbered outbox under `T'` and finishes, saying
-/// whether everything was restored. Every step resumes from the live database (`ntp_library.recovery`, the cursor,
+/// server lacks with its original receipt, catches up and finishes, saying whether everything was restored, and pushes
+/// its renumbered outbox under `T'` (after the finish when nothing waits, so the outbox is ordinary sync). Every step resumes from the live database (`ntp_library.recovery`, the cursor,
 /// the outbox, `ntp_retained`) and the per-entry progress in `sync.sqlite`; the library, its outbox, its retained
 /// entries and its saved playback are never discarded.
 extension ServerSyncEngine {
@@ -123,6 +123,14 @@ extension ServerSyncEngine {
                 // keeps it for the pause); a large one does not start while audio plays, nor in a background refresh.
                 let identity = recoveryIdentity(recovery, state: state, epoch: epoch)
                 let existing = ServerSnapshotSpool.manifest(in: recoverySpool).flatMap { $0.identity == identity ? $0 : nil }
+                // A network the download may not use (mobile data, or Low Data Mode, while the mobile-data preference does not
+                // allow sync) waits, and says so, whatever kind of time this exchange has (a refresh task too): what needed
+                // no download (the opening, the inventory, the uploads) is done.
+                if existing?.complete != true, let wait = await transport.bulkWaitReason() {
+                    report.recoveryWaitsForNetwork = wait
+                    logWait("recovery", "the server's library is downloaded on a network sync may use for it")
+                    return false
+                }
                 if existing?.complete != true, !snapshotsAllowed {
                     log("recovery", "the server's library is downloaded in a processing background task or in the app")
                     return false
@@ -434,20 +442,44 @@ extension ServerSyncEngine {
         for retained in try await store.serverRetainedEntries() where !retained.parked {
             guard let position = retained.position else { continue }
             let key = "fact/\(retained.opID)"
-            if var archived = entries[key] { archived.retained = retained; entries[key] = archived; continue }
-            if try archive.contains(node: retained.opID), let receipt = try archive.receipt(opID: retained.opID),
-               let epoch = receipt["epoch"]?.integerValue, let seq = receipt["seq"]?.integerValue {
-                // Archived before the prefix: the archive's receipt (an original may have replaced the provisional one).
-                let hash = try receipt["content_hash"]?.stringValue ?? ContractIdentity.sha256Hex(retained.fact.canonicalBytes())
-                entries[key] = RecoveryEntry(item: .init(kind: .fact, id: retained.opID, contentHash: hash, epoch: epoch, seq: seq,
-                                                         index: receipt["index"]?.integerValue ?? 0), retained: retained)
+            let hash = try retained.receipt?["content_hash"]?.stringValue ?? ContractIdentity.sha256Hex(retained.fact.canonicalBytes())
+            let own = ServerArchive.RecoveryItem(kind: .fact, id: retained.opID, contentHash: hash, epoch: position.epoch, seq: position.seq,
+                                                 index: position.index)
+            if var archived = entries[key] {
+                archived.retained = retained
+                if Self.retainedReceiptStands(retained, over: archived.item) { archived.item = own }
+                entries[key] = archived
                 continue
             }
-            let hash = try retained.receipt?["content_hash"]?.stringValue ?? ContractIdentity.sha256Hex(retained.fact.canonicalBytes())
-            entries[key] = RecoveryEntry(item: .init(kind: .fact, id: retained.opID, contentHash: hash, epoch: position.epoch,
-                                                     seq: position.seq, index: position.index), retained: retained)
+            if try archive.contains(node: retained.opID), let receipt = try archive.receipt(opID: retained.opID),
+               let epoch = receipt["epoch"]?.integerValue, let seq = receipt["seq"]?.integerValue {
+                // Archived before the prefix: the archive's receipt (an original may have replaced the provisional one), or
+                // this library's own when it is earlier.
+                let item = ServerArchive.RecoveryItem(kind: .fact, id: retained.opID, contentHash: receipt["content_hash"]?.stringValue ?? hash,
+                                                      epoch: epoch, seq: seq, index: receipt["index"]?.integerValue ?? 0)
+                entries[key] = RecoveryEntry(item: Self.retainedReceiptStands(retained, over: item) ? own : item, retained: retained)
+                continue
+            }
+            entries[key] = RecoveryEntry(item: own, retained: retained)
         }
         return entries.values.sorted { ServerArchive.RecoveryItem.receiptOrder($0.item, $1.item) }
+    }
+
+    /// Whether a retained entry's own receipt is the fact's original beside the archive's (PROTOCOL §6.11: the earliest
+    /// receipt stands): the same fact, at an earlier position. The archive holds what the server published, which may
+    /// be a later receipt the server has while it lacks this library's original; the recovery uploads the original.
+    static func retainedReceiptStands(_ retained: FeedLibraryStore.ServerRetainedEntry, over archived: ServerArchive.RecoveryItem) -> Bool {
+        guard let position = retained.position, let hash = retained.receipt?["content_hash"]?.stringValue, hash == archived.contentHash else { return false }
+        return ServerArchive.precedes((position.epoch, position.seq, position.index), (archived.epoch, archived.seq, archived.index))
+    }
+
+    /// Whether the archive holds a retained entry's fact under a later receipt than the entry's own
+    /// (`retainedReceiptStands`): retiring the entry would lose the original.
+    func archiveHoldsLaterReceipt(than retained: FeedLibraryStore.ServerRetainedEntry) throws -> Bool {
+        guard let receipt = try archive.receipt(opID: retained.opID), let epoch = receipt["epoch"]?.integerValue,
+              let seq = receipt["seq"]?.integerValue, let hash = receipt["content_hash"]?.stringValue else { return false }
+        return Self.retainedReceiptStands(retained, over: .init(kind: .fact, id: retained.opID, contentHash: hash, epoch: epoch, seq: seq,
+                                                                index: receipt["index"]?.integerValue ?? 0))
     }
 
     /// `POST /v1/sync/recovery/inventory` for every entry without an answer in this epoch, a page at a time: `have`,
@@ -538,14 +570,23 @@ extension ServerSyncEngine {
                     if try await noteUpload(result, for: first, recovery: recovery, epoch: epoch, progress: &progress, secrets: &secrets) { changed = true }
                     continue
                 }
+                // Each request fits the server's body bound with the secrets it carries (a podcast's login can be large),
+                // and the smaller budget a `payload_too_large` left.
+                let budget = min(bounds.maxRequestBytes, uploadBudget ?? .max)
+                let start = index
                 var batch: [RecoveryEntry] = [], objects: [ContractJSON] = [], bytes = 1_024
+                var named: [String: ContractJSON] = [:]
+                for (id, secret) in try await secretPayloadsByID(secrets) { named[id] = secret; bytes += try secret.canonicalBytes().count + 1 }
                 while index < pending.count, batch.count < bounds.maxOperations {
                     let entry = pending[index]
                     let factBytes = try entryJSON(entry)?.fact.canonicalBytes().count ?? 0
                     guard let object = try uploadObject(entry), factBytes <= bounds.maxUnframedFactBytes else { break }
-                    let size = try object.canonicalBytes().count + 1
-                    if !batch.isEmpty, bytes + size > bounds.maxRequestBytes { break }
+                    var size = try object.canonicalBytes().count + 1
+                    let added = try await secretPayloadsByID(Set(secretIDs(entry)).subtracting(named.keys))
+                    for (_, secret) in added { size += try secret.canonicalBytes().count + 1 }
+                    if !batch.isEmpty, bytes + size > budget { break }
                     batch.append(entry); objects.append(object); bytes += size; index += 1
+                    for (id, secret) in added { named[id] = secret }
                 }
                 if batch.isEmpty {
                     // An entry the archive no longer holds is unresolved; nothing to send for it.
@@ -553,9 +594,17 @@ extension ServerSyncEngine {
                     continue
                 }
                 var body: ContractObject = ["recovery_id": .string(recovery.recoveryID), "entries": .array(objects)]
-                let named = try await secretPayloads(Set(batch.flatMap { secretIDs($0) }).union(secrets))
-                if !named.isEmpty { body["secrets"] = .array(named) }
-                let answer = try await gated(.recovery) { try await transport.send("POST", "v1/sync/recovery/upload", body: .object(body)) }
+                if !named.isEmpty { body["secrets"] = .array(named.keys.sorted().compactMap { named[$0] }) }
+                let answer: ContractJSON
+                do {
+                    answer = try await gated(.recovery) { try await transport.send("POST", "v1/sync/recovery/upload", body: .object(body)) }
+                } catch let error as ServerExchangeError where error.status == 413 && batch.count > 1 && budget > Self.inventoryFloor {
+                    // Too large for this server (or a proxy in front of it): the same entries again now, in smaller requests.
+                    uploadBudget = max(Self.inventoryFloor, min(budget, bytes) / 2)
+                    log("recovery", "the uploads are sent in smaller requests")
+                    index = start
+                    continue
+                }
                 try crash("recovery.upload.response")
                 var results: [String: ContractJSON] = [:]
                 for result in answer["results"]?.arrayValue ?? [] {
@@ -635,11 +684,14 @@ extension ServerSyncEngine {
         }
     }
 
+    /// The fact and the receipt the inventory named: the retained entry's own when it is the original
+    /// (`retainedReceiptStands`), otherwise the archive's, or the retained entry's when the archive does not hold it.
     private func entryJSON(_ entry: RecoveryEntry) throws -> (fact: ContractJSON, receipt: ContractJSON)? {
         guard entry.item.kind == .fact else { return nil }
-        if let archived = try archive.factEntry(entry.item.id) { return archived }
-        guard let retained = entry.retained, let receipt = retained.receipt else { return nil }
-        return (retained.fact, receipt)
+        let own = entry.retained.flatMap { retained in retained.receipt.map { (fact: retained.fact, receipt: $0) } }
+        if let own, let position = entry.retained?.position,
+           (position.epoch, position.seq, position.index) == (entry.item.epoch, entry.item.seq, entry.item.index) { return own }
+        return try archive.factEntry(entry.item.id) ?? own
     }
 
     /// The secrets a fact names (a subscription's credentials, a credentials change, PROTOCOL §15.2), and a retained entry's.
@@ -651,8 +703,13 @@ extension ServerSyncEngine {
 
     /// `{secret_id, username, password, approved_origins}` for each secret this library holds (PROTOCOL §15.4).
     private func secretPayloads(_ ids: Set<String>) async throws -> [ContractJSON] {
-        var result: [ContractJSON] = []
-        for id in ids.sorted() { if let secret = try await secret(id) { result.append(secret) } }
+        try await secretPayloadsByID(ids).map(\.1)
+    }
+
+    /// The same, with their IDs, in ID order.
+    private func secretPayloadsByID(_ ids: Set<String>) async throws -> [(String, ContractJSON)] {
+        var result: [(String, ContractJSON)] = []
+        for id in ids.sorted() { if let secret = try await secret(id) { result.append((id, secret)) } }
         return result
     }
 
@@ -664,7 +721,10 @@ extension ServerSyncEngine {
         let bytes = try json.fact.canonicalBytes()
         let hash = ContractIdentity.sha256Hex(bytes)
         let receiptBytes = try json.receipt.canonicalBytes().count
-        let room = max(1_024, (bounds.maxRequestBytes - receiptBytes - 16 * 1_024) * 3 / 4)
+        let named = try await secretPayloads(Set(secretIDs(entry)).union(secrets))
+        let secretBytes = try named.reduce(0) { $0 + (try $1.canonicalBytes().count) + 1 }
+        let budget = min(bounds.maxRequestBytes, uploadBudget ?? .max)
+        let room = max(1_024, (budget - receiptBytes - secretBytes - 16 * 1_024) * 3 / 4)
         let size = min(bounds.maxPartBytes, room)
         let count = (bytes.count + size - 1) / size
         guard count <= bounds.maxPartCount else { return ["status": "too_large"] }
@@ -681,9 +741,20 @@ extension ServerSyncEngine {
                                       "part_count": .integer(Int64(count)), "content_hash": .string(hash),
                                       "data": .string(ContractBase64URL.encode(Array(bytes[(index * size)..<min(bytes.count, (index + 1) * size)])))]
             var body: ContractObject = ["recovery_id": .string(recovery.recoveryID), "entries": [["part": part, "receipt": json.receipt]]]
-            let named = try await secretPayloads(Set(secretIDs(entry)).union(secrets))
             if !named.isEmpty { body["secrets"] = .array(named) }
-            let response = try await gated(.recovery) { try await transport.send("POST", "v1/sync/recovery/upload", body: .object(body)) }
+            let response: ContractJSON
+            do {
+                response = try await gated(.recovery) { try await transport.send("POST", "v1/sync/recovery/upload", body: .object(body)) }
+            } catch let error as ServerExchangeError where error.status == 413 {
+                // Parts too large for this server: the fact is framed again in smaller parts, under a new transaction, at
+                // the next exchange (a framing's part size never changes).
+                uploadBudget = max(Self.inventoryFloor, min(budget, (try? ContractJSON.object(body).canonicalBytes().count) ?? budget) / 2)
+                var value = progress ?? .init(status: "need")
+                value.framing = nil
+                try archive.setRecoveryProgress(recovery: recovery.recoveryID, epoch: epoch, [(entry.item.kind, entry.item.id, value)])
+                log("recovery", "a large change is sent in smaller parts")
+                throw error
+            }
             let result = (response["results"]?.arrayValue ?? []).first { $0["id"]?.stringValue == entry.item.id } ?? response["results"]?.arrayValue?.first
             answer = result
             guard result?["status"]?.stringValue == "part_stored" else { break }
@@ -711,6 +782,8 @@ extension ServerSyncEngine {
         for retained in try await store.serverRetainedEntries() where !retained.unrestored && !retained.parked {
             let value = progress["fact/\(retained.opID)"]
             if retained.position == nil || value?.isRecovered == true {
+                // The archive holding only a later receipt of the fact: the entry is the original's only copy.
+                if retained.position != nil, try archiveHoldsLaterReceipt(than: retained) { continue }
                 retire.append(retained.opID)
                 let archived = try archive.contains(node: retained.opID)
                 if retained.position == nil || archived { delete.insert(retained.opID) }
@@ -781,6 +854,29 @@ extension ServerSyncEngine {
 
     // MARK: - Waiting entries and step 9
 
+    /// Whether a recovery that caught up may finish before its outbox is pushed: nothing of it waits for another device,
+    /// nothing is parked, and the server holds everything the outbox names. Its renumbered outbox is then ordinary sync
+    /// (PROTOCOL §6.11: the finish reports what the recovery restored; pushes after it are ordinary pushes under `T'`), so
+    /// a push that is slow, refused or too large never keeps "Restoring…" on screen. After a prefix recovery the server's
+    /// log holds this library's cursor commit, so everything the library knew; after a full one, the outbox may name
+    /// only itself, retained entries (uploaded) and archived commits (inventoried). Otherwise the outbox is pushed first:
+    /// a node only another device can restore is parked behind the recovery, never left blocking the slots after it.
+    func recoveryMayFinishBeforePush() async throws -> Bool {
+        guard let recovery = try await store.serverRecovery(), !recovery.finished, recovery.caughtUp, !recovery.waiting,
+              try await store.parkedFacts().isEmpty else { return false }
+        if recovery.prefix == true { return true }
+        let outbox = try await store.serverOutboxNames()
+        let retained = Set(try await store.serverRetainedEntries().map(\.opID))
+        for name in outbox.names.subtracting(outbox.ops).subtracting(retained) where try !archive.contains(node: name) { return false }
+        return true
+    }
+
+    /// Whether a caught-up recovery has an entry to send again, as a waiting one is sent: an answer recorded for a later
+    /// receipt of a fact whose earliest the archive holds again (`ServerArchive.restoreEarliestReceipts`) went back to `need`.
+    private func sendsAgain(_ recovery: ServerRecoveryRecord, epoch: Int64) throws -> Bool {
+        try archive.recoveryProgress(recovery: recovery.recoveryID, epoch: epoch).values.contains { $0.status == "need" }
+    }
+
     /// After the library caught up and pushed its outbox under `T'` (PROTOCOL §6.11–9). Entries still missing a
     /// dependency another device may restore are uploaded again at later exchanges, with the backoff, indefinitely
     /// (unsent changes never expire); whatever joins is caught up with, and the facts parked behind it go back to the
@@ -790,7 +886,7 @@ extension ServerSyncEngine {
     func finishRecovery(_ report: inout ServerExchangeReport) async throws {
         guard installations != nil, var recovery = try await store.serverRecovery(), !recovery.finished, recovery.caughtUp,
               let epoch = recovery.epoch else { return }
-        if recovery.waiting, !caughtUpNow {
+        if !caughtUpNow, try recovery.waiting || sendsAgain(recovery, epoch: epoch) {
             let from = recovery.from.flatMap { try? SyncCursor(encoded: $0) }
             let scope = recovery.prefix == true && recovery.cause == .lineageMismatch ? from.map { (epoch: $0.epoch, seq: $0.seq) } : nil
             let items = try await recoveryItems(after: scope.map { ($0.epoch, $0.seq) })

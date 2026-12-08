@@ -364,8 +364,8 @@ extension ServerReadOracle {
 }
 
 extension ServerChangeSetCaptureTests.Run {
-    /// The restore family (PROTOCOL §6.11, scenario 20): the server returns to its backup; both phones sign in again and
-    /// recover, uploading what it lacks with the original receipts under successor installations. Before the restore, B's
+    /// The restore family (PROTOCOL §6.11, scenario 20): the server returns to its backup; both phones keep their sign-ins
+    /// (nothing was signed out since the backup, PROTOCOL §11.3) and recover, uploading what it lacks with the original receipts under successor installations. Before the restore, B's
     /// change is accepted but B dies before recording its receipt, and A pulls it: B then pushes it again after the restore
     /// (a provisional receipt), and A's recovery uploads the original, which replaces it. A's recovery first dies at its
     /// finish (a failed finish) and resumes after a relaunch. Both finish complete; nothing a person sees changes.
@@ -389,18 +389,18 @@ extension ServerChangeSetCaptureTests.Run {
             await a.phone.exchange(); try await observe(a)
         }
         try await world.restore(backup)
-        // The restore removed every token, the read API's session too.
+        // The read API's session is made again (its server restarted).
         reader = try await ServerReadOracle(world.server)
-        for side in sides {
-            let first = await side.phone.engine.exchange()
-            guard first.pause == .signIn else {
-                problems.append("\(side.name) after the restore: \(String(describing: first.pause)) \(first.error ?? "")")
+        /// Nobody is asked to sign in again: a restore that lost no access removal keeps every token.
+        func signedIn(_ side: Side, _ report: ServerExchangeReport) throws {
+            guard report.pause != .signIn else {
+                problems.append("\(side.name) after the restore: \(String(describing: report.pause)) \(report.error ?? "")")
                 throw ServerChangeSetCaptureTests.CaptureFailure()
             }
-            try await side.phone.signInAgainOnDevice(world.server)
         }
         func recover(_ side: Side) async throws {
             var report = await side.phone.engine.exchange()
+            try signedIn(side, report)
             for _ in 0..<3 where report.recovery != nil || report.error != nil || report.pause != nil { report = await side.phone.engine.exchange() }
             let recovery = try await side.store.serverRecovery()
             guard recovery?.finished == true, recovery?.complete == true else {
@@ -413,6 +413,7 @@ extension ServerChangeSetCaptureTests.Run {
         await a.phone.engine.setCrashPoint(ServerExchangePushPullTests.crashOnce(at: "recovery.finish"))
         let failed = await a.phone.engine.exchange()
         await a.phone.engine.setCrashPoint(nil)
+        try signedIn(a, failed)
         if failed.error == "InjectedCrash()" { note("family failed finish") }
         trace.append("recovery finish: \(failed.error ?? "not reached")")
         try await relaunch(a, "before the relaunch after a failed recovery finish")
@@ -641,8 +642,12 @@ extension ServerChangeSetCaptureTests.Run {
     func stagingAndRemoval() async throws -> Bool {
         let count = FeedLibraryStore.removalBatch + 10
         world.setFeed("/five.xml", ("Five", "five", count))
+        // A pushes the large podcast whole, as a phone whose pushes grew to the server's bounds does: one large commit
+        // for B to stage (a first push of an exchange is small otherwise).
+        await a.phone.engine.setPushProbeForTesting(nil)
         let large = try await a.store.subscribeForTesting(ServerChangeSetCaptureTests.Agreement.fetched(world.url("five.xml"), title: "Five", prefix: "five", count: count))
         try await ServerChangeSetCaptureTests.Agreement.waitForCatalog(a.phone, feedID: large.id)
+        await a.phone.engine.setPushProbeForTesting(ServerSyncEngine.pushProbeBytes)
         try await observe(a)
         // A rename of a podcast B shows, fetched by the server.
         let shown = try await b.store.feeds().filter { $0.subscriptionState != .notSubscribed }

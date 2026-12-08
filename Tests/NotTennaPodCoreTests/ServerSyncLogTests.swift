@@ -474,8 +474,6 @@ import Synchronization
                 WHERE type = 'favorite.set' AND receipt IS NOT NULL
                 """)
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             _ = await a.engine.exchange()
             let lines = try await a.log().filter { $0.detail.contains("not restored") }.map(\.detail)
             #expect(!lines.isEmpty, "the refused change is logged")
@@ -648,8 +646,8 @@ import Synchronization
             await copy.exchange()
             tokens += try Self.tokens(copy)
 
-            // The server restored from a backup. A change pushed after it (retained at the transition) whose type is now
-            // the feed's password: the server refuses it for good.
+            // The server restored from a backup across a password change (so this phone signs in again). A change pushed
+            // after it (retained at the transition) whose type is now the feed's password: the server refuses it for good.
             let backup = try await world.backUp()
             try await a.store.setFavorite(episodeID: ids[3], favorite: true)
             _ = await a.engine.run([.push])
@@ -657,9 +655,10 @@ import Synchronization
                 UPDATE ntp_outbox SET fact = CAST(replace(CAST(fact AS TEXT), '"favorite.set"', '"\(feedPassword)"') AS BLOB)
                 WHERE type = 'favorite.set' AND receipt IS NOT NULL
                 """)
+            _ = try await world.send(as: a, "POST", "v1/account/password", ["current": "alice-password-1", "new": "alice-password-2"])
             try await world.restore(backup)
             #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
+            try await a.signInAgain(password: "alice-password-2")
             tokens += try Self.tokens(a)
             // Recovery requests answered with what was sent echoed back, then as the server answers.
             let echoed = tokens.joined(separator: " ") + " \(secretURL) {\"password\":\"\(feedPassword)\"}"
@@ -693,7 +692,7 @@ import Synchronization
             let text = logs.map { "\($0.kind) \($0.detail)" }.joined(separator: "\n")
                 + ServerSyncLog.shareText(logs, header: ["alice on 127.0.0.1"], label: { $0 })
             #expect(!tokens.isEmpty)
-            for secret in tokens + [feedPassword, credentialPassword, "alice-password-1", "feeduser:"] {
+            for secret in tokens + [feedPassword, credentialPassword, "alice-password-1", "alice-password-2", "feeduser:"] {
                 #expect(!text.contains(secret), "the log holds \(secret)")
             }
             await copy.close()

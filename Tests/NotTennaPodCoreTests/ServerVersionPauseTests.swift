@@ -15,7 +15,9 @@ import Testing
     final class Server: @unchecked Sendable {
         private let lock = NSLock()
         private var state = (refused: Set<String>(), info: ClosedRange<Int>?(1...1), refusesChanges: false, acceptsPushes: false,
-                             head: "", commit: ContractJSON?.none)
+                             head: "", commit: ContractJSON?.none, version: String?.none)
+        /// The server's own version, as `GET /v1/info` gives it (nil: not given).
+        var version: String? { get { lock.withLock { state.version } } set { lock.withLock { state.version = newValue } } }
         /// Paths refused as a whole request; one ending in "/" refuses every path it begins.
         var refused: Set<String> { get { lock.withLock { state.refused } } set { lock.withLock { state.refused = newValue } } }
         var info: ClosedRange<Int>? { get { lock.withLock { state.info } } set { lock.withLock { state.info = newValue } } }
@@ -33,7 +35,9 @@ import Testing
             switch path {
             case "v1/info":
                 guard let info else { throw ServerExchangeError.unreachable }
-                return ["server_id": "s", "protocol": ["min": .integer(Int64(info.lowerBound)), "max": .integer(Int64(info.upperBound))]]
+                var answer: ContractObject = ["server_id": "s", "protocol": ["min": .integer(Int64(info.lowerBound)), "max": .integer(Int64(info.upperBound))]]
+                if let version { answer["version"] = .string(version) }
+                return .object(answer)
             case "v1/push":
                 let seqs = body?["operations"]?.arrayValue?.compactMap { $0["install_seq"]?.integerValue } ?? []
                 if acceptsPushes { return ["results": []] }
@@ -283,6 +287,88 @@ import Testing
         #expect(count(transport, "v1/pull") == pulls, "automatic work does not send the refused pull")
         #expect(count(transport, "v1/push") >= pushes + 3, "pushes go on")
         await scheduler.close()
+        await fixture.close()
+    }
+
+    /// The engine's clock, moved on by the test.
+    final class Now: @unchecked Sendable {
+        private let lock = NSLock()
+        private var date = Date()
+        var value: Date { lock.withLock { date } }
+        func advance(_ seconds: TimeInterval) { lock.withLock { date = date.addingTimeInterval(seconds) } }
+    }
+
+    private static func engine(_ fixture: ServerLibraryFixture, _ transport: Transport, now: Now, app: String) throws -> ServerSyncEngine {
+        try ServerSyncEngine(store: fixture.store, database: fixture.url, syncDatabase: fixture.directory.appendingPathComponent("sync.sqlite"),
+                             staging: fixture.directory.appendingPathComponent("staging"), transport: transport, vault: fixture.vault,
+                             clock: { now.value }, appVersion: app)
+    }
+
+    /// A pause ends by itself once the server is updated (PROTOCOL §10.2), with nobody tapping Synchronize now: an exchange
+    /// 15 minutes or more after the pause began asks the server's version; the same one leaves it paused with nothing sent,
+    /// another one (its version and protocol range) resumes, and the kept change goes.
+    @Test func aVersionPauseEndsByItselfOnceTheServerIsUpdated() async throws {
+        let fixture = try await ServerLibraryFixture()
+        let server = Server()
+        let transport = Transport { path, body in try server.answer(path, body) }
+        try await fixture.store.setCursorForTesting(try SyncCursor(logID: ContractIdentity.randomUUID(), epoch: 1, seq: 0,
+                                                                   digest: String(repeating: "0", count: 64)))
+        let now = Now()
+        let engine = try Self.engine(fixture, transport, now: now, app: "1.0 (1)")
+        server.head = try #require(try await fixture.store.serverExchangeState().cursor?.encoded)
+        try await fixture.store.appendFactForTesting(type: "favorite.set", targets: [], payload: [:])
+        server.refused = ["v1/push"]
+        server.info = 0...0
+        server.version = "1.0"
+        #expect(await engine.exchange().pause == .versionUnsupported)
+        let pushes = count(transport, "v1/push"), infos = count(transport, "v1/info")
+        #expect(await engine.exchange().pause == .versionUnsupported)
+        #expect(count(transport, "v1/info") == infos, "not asked again at once")
+        now.advance(16 * 60)
+        #expect(await engine.exchange().pause == .versionUnsupported, "the same server: still paused")
+        #expect(count(transport, "v1/info") == infos + 1 && count(transport, "v1/push") == pushes, "asked once, nothing sent")
+        now.advance(16 * 60)
+        server.version = "1.1"
+        server.info = 0...1
+        server.refused = []
+        server.acceptsPushes = true
+        let resumed = await engine.exchange()
+        #expect(resumed.pause == nil && resumed.refusedRequests.isEmpty, "\(resumed)")
+        #expect(count(transport, "v1/push") > pushes, "the kept change went (this server acknowledges nothing, so each push of the exchange sends it)")
+        #expect(try await engine.logEntries().contains { $0.kind == "resumed" && $0.detail == "version_unsupported: the server was updated" })
+        await engine.close()
+        await fixture.close()
+    }
+
+    /// An app update ends the pause at its first exchange (the next launch), without waiting; a launch of the same version
+    /// asks the server once and stays paused.
+    @Test func aVersionPauseEndsByItselfOnceTheAppIsUpdated() async throws {
+        let fixture = try await ServerLibraryFixture()
+        let server = Server()
+        let transport = Transport { path, body in try server.answer(path, body) }
+        try await fixture.store.setCursorForTesting(try SyncCursor(logID: ContractIdentity.randomUUID(), epoch: 1, seq: 0,
+                                                                   digest: String(repeating: "0", count: 64)))
+        let now = Now()
+        server.head = try #require(try await fixture.store.serverExchangeState().cursor?.encoded)
+        try await fixture.store.appendFactForTesting(type: "favorite.set", targets: [], payload: [:])
+        server.refused = ["v1/push"]
+        server.info = 2...2
+        let first = try Self.engine(fixture, transport, now: now, app: "1.0 (1)")
+        #expect(await first.exchange().appNeedsUpdate)
+        await first.close()
+        let pushes = count(transport, "v1/push"), infos = count(transport, "v1/info")
+        let relaunched = try Self.engine(fixture, transport, now: now, app: "1.0 (1)")
+        #expect(await relaunched.exchange().appNeedsUpdate, "the same app: still paused")
+        #expect(count(transport, "v1/push") == pushes && count(transport, "v1/info") == infos + 1)
+        await relaunched.close()
+        server.refused = []
+        server.acceptsPushes = true
+        let updated = try Self.engine(fixture, transport, now: now, app: "1.1 (2)")
+        let report = await updated.exchange()
+        #expect(report.pause == nil && !report.appNeedsUpdate, "\(report)")
+        #expect(count(transport, "v1/push") > pushes, "the kept change went (this server acknowledges nothing, so each push of the exchange sends it)")
+        #expect(try await updated.logEntries().contains { $0.kind == "resumed" && $0.detail == "version_unsupported: this app was updated" })
+        await updated.close()
         await fixture.close()
     }
 

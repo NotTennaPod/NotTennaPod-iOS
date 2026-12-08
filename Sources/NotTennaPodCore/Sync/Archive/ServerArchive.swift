@@ -32,7 +32,9 @@ final class ServerArchive {
             episode_id TEXT NOT NULL, node_id TEXT NOT NULL, kind TEXT NOT NULL, time INTEGER, removal TEXT,
             PRIMARY KEY(episode_id, node_id, kind)) WITHOUT ROWID
         """,
+        // Receipts of an archived fact besides its own (PROTOCOL §6.11: the provisional ones an original replaced, and later ones).
         "CREATE TABLE IF NOT EXISTS superseded_receipts (op_id TEXT NOT NULL, receipt BLOB NOT NULL, replaced_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS superseded_receipts_by_op ON superseded_receipts(op_id)",
         // Verified commits, kept until the live cursor has passed them (PROTOCOL §6.6: applied from the archive after a crash).
         """
         CREATE TABLE IF NOT EXISTS pending_commits (
@@ -63,6 +65,69 @@ final class ServerArchive {
                 try database.execute("UPDATE queue_safeguards SET safeguard_id = json_extract(CAST(record AS TEXT), '$.id') WHERE json_valid(CAST(record AS TEXT))")
             }
             try database.execute("CREATE INDEX IF NOT EXISTS queue_safeguards_by_id ON queue_safeguards(safeguard_id)")
+            // An archive in which a later receipt replaced an earlier one kept the earlier in `superseded_receipts`: each
+            // fact's earliest receipt is its own again, once.
+            if try database.scalar("PRAGMA user_version") < 1 {
+                try restoreEarliestReceipts(now: Int64((Date().timeIntervalSince1970 * 1_000).rounded(.down)))
+                try database.execute("PRAGMA user_version = 1")
+            }
+        }
+    }
+
+    /// Archives each kept receipt again over its fact's own: the earliest stands (`insert(entries:)`). Each fact touched
+    /// then holds what an archive receiving its receipts now would: every other receipt kept once, its history entries
+    /// those of the receipt that stands, and its dependency edges when any receipt admitted it. A recovery that already
+    /// answered for a fact whose receipt became the earlier one sends that one again.
+    private func restoreEarliestReceipts(now: Int64) throws {
+        var touched: [String: [UInt8]?] = [:]
+        for row in try database.rows("SELECT op_id, receipt FROM superseded_receipts ORDER BY rowid") {
+            guard let op = row[0].text else { continue }
+            if touched[op] == nil { touched[op] = .some(try storedReceipt(op)) }
+            guard let data = row[1].data, let fact = try? fact(opID: op),
+                  let receipt = try? ContractJSON.decode(try Self.decompress(data)),
+                  let entry = try? ServerAcceptedEntry(["fact": fact, "receipt": receipt]) else { continue }
+            try insert(entries: [entry], now: now)
+        }
+        var replaced: Set<String> = []
+        for (op, before) in touched {
+            guard let fact = try? fact(opID: op), let stored = try storedReceipt(op),
+                  let entry = try? ServerAcceptedEntry(["fact": fact, "receipt": try ContractJSON.decode(stored)]) else { continue }
+            var kept: [[UInt8]] = []
+            for row in try database.rows("SELECT rowid, receipt FROM superseded_receipts WHERE op_id = ? ORDER BY rowid", [.text(op)]) {
+                guard let id = row[0].integer, let data = row[1].data else { continue }
+                let receipt = try Self.decompress(data)
+                if receipt == stored || kept.contains(receipt) {
+                    try database.execute("DELETE FROM superseded_receipts WHERE rowid = ?", [.integer(id)])
+                } else {
+                    kept.append(receipt)
+                }
+            }
+            try removeHistory(entry)
+            try indexHistory(entry)
+            let admitted = entry.isCausalNode || kept.contains {
+                (try? ServerAcceptedEntry(["fact": fact, "receipt": try ContractJSON.decode($0)]))?.isCausalNode == true
+            }
+            if admitted { try addEdges(entry) }
+            if before != stored { replaced.insert(op) }
+        }
+        try uploadAgain(replaced)
+    }
+
+    /// A fact's archived receipt, as stored.
+    private func storedReceipt(_ op: String) throws -> [UInt8]? {
+        try database.rows("SELECT receipt FROM archive_entries WHERE op_id = ?", [.text(op)]).first?[0].data.map(Self.decompress)
+    }
+
+    /// The facts whose archived receipt became an earlier one: an answer a recovery recorded for the later receipt (the
+    /// server held it, took it or knew it) no longer stands for the original, which the recovery uploads.
+    private func uploadAgain(_ ops: Set<String>) throws {
+        guard !ops.isEmpty else { return }
+        for row in try database.rows("SELECT key, value FROM recovery_progress WHERE key LIKE '%/fact/%'") {
+            guard let key = row[0].text, let data = row[1].data, let slash = key.range(of: "/fact/", options: .backwards),
+                  ops.contains(String(key[slash.upperBound...])),
+                  let value = try? JSONDecoder().decode(RecoveryProgress.self, from: data), value.isRecovered else { continue }
+            try database.execute("UPDATE recovery_progress SET value = ? WHERE key = ?",
+                                 [.blob(try JSONEncoder().encode(RecoveryProgress(status: "need"))), .text(key)])
         }
     }
 
@@ -160,18 +225,34 @@ final class ServerArchive {
         }
     }
 
+    /// Whether receipt position `a` `(epoch, seq, index)` comes before `b`.
+    static func precedes(_ a: (Int64, Int64, Int64), _ b: (Int64, Int64, Int64)) -> Bool { a < b }
+
     private func insert(entries: [ServerAcceptedEntry], now: Int64) throws {
         for entry in entries {
             let receipt = try entry.receipt.canonicalBytes()
-            if let existing = try database.rows("SELECT receipt, content_hash FROM archive_entries WHERE op_id = ?", [.text(entry.opID)]).first {
-                guard let stored = existing[0].data, try Self.decompress(stored) != receipt else { continue }
-                // A recovered original replaces a provisional receipt (PROTOCOL §6.11); the replaced one is kept.
-                try database.execute("INSERT INTO superseded_receipts(op_id, receipt, replaced_at) VALUES (?, ?, ?)",
-                                     [.text(entry.opID), .blob(stored), .integer(now)])
-                try database.execute("UPDATE archive_entries SET epoch = ?, seq = ?, idx = ?, outcome = ?, reason = ?, normalized_time = ?, receipt = ? WHERE op_id = ?",
-                                     [.integer(entry.epoch), .integer(entry.seq), .integer(entry.index), .text(entry.outcome),
-                                      entry.reason.map(LibrarySQLValue.text) ?? .null, .integer(entry.normalizedTime),
-                                      .blob(try Self.compress(receipt)), .text(entry.opID)])
+            if let existing = try database.rows("SELECT receipt, epoch, seq, idx FROM archive_entries WHERE op_id = ?",
+                                                [.text(entry.opID)]).first {
+                guard let stored = existing[0].data, let epoch = existing[1].integer, let seq = existing[2].integer,
+                      try Self.decompress(stored) != receipt else { continue }
+                // A fact's receipt is its earliest (PROTOCOL §6.11): a recovered original replaces a provisional receipt,
+                // and a later receipt (a provisional one a snapshot or a commit carries beside the original) is only kept.
+                // The other is kept in `superseded_receipts`, so no receipt this library held is lost.
+                if Self.precedes((entry.epoch, entry.seq, entry.index), (epoch, seq, existing[3].integer ?? 0)) {
+                    try keepSuperseded(entry.opID, try Self.decompress(stored), now: now)
+                    try dropSuperseded(entry.opID, receipt)
+                    try database.execute("UPDATE archive_entries SET epoch = ?, seq = ?, idx = ?, outcome = ?, reason = ?, normalized_time = ?, receipt = ? WHERE op_id = ?",
+                                         [.integer(entry.epoch), .integer(entry.seq), .integer(entry.index), .text(entry.outcome),
+                                          entry.reason.map(LibrarySQLValue.text) ?? .null, .integer(entry.normalizedTime),
+                                          .blob(try Self.compress(receipt)), .text(entry.opID)])
+                    // The history entries follow the receipt that stands: its time, and none for a rejected original.
+                    try removeHistory(entry)
+                    try indexHistory(entry)
+                } else {
+                    try keepSuperseded(entry.opID, receipt, now: now)
+                }
+                // A fact any receipt admitted is a causal node (PROTOCOL §6.11), with its dependency edges.
+                if entry.isCausalNode { try addEdges(entry) }
                 continue
             }
             let fact = try entry.fact.canonicalBytes()
@@ -183,13 +264,37 @@ final class ServerArchive {
                                   .integer(entry.index), .text(entry.outcome), entry.reason.map(LibrarySQLValue.text) ?? .null,
                                   .text(entry.type), entry.authorID.map(LibrarySQLValue.text) ?? .null, .integer(entry.normalizedTime),
                                   .blob(try Self.compress(fact)), .blob(try Self.compress(receipt))])
-            if entry.isCausalNode {
-                for dependency in entry.dependencies {
-                    try database.execute("INSERT OR IGNORE INTO archive_edges(node_id, dependency_id) VALUES (?, ?)",
-                                         [.text(entry.opID), .text(dependency)])
-                }
-            }
+            if entry.isCausalNode { try addEdges(entry) }
             try indexHistory(entry)
+        }
+    }
+
+    private func addEdges(_ entry: ServerAcceptedEntry) throws {
+        for dependency in entry.dependencies {
+            try database.execute("INSERT OR IGNORE INTO archive_edges(node_id, dependency_id) VALUES (?, ?)",
+                                 [.text(entry.opID), .text(dependency)])
+        }
+    }
+
+    /// The receipts of a fact kept beside its archived one, as received.
+    func supersededReceipts(opID: String) throws -> [[UInt8]] {
+        try database.rows("SELECT receipt FROM superseded_receipts WHERE op_id = ? ORDER BY rowid", [.text(opID)]).compactMap {
+            try $0[0].data.map(Self.decompress)
+        }
+    }
+
+    /// Keeps a receipt beside the fact's archived one, once.
+    private func keepSuperseded(_ opID: String, _ receipt: [UInt8], now: Int64) throws {
+        guard try !supersededReceipts(opID: opID).contains(receipt) else { return }
+        try database.execute("INSERT INTO superseded_receipts(op_id, receipt, replaced_at) VALUES (?, ?, ?)",
+                             [.text(opID), .blob(try Self.compress(receipt)), .integer(now)])
+    }
+
+    /// Forgets a kept receipt that is now the fact's archived one.
+    private func dropSuperseded(_ opID: String, _ receipt: [UInt8]) throws {
+        for row in try database.rows("SELECT rowid, receipt FROM superseded_receipts WHERE op_id = ?", [.text(opID)]) {
+            guard let id = row[0].integer, let data = row[1].data, try Self.decompress(data) == receipt else { continue }
+            try database.execute("DELETE FROM superseded_receipts WHERE rowid = ?", [.integer(id)])
         }
     }
 
@@ -216,27 +321,42 @@ final class ServerArchive {
     /// checkpoints and ends; history marks of ends, finalizations and leaves; removals, restores and clears.
     private func indexHistory(_ entry: ServerAcceptedEntry) throws {
         guard entry.outcome == "applied" || entry.outcome == "superseded" else { return }
+        for item in Self.historyKeys(entry) {
+            try addHistory(item.episode, entry.opID, item.kind, time: entry.normalizedTime, removal: item.removal)
+        }
+    }
+
+    /// Removes the history entries and cuts an accepted fact made under another receipt.
+    private func removeHistory(_ entry: ServerAcceptedEntry) throws {
+        for item in Self.historyKeys(entry) {
+            try database.execute("DELETE FROM archive_history WHERE episode_id = ? AND node_id = ? AND kind = ?",
+                                 [.text(item.episode), .text(entry.opID), .text(item.kind)])
+        }
+    }
+
+    /// The history entries and cuts a fact makes when admitted: `(episode, kind, removal)`.
+    private static func historyKeys(_ entry: ServerAcceptedEntry) -> [(episode: String, kind: String, removal: String?)] {
         let payload = entry.payload
         let episode = payload["episode"]?["episode_id"]?.stringValue
-        let time = entry.normalizedTime
         switch entry.type {
         case "session.start", "session.checkpoint":
-            if let episode, payload["activity"]?.boolValue == true { try addHistory(episode, entry.opID, "activity", time: time) }
+            if let episode, payload["activity"]?.boolValue == true { return [(episode, "activity", nil)] }
         case "session.end":
-            guard let episode else { return }
-            if payload["activity"]?.boolValue == true { try addHistory(episode, entry.opID, "activity", time: time) }
-            if payload["history"]?.boolValue == true { try addHistory(episode, entry.opID, "mark", time: time) }
+            guard let episode else { return [] }
+            return (payload["activity"]?.boolValue == true ? [(episode, "activity", nil)] : [])
+                + (payload["history"]?.boolValue == true ? [(episode, "mark", nil)] : [])
         case "session.finalize", "episode.leave":
-            if let episode, payload["history"]?.boolValue == true { try addHistory(episode, entry.opID, "mark", time: time) }
+            if let episode, payload["history"]?.boolValue == true { return [(episode, "mark", nil)] }
         case "history.remove":
-            if let episode { try addHistory(episode, entry.opID, "remove", time: time) }
+            if let episode { return [(episode, "remove", nil)] }
         case "history.restore":
-            if let episode { try addHistory(episode, entry.opID, "restore", time: time, removal: payload["removal"]?.stringValue) }
+            if let episode { return [(episode, "restore", payload["removal"]?.stringValue)] }
         case "history.clear":
-            try addHistory("*", entry.opID, "clear", time: time)
+            return [("*", "clear", nil)]
         default:
             break
         }
+        return []
     }
 
     private func addHistory(_ episode: String, _ node: String, _ kind: String, time: Int64, removal: String? = nil) throws {

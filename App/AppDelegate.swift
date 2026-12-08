@@ -400,16 +400,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             self.notificationPreferences = notificationPreferences
             synchronizationDelivery = SynchronizationDelivery(store: store, publisher: NativeSynchronizationNotifications(),
                 text: .init(errorTitle: Appearance.text("gpodnetsync_error_title"), errorPrefix: Appearance.text("gpodnetsync_error_descr")),
-                foreground: { message in
-                    for scene in UIApplication.shared.connectedScenes where scene.activationState == .foregroundActive {
-                        guard let windowScene = scene as? UIWindowScene else { continue }
-                        for window in windowScene.windows where window.isKeyWindow {
-                            if let controller = window.rootViewController as? LibraryViewController,
-                               controller.showSnackbar(message) { return true }
-                        }
-                    }
-                    return false
-                }, notificationsEnabled: { [weak notificationPreferences] account in
+                foreground: { message in Self.showSynchronizationMessage(message) }, notificationsEnabled: { [weak notificationPreferences] account in
                     notificationPreferences?.value.synchronizationFailedEnabled(account: account) ?? true
                 }, episodesChanged: { _ in
                     for scene in UIApplication.shared.connectedScenes {

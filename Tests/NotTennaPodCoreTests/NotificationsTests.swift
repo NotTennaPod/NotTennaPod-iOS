@@ -132,6 +132,18 @@ struct NotificationsTests {
         #expect(empty.downloadFailed && empty.synchronizationFailed)
     }
 
+    /// "Synchronization failed" belongs to the gpodder.net or Nextcloud account, otherwise to the server library that syncs.
+    @Test func synchronizationAccountIsTheProviderOrTheServerLibrary() {
+        let provider = UUID(), library = ContractIdentity.randomUUID()
+        #expect(NotificationPreferences.synchronizationAccount(provider: provider, serverLibrary: nil) == provider)
+        #expect(NotificationPreferences.synchronizationAccount(provider: nil, serverLibrary: library) == UUID(uuidString: library))
+        #expect(NotificationPreferences.synchronizationAccount(provider: nil, serverLibrary: nil) == nil, "no provider: the row is disabled")
+        var value = NotificationPreferences()
+        value.synchronizationFailed = false; value.synchronizationAccount = UUID(uuidString: library)
+        let account = NotificationPreferences.synchronizationAccount(provider: nil, serverLibrary: library)
+        #expect(value.backupFailureDelivery(authorized: true, account: account) == .nothing, "switched off for the server library")
+    }
+
     /// Backup failures in the background: "Synchronization failed" Off drops the notification;
     /// without permission the text still waits for the next activation, whatever the switch (Android's Toast).
     @Test func backupFailureFollowsSynchronizationSwitch() {

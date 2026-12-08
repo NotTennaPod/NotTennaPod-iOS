@@ -459,6 +459,138 @@ extension ServerSyncEngineUnitTests {
     }
 }
 
+// MARK: - The push window and answers in time
+
+extension ServerSyncEngineUnitTests {
+    /// What a scripted server was sent: each push's canonical size, its operations, whether it was answered, and in which
+    /// exchange.
+    final class Pushes: @unchecked Sendable {
+        struct Push { var sent: Int; var operations: Int; var answered: Bool; var exchange: Int }
+        private let lock = NSLock()
+        private var list: [Push] = []
+        private var current = 0
+        func nextExchange() { lock.withLock { current += 1 } }
+        func add(_ sent: Int, _ operations: Int, answered: Bool) {
+            lock.withLock { list.append(Push(sent: sent, operations: operations, answered: answered, exchange: current)) }
+        }
+        func of(_ exchange: Int) -> [Push] { lock.withLock { list.filter { $0.exchange == exchange } } }
+    }
+
+    /// A library at seq 0 whose server takes every slot it is sent (`op_id_conflict`: nothing to retire later; a framed
+    /// fact's parts are stored until its last) unless `stall` throws for a push, given its canonical size; pulls find
+    /// nothing new.
+    static func pushEngine(_ fixture: ServerLibraryFixture, _ pushes: Pushes,
+                           stall: @escaping @Sendable (Int) async throws -> Void) async throws -> ServerSyncEngine {
+        let head = TokenBox("")
+        let engine = try await Self.engine(fixture, Transport { path, body in
+            switch path {
+            case "v1/pull": return ["head": .string(head.value), "has_more": false, "items": [], "install_watermark": 0]
+            case "v1/push":
+                let operations = body?["operations"]?.arrayValue ?? []
+                let sent = (try? body?.canonicalData().count) ?? 0
+                do { try await stall(sent) } catch { pushes.add(sent, operations.count, answered: false); throw error }
+                pushes.add(sent, operations.count, answered: true)
+                return ["results": .array(operations.map { operation -> ContractJSON in
+                    let seq = operation["install_seq"] ?? 0
+                    if let part = operation["part"], let index = part["part_index"]?.integerValue, let count = part["part_count"]?.integerValue,
+                       index < count - 1 {
+                        return ["install_seq": seq, "status": "part_stored", "parts_present": .array((0...index).map { .integer($0) })]
+                    }
+                    return ["install_seq": seq, "status": "op_id_conflict"]
+                })]
+            default: return [:]
+            }
+        })
+        head.value = try await fixture.store.serverExchangeState().cursor?.encoded ?? ""
+        return engine
+    }
+
+    /// `server_busy` at once is a server busy with other work: the next exchange's pushes grow as large as before. One
+    /// that came after the server worked on the push for a while halves the size, as no answer in time does: past half
+    /// of what stalled, a push grows by an eighth at a time.
+    @Test func aBusyServerMakesPushesSmallerOnlyWhenItWorkedOnThePush() async throws {
+        let fixture = try await ServerLibraryFixture()
+        let pushes = Pushes(), mode = TokenBox("at once")
+        let busy = ServerExchangeError.server(status: 503, code: "server_busy", retryAfter: 1)
+        let engine = try await Self.pushEngine(fixture, pushes) { sent in
+            guard sent > 100_000 else { return }
+            switch mode.value {
+            case "at once": throw busy
+            case "after working": try await Task.sleep(for: .milliseconds(5_500)); throw busy
+            default: return
+            }
+        }
+        for _ in 0..<400 { _ = try await Self.appendFact(fixture.store, bytes: 700) }
+        _ = await engine.exchange()
+        let first = try #require(pushes.of(0).last)
+        #expect(!first.answered && first.sent > 100_000, "\(pushes.of(0).map(\.sent))")
+        pushes.nextExchange(); mode.value = "after working"
+        let report = await engine.exchange()
+        #expect(report.serverBusy && report.retryAfter == 1, "\(report)")
+        let second = try #require(pushes.of(1).last)
+        #expect(!second.answered)
+        #expect(second.sent * 10 >= first.sent * 9,
+                "an immediate server_busy left the size: \(first.sent) B, then \(pushes.of(1).map(\.sent)) B")
+        pushes.nextExchange(); mode.value = "answered"
+        _ = await engine.exchange()
+        let third = pushes.of(2)
+        #expect(try await fixture.store.serverUnsentChanges() == 0)
+        let half = second.sent / 2
+        for (previous, next) in zip(third, third.dropFirst()) where next.sent > half + 2_048 {
+            #expect(next.sent <= previous.sent + max(4_096, previous.sent / 8) + 2_048,
+                    "after \(second.sent) B met a busy server that worked on it: \(third.map(\.sent))")
+        }
+        #expect(third.allSatisfy { $0.sent <= second.sent - second.sent / 8 + 2_048 }, "never back to that size: \(third.map(\.sent))")
+        await engine.close()
+        await fixture.close()
+    }
+
+    /// A framed part counts its own size: one that got no answer in time halves the window from that size, so the pushes
+    /// after it are not cut to one change each.
+    @Test func aFramedPartThatTimedOutCountsItsSize() async throws {
+        let fixture = try await ServerLibraryFixture()
+        let pushes = Pushes(), calls = TokenBox("")
+        let engine = try await Self.pushEngine(fixture, pushes) { _ in
+            guard calls.value.isEmpty else { return }
+            calls.value = "stalled"
+            throw ServerExchangeError.timedOut
+        }
+        try await fixture.store.setServerBounds(["max_unframed_fact_bytes": 40_000, "max_part_bytes": 40_000])
+        _ = try await Self.appendFact(fixture.store, bytes: 110_000)
+        for _ in 0..<200 { _ = try await Self.appendFact(fixture.store, bytes: 700) }
+        let stalled = await engine.exchange()
+        #expect(stalled.timedOut && pushes.of(0).count == 1 && pushes.of(0)[0].sent > 40_000, "\(pushes.of(0).map(\.sent))")
+        pushes.nextExchange()
+        _ = await engine.exchange()
+        #expect(try await fixture.store.serverUnsentChanges() == 0)
+        let after = pushes.of(1)
+        let parts = after.prefix { $0.operations == 1 && $0.sent > 40_000 }
+        #expect(parts.count == 3, "the framed fact's three parts first: \(after.map(\.sent))")
+        let next = try #require(after.dropFirst(parts.count).first)
+        #expect(next.sent >= ServerSyncEngine.pushProbeBytes, "the changes after it go at least the probe's size at a time: \(after.map(\.sent))")
+        await engine.close()
+        await fixture.close()
+    }
+
+    /// A proxy in front of the server that gave up waiting for it (a 504 with its own page, or none) is "no answer in
+    /// time", not a missing server; a 504 the server answered with a protocol error is that error.
+    @Test func aGatewayTimeoutIsNoAnswerInTime() async throws {
+        final class Answer: SynchronizationHTTPTransport, @unchecked Sendable {
+            let status: Int, body: String
+            init(_ status: Int, _ body: String) { self.status = status; self.body = body }
+            func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse { .init(status: status, body: Data(body.utf8)) }
+        }
+        func failure(_ status: Int, _ body: String) async -> ServerExchangeError? {
+            let transport = HTTPServerExchangeTransport(base: URL(string: "http://127.0.0.1:1")!, transport: Answer(status, body), token: { "t" })
+            do { _ = try await transport.send("POST", "v1/push", body: [:]); return nil } catch { return error as? ServerExchangeError }
+        }
+        #expect(await failure(504, "") == .timedOut)
+        #expect(await failure(504, "<html><body><h1>504 Gateway Time-out</h1></body></html>") == .timedOut)
+        #expect(await failure(504, #"{"error":"server_busy","message":"busy","retry_after":5}"#) == .server(status: 504, code: "server_busy", retryAfter: 5))
+        #expect(await failure(502, "<html></html>") == .notAServer, "another proxy failure is not taken for a slow server")
+    }
+}
+
 extension FeedLibraryStore {
     /// Tests: the advertised bounds (`GET /v1/info`) as the pusher reads them.
     func setServerBounds(_ bounds: ContractJSON?) throws {

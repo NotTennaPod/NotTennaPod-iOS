@@ -32,7 +32,8 @@ struct NotificationsViewTests {
         let controller: LibraryViewController
     }
 
-    private func withController(_ body: @MainActor (Fixture, ViewTestWindowHost) async throws -> Void) async throws {
+    private func withController(serverAccounts: ((URL) throws -> ServerAccounts)? = nil,
+                                _ body: @MainActor (Fixture, ViewTestWindowHost) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("NotificationsView-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -41,7 +42,8 @@ struct NotificationsViewTests {
         let file = root.appendingPathComponent("notification-preferences.json")
         let preferences = try NotificationPreferenceStore(file: file)
         let controller = LibraryViewController(library: store, startupError: nil, downloads: nil, playback: nil,
-            timeDisplayPreferences: nil, navigationPreferences: navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
+            timeDisplayPreferences: nil, navigationPreferences: navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil,
+            serverAccounts: try serverAccounts?(root) ?? (UIApplication.shared.delegate as? AppDelegate)?.serverAccounts)
         controller.notificationPreferences = preferences
         do {
             try await withViewTestWindow { host, _ in
@@ -171,6 +173,38 @@ struct NotificationsViewTests {
                 let again = NotificationSettingsView(preferences: preferences, synchronizationAccount: other, width: host.view.bounds.width)
                 #expect(find("pref_gpodnet_notifications", again, as: UIControl.self)?.accessibilityValue == expected)
             }
+        }
+    }
+
+    /// In server mode the open server library is the sync provider the row belongs to (Android enables it while a provider
+    /// is connected): it can be switched, and the choice is saved for that library.
+    @Test func syncRowWorksWithAServerLibraryOpen() async throws {
+        let id = ContractIdentity.randomUUID()
+        var made: ServerAccounts?
+        let accounts: (URL) throws -> ServerAccounts = { root in
+            var registry = LibraryRegistry()
+            registry.libraries = [.init(id: id, serverURL: "https://sync.example.test", serverID: "s1", accountID: ContractIdentity.randomUUID(),
+                                        username: "alice", state: .active, createdAt: 0)]
+            registry.active = .server(id)
+            try LibraryRegistryFile(root: root).write(registry)
+            let server = ServerAccounts(.init(root: root, openLibrary: { .server(id) }, requestSwitch: { _, _, _ in }, secrets: MemoryServerSecrets(),
+                makeClient: { ServerClient(address: $0, transport: ServerSynchronizationSettingsViewTests.StubServer()) },
+                device: ServerDevice(name: "NotTennaPod on iPhone", appVersion: "view-test")))
+            made = server
+            return server
+        }
+        try await withController(serverAccounts: accounts) { fixture, _ in
+            await made?.refresh()
+            #expect(made?.syncingLibraryID == id)
+            _ = try openNotifications(fixture.controller)
+            try checkScreen(fixture.controller, syncEnabled: true, on: [true, true], rtl: false, "server library open")
+            let current = try #require(all(fixture.controller.view, NotificationSettingsView.self).first)
+            try #require(find("pref_gpodnet_notifications", current, as: UIControl.self)).sendActions(for: .touchUpInside)
+            try checkScreen(fixture.controller, syncEnabled: true, on: [true, false], rtl: false, "after toggle")
+            let library = try #require(UUID(uuidString: id))
+            #expect(!fixture.preferences.value.synchronizationFailedEnabled(account: library), "saved for the server library")
+            #expect(NotificationPreferences.synchronizationAccount(provider: nil, serverLibrary: id) == library,
+                    "the notice of a stop only the person can end reads the same switch")
         }
     }
 

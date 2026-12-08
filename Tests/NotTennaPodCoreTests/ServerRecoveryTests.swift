@@ -3,8 +3,8 @@ import Testing
 @testable import NotTennaPodCore
 
 /// Recovery after a server restore against the pinned server, restored with its own `backup`, `keys` and `restore`
-/// commands while stopped (PROTOCOL §6.11; scenarios 20, 30, 32 and 42 PROTOCOL §16): every device
-/// signs in again, takes a successor installation with its own nonce, tells the server what it holds, uploads what the
+/// commands while stopped (PROTOCOL §6.11; scenarios 20, 30, 32 and 42 PROTOCOL §16): every device keeps its sign-in
+/// when no access removal was lost (PROTOCOL §11.3), takes a successor installation with its own nonce, tells the server what it holds, uploads what the
 /// restored server lacks with the original receipts, catches up, pushes its renumbered outbox and finishes, saying
 /// truthfully whether everything was restored. Every step resumes after a crash and after a second restore.
 @Suite(.serialized) struct ServerRecoveryTests {
@@ -16,8 +16,15 @@ import Testing
         return try #require(try await phone.store.localEpisodeForTesting(wire: wire))
     }
 
-    /// After a restore the token is gone: the first exchange asks to sign in again, the next one recovers.
+    /// After a restore that lost no access removal the phone keeps its token (PROTOCOL §11.3): its first exchange meets the
+    /// new epoch and recovers, asking nobody to sign in.
     static func recover(_ phone: DevicePhone, sourceLocation: SourceLocation = #_sourceLocation) async throws -> ServerExchangeReport {
+        await phone.exchange(sourceLocation: sourceLocation)
+    }
+
+    /// A phone whose token the restored server does not hold (one issued after the backup: a device signed in later, a
+    /// successor an earlier recovery took) asks to sign in again at its first exchange; the next one recovers.
+    static func recoverSigningIn(_ phone: DevicePhone, sourceLocation: SourceLocation = #_sourceLocation) async throws -> ServerExchangeReport {
         let first = await phone.engine.exchange()
         #expect(first.pause == .signIn, "\(phone.name): \(String(describing: first.pause)) \(first.error ?? "")", sourceLocation: sourceLocation)
         try await phone.signInAgain()
@@ -89,6 +96,84 @@ import Testing
         }
     }
 
+    // MARK: - Signing in again (PROTOCOL §11.3): only what an access removal since the backup took away
+
+    /// The changes of a restore test: A's favourite and B's played mark pushed after the backup, and one of A's
+    /// unsent when the server is restored. After recovery every device converges and shows all three.
+    static func changesAfterTheBackup(_ world: ExchangeWorld) async throws -> (a: DevicePhone, b: DevicePhone, wires: [String], backup: URL) {
+        let (a, ids) = try await Copies.subscribed(world)
+        let b = try await world.device("B")
+        let backup = try await world.backUp()
+        try await a.store.setFavorite(episodeID: ids[0], favorite: true)
+        await a.exchange()
+        await b.exchange()
+        try await b.store.markEpisodePlayed(episodeID: try await Self.same(ids[1], from: a, on: b), played: true)
+        await b.exchange()
+        var wires: [String] = []
+        for id in ids.prefix(3) { wires.append(try #require(try await a.store.wireEpisodeForTesting(id))) }
+        return (a, b, wires, backup)
+    }
+
+    static func showsEveryChange(_ phones: [DevicePhone], _ wires: [String], sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        for phone in phones {
+            let view = try await phone.view()
+            #expect(view.episodes[wires[0]]?.favorite == true, "\(phone.name): A's favourite, pushed after the backup", sourceLocation: sourceLocation)
+            #expect(view.episodes[wires[1]]?.playState == .played, "\(phone.name): B's played mark", sourceLocation: sourceLocation)
+            #expect(view.episodes[wires[2]]?.favorite == true, "\(phone.name): A's change unsent at the restore", sourceLocation: sourceLocation)
+            let recovery = try await Self.recovery(phone)
+            #expect(recovery?.finished == true && recovery?.complete == true, "\(phone.name): \(String(describing: recovery))",
+                    sourceLocation: sourceLocation)
+        }
+    }
+
+    /// B signed A out after the backup (Settings on another device revoked it): after the restore A is signed out again
+    /// and asks to sign in, while B keeps its sign-in and recovers by itself. Nothing either made is lost.
+    @Test func aRestoreAcrossARevokedDeviceSignsOutOnlyThatDevice() async throws {
+        try await ExchangeWorld.run { world in
+            let (a, b, wires, backup) = try await Self.changesAfterTheBackup(world)
+            let revoked = try await a.installID()
+            _ = try await world.send(as: b, "POST", "v1/installations/\(revoked)/revoke", .object([:]))
+            try await a.store.setFavorite(episodeID: try #require(try await a.store.localEpisodeForTesting(wire: wires[2])), favorite: true)
+            #expect(await a.engine.exchange().pause == .signIn, "revoked before the restore")
+            try await world.restore(backup)
+            _ = try await Self.recover(b)
+            _ = try await Self.recoverSigningIn(a)
+            try await world.converge([a, b], "revoked")
+            try await Self.showsEveryChange([a, b], wires)
+        }
+    }
+
+    /// A's password was changed after the backup: the restore signs out every device of the account (the change may have
+    /// been made to lock one out), and each signs in again with the new password, which the restore kept. Nothing is lost.
+    @Test func aRestoreAcrossAPasswordChangeAsksEveryDeviceToSignInAgain() async throws {
+        try await ExchangeWorld.run { world in
+            let (a, b, wires, backup) = try await Self.changesAfterTheBackup(world)
+            try await a.store.setFavorite(episodeID: try #require(try await a.store.localEpisodeForTesting(wire: wires[2])), favorite: true)
+            _ = try await world.send(as: a, "POST", "v1/account/password", ["current": "alice-password-1", "new": "alice-password-2"])
+            try await world.restore(backup)
+            for phone in [b, a] {
+                #expect(await phone.engine.exchange().pause == .signIn, "\(phone.name) asks to sign in again")
+                try await phone.signInAgain(password: "alice-password-2")
+                await phone.exchange()
+            }
+            try await world.converge([a, b], "password", password: "alice-password-2")
+            try await Self.showsEveryChange([a, b], wires)
+        }
+    }
+
+    /// A backup restored onto a new data folder (a new machine) has no record of what was signed out since: every device
+    /// asks to sign in again, and then recovers everything.
+    @Test func aRestoreOntoANewDataFolderAsksEveryDeviceToSignInAgain() async throws {
+        try await ExchangeWorld.run { world in
+            let (a, b, wires, backup) = try await Self.changesAfterTheBackup(world)
+            try await a.store.setFavorite(episodeID: try #require(try await a.store.localEpisodeForTesting(wire: wires[2])), favorite: true)
+            try await world.restoreOntoANewFolder(backup)
+            for phone in [a, b] { _ = try await Self.recoverSigningIn(phone) }
+            try await world.converge([a, b], "new folder")
+            try await Self.showsEveryChange([a, b], wires)
+        }
+    }
+
     /// A prefix recovery (PROTOCOL §6.11): the backup still has this device's history up to its cursor, so only what it pushed
     /// after (retained, receipted entries) is inventoried and uploaded; the cursor is re-issued and the device catches
     /// up by pulls.
@@ -101,9 +186,6 @@ import Testing
             _ = await a.engine.run([.push])
             #expect(try a.rows("SELECT count(*) FROM ntp_outbox WHERE receipt IS NOT NULL") == [["1"]], "acknowledged, not pulled")
             try await world.restore(backup)
-            let first = await a.engine.exchange()
-            #expect(first.pause == .signIn)
-            try await a.signInAgain()
             await a.exchange()
             let recovery = try #require(try await Self.recovery(a))
             #expect(recovery.prefix == true && recovery.finished && recovery.complete == true)
@@ -131,8 +213,6 @@ import Testing
             try archive.close()
             #expect(receipt?["outcome"]?.stringValue == "rejected", "the server refused it: \(String(describing: receipt))")
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             await a.engine.setCrashPoint(PushPull.crashOnce(at: "recovery.part"))
             #expect(await a.engine.exchange().error == "InjectedCrash()", "a crash between two parts")
             try await a.relaunch()
@@ -160,8 +240,6 @@ import Testing
             await b.exchange()
             try await a.store.markEpisodePlayed(episodeID: ids[3], played: true)
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
             let crashed = await a.engine.exchange()
             #expect(crashed.error == "InjectedCrash()", "\(point): \(crashed.error ?? "no crash") \(String(describing: crashed.pause))")
@@ -187,8 +265,6 @@ import Testing
             try await a.store.setFavorite(episodeID: ids[0], favorite: true)
             await a.exchange()
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             await a.engine.setCrashPoint(PushPull.crashOnce(at: "recovery.uploaded"))
             #expect(await a.engine.exchange().error == "InjectedCrash()")
             let interrupted = try #require(try await Self.recovery(a))
@@ -196,7 +272,8 @@ import Testing
             try await a.relaunch()
             try await a.store.markEpisodePlayed(episodeID: ids[1], played: true)
             try await world.restore(backup)
-            _ = try await Self.recover(a)
+            // The successor the first recovery took is newer than the backup.
+            _ = try await Self.recoverSigningIn(a)
             let recovery = try #require(try await Self.recovery(a))
             #expect(recovery.finished && recovery.complete == true && recovery.epoch != interrupted.epoch)
             #expect(try await a.log().contains { $0.detail.hasPrefix("the server was restored again") })
@@ -220,7 +297,8 @@ import Testing
             try await a.store.markEpisodePlayed(episodeID: ids[1], played: true)
             await a.exchange()
             try await world.restore(backup)
-            _ = try await Self.recover(a)
+            // The successor the first recovery took is newer than the backup.
+            _ = try await Self.recoverSigningIn(a)
             let second = try #require(try await Self.recovery(a))
             #expect(second.recoveryID != first.recoveryID && second.finished && second.complete == true)
             try await world.converge([a], "two restores")
@@ -258,7 +336,8 @@ import Testing
                 await a.exchange()
                 try await world.restore(backup)
                 _ = try await Self.recover(a)
-                _ = try await Self.recover(b)
+                // B signed in after the backup was made.
+                _ = try await Self.recoverSigningIn(b)
                 for phone in [a, b] {
                     let recovery = try await Self.recovery(phone)
                     #expect(recovery?.finished == true && recovery?.complete == true, "\(phone.name): recovered completely")

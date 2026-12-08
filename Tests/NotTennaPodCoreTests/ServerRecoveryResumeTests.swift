@@ -54,8 +54,6 @@ import Testing
             await b.exchange()
             await a.close()
             try await world.restore(backup)
-            #expect(await b.engine.exchange().pause == .signIn)
-            try await b.signInAgain()
             let log = InventoryLog(limit: 6 << 10)
             b.transport.handler = log.handler()
             let report = await b.exchange()
@@ -70,6 +68,69 @@ import Testing
             #expect(keys.count > 60)
             let recovery = try await Recovery.recovery(b)
             #expect(recovery?.finished == true && recovery?.complete == true)
+        }
+    }
+
+    /// The recovery upload requests B sent: their sizes, whether they carried secrets, and those refused (413) above `limit`.
+    final class UploadLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sent: [(size: Int, secrets: Int)] = []
+        private var refusedSizes: [Int] = []
+        let limit: Int
+        init(limit: Int) { self.limit = limit }
+        func handler() -> ProxyTransport.Handler {
+            { [self] method, path, body, server in
+                guard path == "v1/sync/recovery/upload", let body else { return try await server.send(method, path, body: body) }
+                let size = try body.canonicalData().count
+                lock.withLock { sent.append((size, body["secrets"]?.arrayValue?.count ?? 0)) }
+                if size > limit {
+                    lock.withLock { refusedSizes.append(size) }
+                    throw ServerExchangeError.server(status: 413, code: "payload_too_large", retryAfter: nil)
+                }
+                return try await server.send(method, path, body: body)
+            }
+        }
+        var requests: [(size: Int, secrets: Int)] { lock.withLock { sent } }
+        var refused: [Int] { lock.withLock { refusedSizes } }
+    }
+
+    /// B's lost changes include a podcast login with a long password, uploaded with its secret beside it (PROTOCOL §6.11).
+    /// With the server's bound at 8 KiB, no upload request is larger, the secret counted (`bounded`); with a proxy refusing
+    /// less than the bound says, a `payload_too_large` is followed at once by smaller requests. Either way the recovery
+    /// finishes in one exchange, complete, and the login and every change are kept.
+    @Test(arguments: [(bounded: true, limit: 8 << 10), (bounded: false, limit: 6 << 10)])
+    func theUploadIsSentInRequestsThatFitTheServerWithItsSecrets(bounded: Bool, limit: Int) async throws {
+        try await ExchangeWorld.run { world in
+            let (a, ids) = try await Copies.subscribed(world)
+            let b = try await world.device("B")
+            let onB = try await ids.asyncMap { try await Recovery.same($0, from: a, on: b) }
+            let backup = try await world.backUp()
+            let feed = try await b.store.feedID(forEpisode: onB[0])
+            let password = String(repeating: "p", count: 3_000)
+            try await FeedAuthentication(store: b.store, vault: b.vault).save(.init(username: "user", password: password), feedID: feed)
+            for round in 0..<8 {
+                for id in onB { try await b.store.setFavorite(episodeID: id, favorite: round % 2 == 0) }
+            }
+            await b.exchange()
+            await a.close()
+            try await world.restore(backup)
+            if bounded { try await b.store.setServerBounds(["max_request_bytes": .integer(Int64(limit))]) }
+            let log = UploadLog(limit: limit)
+            b.transport.handler = log.handler()
+            let report = await b.exchange()
+            #expect(report.error == nil && report.recovery == nil, "finished in one exchange: \(report)")
+            #expect(log.requests.count >= 2, "more than one request: \(log.requests)")
+            #expect(log.requests.contains { $0.secrets > 0 }, "the login went with its secret")
+            if bounded { #expect(log.refused.isEmpty, "every request fits the server's bound with its secrets: \(log.requests)") }
+            else { #expect(!log.refused.isEmpty, "the proxy refused one at first") }
+            let recovery = try #require(try await Recovery.recovery(b))
+            #expect(recovery.finished && recovery.complete == true, "\(recovery)")
+            try await world.converge([b], "uploads")
+            let fresh = try await world.attach("fresh-login")
+            let rows = try fresh.rows("SELECT count(*) FROM feeds")
+            #expect(rows == [["1"]])
+            await fresh.close()
+            #expect(try await FeedAuthentication(store: b.store, vault: b.vault).credentials(feedID: feed)?.password == password, "the login is kept")
         }
     }
 

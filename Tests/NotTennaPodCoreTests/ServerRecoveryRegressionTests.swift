@@ -44,8 +44,6 @@ import Testing
             let before = try await Self.download(a, episode)
             await a.exchange()
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             var deleted: [Int64] = []
             if let point {
                 await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
@@ -71,8 +69,8 @@ import Testing
 
     /// B favorites e0 (X), and A pulls X; B then favorites e1 (Y, chained after X) and, with `queue`, queues e2 (Z,
     /// after Y): all accepted, pulled and retired. B lost X (only A holds it). The server is restored from before X and
-    /// B recovers first: Y and Z wait for X, and the base B switches to lacks all three. Without `recover`, B has signed
-    /// in again and its recovery has not run yet.
+    /// B recovers first: Y and Z wait for X, and the base B switches to lacks all three. Without `recover`, B's recovery
+    /// has not run yet (it keeps its sign-in: nothing was signed out since the backup).
     static func heldChain(_ world: ExchangeWorld, queue: Bool, recover: Bool = true) async throws -> (a: DevicePhone, b: DevicePhone, onB: [Int64], wires: [String]) {
         let (a, ids) = try await Copies.subscribed(world)
         let b = try await world.device("B")
@@ -89,8 +87,6 @@ import Testing
         #expect(try b.rows("SELECT (SELECT count(*) FROM ntp_outbox) + (SELECT count(*) FROM ntp_overlays)") == [["0"]], "accepted, pulled, retired")
         try Quarantine.removeFromArchive(b, lost)
         try await world.restore(backup)
-        #expect(await b.engine.exchange().pause == .signIn)
-        try await b.signInAgain()
         guard recover else { return (a, b, onB, wires) }
         let report = await b.engine.exchange()
         #expect(report.error == nil && report.recovery == .waiting, "\(report.error ?? "") \(String(describing: report.recovery))")
@@ -222,8 +218,6 @@ import Testing
             try await a.store.executeForTesting("UPDATE ntp_outbox SET receipt = ? WHERE install_seq = ?",
                                                 [.blob(try ContractJSON.object(receipt).canonicalData()), .integer(slot)])
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             if let point {
                 await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
                 let crashed = await a.engine.exchange()
@@ -264,9 +258,7 @@ import Testing
             try Quarantine.removeFromArchive(b, lost)
             await a.close()
             try await world.restore(backup)
-            #expect(await b.engine.exchange().pause == .signIn)
             try await b.store.setFavorite(episodeID: onB[3], favorite: true)
-            try await b.signInAgain()
             #expect(await b.engine.exchange().recovery == .waiting)
             #expect(try await b.store.parkedFacts().count == 1, "W is parked")
             _ = try await b.store.clearPlaybackHistory()
@@ -359,8 +351,6 @@ extension ServerRecoveryRegressionTests {
             try Quarantine.tamperReceipt(a, refused)
             for index in 0..<101 { try await a.store.setFavorite(episodeID: ids[1], favorite: index % 2 == 0) }
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             let point = "quarantine.\(boundary)"
             if crash {
                 await a.engine.setCrashPoint(Self.crash(at: "blocking.\(point)", occurrence: occurrence))
@@ -415,9 +405,7 @@ extension ServerRecoveryRegressionTests {
             try Quarantine.removeFromArchive(b, lost)
             await a.close()
             try await world.restore(backup)
-            #expect(await b.engine.exchange().pause == .signIn)
             try await b.store.setFavorite(episodeID: onB[3], favorite: true)
-            try await b.signInAgain()
             let fired = PlayingFlag(), store = b.store
             await b.engine.setBlockingBoundary { name in
                 guard name == boundary, !fired.value else { return }
@@ -511,8 +499,6 @@ extension ServerRecoveryRegressionTests {
             try Quarantine.removeFromArchive(b, lost)
             await a.close()
             try await world.restore(backup)
-            #expect(await b.engine.exchange().pause == .signIn)
-            try await b.signInAgain()
             #expect(await b.engine.exchange().recovery == .waiting)
             #expect(try await b.store.feed(id: two.id)?.subscriptionState == .subscribed, "Two waits and stays shown")
             try Quarantine.tamperReceipt(b, registration)
@@ -557,8 +543,6 @@ extension ServerRecoveryRegressionTests {
             try Quarantine.tamperReceipt(a, try await Quarantine.lastFact(a))
             try await a.store.setFavorite(episodeID: ids[1], favorite: true)
             try await world.restore(backup)
-            #expect(await a.engine.exchange().pause == .signIn)
-            try await a.signInAgain()
             let plans = Counter(), cleared = PlayingFlag(), store = a.store, other = ids[2]
             await a.engine.setBlockingBoundary { name in
                 if name == "quarantine.planned" {
@@ -610,8 +594,6 @@ extension ServerRecoveryRegressionTests {
             try Quarantine.removeFromArchive(b, lost)
             await a.close()
             try await world.restore(backup)
-            #expect(await b.engine.exchange().pause == .signIn)
-            try await b.signInAgain()
             #expect(await b.engine.exchange().recovery == .waiting)
             #expect(try await b.store.feed(id: preview.id) != nil, "the preview waits and stays")
             try Quarantine.tamperReceipt(b, registration)

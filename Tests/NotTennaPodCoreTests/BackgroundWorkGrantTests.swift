@@ -159,7 +159,7 @@ struct BackgroundWorkGrantTests {
         var windows = 0
         let time = FakeTime(), download = Work()
         let grant = BackgroundWorkGrant(time: time, participants: [
-            .serverSync({ scheduler }, inWindow: { windows > 0 }), download.participant], pollInterval: .seconds(30))
+            .serverSync({ scheduler }, inWindow: { windows > 0 }, successors: {}), download.participant], pollInterval: .seconds(30))
         // A UIKit grant runs out in this background period.
         download.running = true
         time.isInBackground = true
@@ -194,6 +194,44 @@ struct BackgroundWorkGrantTests {
         await scheduler.stop()
     }
 
+    /// The grant's time ends while an exchange runs in the background (the person left the app part-way through a long
+    /// pull or push): the exchange is cut off, and processing time for what it left is asked for before the grant is
+    /// given back (iOS may suspend the app as soon as it is), not after. A refused grant asks for it too.
+    @Test func aGrantEndingMidExchangeAsksForProcessingTimeBeforeItIsGivenBack() async throws {
+        @MainActor final class Asked { var list: [(processing: Bool, ended: Int)] = [] }
+        let engine = ServerSyncSchedulerTests.Engine(), network = ServerSyncSchedulerTests.Network()
+        let scheduler = ServerSyncScheduler(engine: engine, hints: nil, outbox: nil, network: network, timing: ServerSyncSchedulerTests.fast)
+        let time = FakeTime(), asked = Asked()
+        let grant = BackgroundWorkGrant(time: time, participants: [.serverSync({ scheduler }, inWindow: { false }, successors: {
+            asked.list.append((scheduler.needsProcessingTime, time.ended.count))
+        })], pollInterval: .seconds(30))
+        scheduler.callbacks.workStarted = { grant.workStarted() }
+        scheduler.start()
+        try await until { scheduler.history.count >= 1 && !scheduler.hasPendingWork }
+        time.isInBackground = true
+        grant.enterBackground()
+        engine.hold()
+        scheduler.localChange()
+        try await until { scheduler.isExchanging }
+        #expect(grant.isHeld && asked.list.isEmpty)
+        let expire = try #require(time.expiration)
+        expire()
+        #expect(asked.list.count == 1 && asked.list.first?.processing == true && asked.list.first?.ended == 0,
+                "asked for with processing time, before the grant was given back: \(asked.list)")
+        #expect(time.ended.count == 1 && time.ended[0].expired)
+        try await until { !scheduler.hasPendingWork }
+        // The next background period: the grant is refused.
+        time.isInBackground = false
+        grant.enterForeground()
+        time.isInBackground = true
+        grant.enterBackground()
+        time.refuses = true
+        let count = asked.list.count
+        scheduler.localChange()
+        #expect(grant.isExhausted && asked.list.count > count, "refused: asked for too")
+        await scheduler.stop()
+    }
+
     /// The person pauses on the lock screen with the app in the background and nothing held: the pause's position is a
     /// local change, pushed at once, and the server sync participant asks for granted time before the push is sent,
     /// keeps it while the exchange runs and gives it back when it ends. Refused or expired time parks it with its
@@ -204,7 +242,7 @@ struct BackgroundWorkGrantTests {
         let scheduler = ServerSyncScheduler(engine: engine, hints: nil, outbox: nil, network: network, timing: ServerSyncSchedulerTests.fast)
         var windows = 0
         let time = FakeTime()
-        let grant = BackgroundWorkGrant(time: time, participants: [.serverSync({ scheduler }, inWindow: { windows > 0 })],
+        let grant = BackgroundWorkGrant(time: time, participants: [.serverSync({ scheduler }, inWindow: { windows > 0 }, successors: {})],
                                         pollInterval: .milliseconds(20))
         // As the app wires it.
         scheduler.callbacks.workStarted = { grant.workStarted() }

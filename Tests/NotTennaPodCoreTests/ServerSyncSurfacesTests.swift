@@ -4,8 +4,9 @@ import Testing
 
 /// "No other surfaces" (PROTOCOL §15: no nags during normal use): what server mode's exchange goes
 /// through (an unreachable server, a refused login, a server failure, a lost history) reaches the Synchronization page
-/// through the scheduler's report and nowhere else: the "Synchronization failed" notification and its in-app message
-/// stay gpodder.net/Nextcloud-only, even with their delivery listening to the same library.
+/// through the scheduler's report, and the gpodder.net/Nextcloud delivery of "Synchronization failed" stays theirs, even
+/// listening to the same library. Only a stop the person alone can end (signing in again, an update, starting over) is
+/// told outside the page, once (`ServerSyncFailureNotice`).
 @MainActor @Suite(.serialized) struct ServerSyncSurfacesTests {
     @MainActor final class Publisher: SynchronizationNotificationPublishing {
         var published: [String] = []
@@ -55,5 +56,35 @@ import Testing
         #expect(delivery.status == nil)
         await scheduler.close()
         await fixture.close()
+    }
+
+    /// "Synchronization failed" for a stop only the person can end: the in-app message while a scene is in front,
+    /// otherwise the notification (when its switch is on), and it goes once sync goes on.
+    @Test func aStopOnlyThePersonCanEndIsToldOutsideThePage() async {
+        final class Cleared: SynchronizationNotificationPublishing {
+            var published: [String] = []
+            var cleared = 0
+            func isAuthorized() async -> Bool { true }
+            func publishError(title: String, body: String) async throws { published.append(title + "|" + body) }
+            func clearErrors() async { cleared += 1 }
+        }
+        let publisher = Cleared()
+        var front = false, enabled = true, messages: [String] = []
+        let notice = ServerSyncFailureNotice(publisher: publisher, title: "Synchronization failed", prefix: "An error occurred during syncing: ",
+                                             foreground: { message in
+                                                 guard front else { return false }
+                                                 messages.append(message); return true
+                                             }, enabled: { enabled })
+        await notice.update("Sign in again").value
+        #expect(publisher.published == ["Synchronization failed|An error occurred during syncing: Sign in again"])
+        await notice.update(nil).value
+        #expect(publisher.cleared == 1)
+        front = true
+        await notice.update("This server needs updating").value
+        #expect(messages == ["An error occurred during syncing: This server needs updating"] && publisher.published.count == 1,
+                "in front: the message, not the notification")
+        front = false; enabled = false
+        await notice.update("Sign in again").value
+        #expect(publisher.published.count == 1, "the switch off: no notification")
     }
 }

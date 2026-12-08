@@ -1132,6 +1132,210 @@ import Testing
         await scheduler.stop()
     }
 
+    /// A processing task meets a server busy with the recovery's work (`server_busy`, `retry_after` 20 s): it waits that
+    /// long within its window and goes on, instead of ending and leaving the recovery for a window hours later. A deadline
+    /// further than a processing task waits still ends it.
+    @Test func aProcessingTaskWaitsOutABusyServerInsteadOfEnding() async throws {
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
+        scheduler.start()
+        try await waitUntil { scheduler.history.count == 1 }
+        try await settled(scheduler)
+        var busy = ServerExchangeReport()
+        busy.recovery = .running
+        busy.retryAfter = 20
+        busy.serverBusy = true
+        var running = ServerExchangeReport()
+        running.recovery = .running
+        engine.queue(busy)
+        engine.queue(running)
+        let before = engine.log.count
+        var result: Bool?
+        let task = Task { result = await scheduler.runInBackground(.processing) }
+        try await waitUntil { engine.log.count == before + 1 }
+        try await advance(clock, by: .seconds(5), until: { result != nil }, scheduler)
+        await task.value
+        #expect(result == true, "the recovery finished within the window")
+        #expect(engine.log.count == before + 3, "busy, then running, then done: \(scheduler.history)")
+        #expect(!scheduler.needsProcessingTime)
+        try await advance(clock, by: .seconds(60))
+        try await settled(scheduler)
+        var far = ServerExchangeReport()
+        far.recovery = .running
+        far.retryAfter = 600
+        engine.queue(far)
+        let again = engine.log.count
+        #expect(await scheduler.runInBackground(.processing) == false, "ten minutes away: left for the next window")
+        #expect(engine.log.count == again + 1)
+        await scheduler.stop()
+    }
+
+    /// A pull view cut off before its last page asks for processing time until a later exchange finishes it, and so does
+    /// an exchange the end of background time cut off, whatever its report says.
+    @Test func whatABackgroundEndCutOffAsksForProcessingTime() async throws {
+        let scheduler = scheduler()
+        scheduler.start()
+        try await waitUntil { scheduler.history.count == 1 }
+        try await settled(scheduler)
+        #expect(!scheduler.needsProcessingTime)
+        var unfinished = ServerExchangeReport()
+        unfinished.pullUnfinished = true
+        unfinished.unreachable = true
+        engine.queue(unfinished)
+        _ = await scheduler.synchronizeNow()
+        #expect(scheduler.needsProcessingTime, "the kept pages are finished in a processing task")
+        _ = await scheduler.synchronizeNow()
+        #expect(!scheduler.needsProcessingTime, "finished")
+        engine.hold()
+        var cancelled = ServerExchangeReport()
+        cancelled.cancelled = true
+        engine.queue(cancelled)
+        scheduler.localChange()
+        try await waitUntil { scheduler.isExchanging }
+        scheduler.suspendForBackground()
+        #expect(scheduler.needsProcessingTime, "cut off: asked at once, before its report")
+        try await waitUntil { !scheduler.hasPendingWork }
+        #expect(scheduler.needsProcessingTime, "a cancelled report says nothing about what it left")
+        scheduler.setExpedited(true)
+        _ = await scheduler.synchronizeNow()
+        #expect(!scheduler.needsProcessingTime, "an exchange that ran to its end clears it")
+        await scheduler.stop()
+    }
+
+    /// The end of background time cuts off an ordinary push (no recovery), and the processing task asked for it meets a
+    /// server busy with it (`server_busy`, `retry_after` 10 s): the task waits that out and sends the rest, instead of
+    /// ending and leaving the backlog for a window hours later.
+    @Test func aProcessingTaskAfterACutOffPushWaitsOutABusyServer() async throws {
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
+        scheduler.start()
+        try await waitUntil { scheduler.history.count == 1 }
+        try await settled(scheduler)
+        engine.hold()
+        var cancelled = ServerExchangeReport()
+        cancelled.cancelled = true
+        cancelled.unsentChanges = 500
+        engine.queue(cancelled)
+        let cut = Task { await scheduler.synchronizeNow() }
+        try await waitUntil { scheduler.isExchanging }
+        scheduler.suspendForBackground()
+        _ = await cut.value
+        #expect(scheduler.needsProcessingTime, "cut off")
+        var busy = ServerExchangeReport()
+        busy.serverBusy = true
+        busy.retryAfter = 10
+        busy.unsentChanges = 500
+        engine.queue(busy)
+        engine.queue(ServerExchangeReport())
+        let before = engine.log.count
+        var result: Bool?
+        let task = Task { result = await scheduler.runInBackground(.processing) }
+        try await waitUntil { engine.log.count == before + 1 }
+        #expect(scheduler.needsProcessingTime, "a busy server finished nothing of what the cut-off left")
+        try await advance(clock, by: .seconds(5), until: { result != nil }, scheduler)
+        await task.value
+        #expect(result == true, "the rest went within the window")
+        #expect(engine.log.count == before + 2, "busy, then sent: \(scheduler.history)")
+        #expect(!scheduler.needsProcessingTime)
+        await scheduler.stop()
+    }
+
+    /// While sync is paused (a sign-in), nothing asks for processing time, whatever was left unfinished: only the person
+    /// ends the pause. Once it ended, what is left asks again.
+    @Test func nothingAsksForProcessingTimeWhileSyncIsPaused() async throws {
+        let scheduler = scheduler()
+        scheduler.start()
+        try await waitUntil { scheduler.history.count == 1 }
+        try await settled(scheduler)
+        var paused = ServerExchangeReport()
+        paused.pause = .signIn
+        paused.pullUnfinished = true
+        paused.recovery = .running
+        paused.unsentChanges = 3
+        engine.queue(paused)
+        _ = await scheduler.synchronizeNow()
+        #expect(scheduler.pause == .signIn)
+        #expect(!scheduler.needsProcessingTime, "paused: no processing task")
+        engine.hold()
+        // As the engine's report of a cancelled exchange carries the stored pause.
+        var cancelled = ServerExchangeReport()
+        cancelled.cancelled = true
+        cancelled.pause = .signIn
+        engine.queue(cancelled)
+        let cut = Task { await scheduler.synchronizeNow() }
+        try await waitUntil { scheduler.isExchanging }
+        scheduler.suspendForBackground()
+        _ = await cut.value
+        #expect(!scheduler.needsProcessingTime, "a cut-off while paused asks for none either")
+        var resumed = ServerExchangeReport()
+        resumed.pullUnfinished = true
+        engine.queue(resumed)
+        scheduler.setExpedited(true)
+        await scheduler.resume()
+        try await waitUntil { scheduler.pause == nil && !scheduler.hasPendingWork }
+        #expect(scheduler.needsProcessingTime, "signed in again: the kept pages ask for it")
+        await scheduler.stop()
+    }
+
+    /// An exchange run while a recovery's download waits for a network (a background task, the app's activation) and
+    /// cancelled part-way keeps that wait: turning Low Data Mode off, or allowing synchronization over mobile data, still
+    /// runs the recovery.
+    @Test func aRecoveryWaitingForANetworkStillRunsWhenTheNetworkChangesAfterACancelledExchange() async throws {
+        let scheduler = scheduler()
+        scheduler.start()
+        try await waitUntil { scheduler.history.count == 1 }
+        try await settled(scheduler)
+        var waiting = ServerExchangeReport()
+        waiting.recovery = .running
+        waiting.recoveryWaitsForNetwork = .mobileDataOff
+        engine.queue(waiting)
+        _ = await scheduler.synchronizeNow()
+        engine.hold()
+        var cancelled = ServerExchangeReport()
+        cancelled.cancelled = true
+        cancelled.recovery = .running
+        engine.queue(cancelled)
+        let cut = Task { await scheduler.synchronizeNow() }
+        try await waitUntil { scheduler.isExchanging }
+        scheduler.suspendForBackground()
+        _ = await cut.value
+        // Granted time again (a push waits, say): nothing runs the recovery but the network's change.
+        scheduler.setExpedited(true)
+        try await settled(scheduler)
+        let before = engine.log.count
+        network.permittedNow = true
+        try await waitUntil { engine.log.count > before }
+        try await settled(scheduler)
+        #expect(scheduler.history.last?.contains(.network) == true, "\(scheduler.history)")
+        await scheduler.stop()
+    }
+
+    /// A full recovery's download waits for a network it may use (Low Data Mode with mobile-data sync off): hints, polls
+    /// and local changes do not run it again; the network's change does.
+    @Test func aRecoveryWaitingForANetworkRunsWhenTheNetworkChanges() async throws {
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
+        scheduler.start()
+        scheduler.setForeground(true)
+        try await waitUntil { scheduler.history.count >= 1 }
+        try await settled(scheduler)
+        var waiting = ServerExchangeReport()
+        waiting.recovery = .running
+        waiting.recoveryWaitsForNetwork = .mobileDataOff
+        engine.queue(waiting)
+        _ = await scheduler.synchronizeNow()
+        let before = engine.log.count
+        scheduler.localChange()
+        try await advance(clock, by: Self.fast.debounce + Self.fast.polling * 3)
+        try await settled(scheduler)
+        #expect(engine.log.count == before, "nothing runs it again until the network changes: \(scheduler.history)")
+        network.permittedNow = true
+        try await waitUntil { engine.log.count > before }
+        try await settled(scheduler)
+        #expect(scheduler.history.last?.contains(.network) == true, "\(scheduler.history)")
+        await scheduler.stop()
+    }
+
     /// A background app refresh task has seconds: with a Force full synchronization owed it runs an ordinary exchange
     /// that starts no snapshot download (the repair, or a recovery's download, waits for a processing task or the app);
     /// a processing task runs the repair.

@@ -189,10 +189,12 @@ final class DevicePhone: @unchecked Sendable {
 extension ExchangeWorld {
     func device(_ name: String) async throws -> DevicePhone { try await DevicePhone.attach(self, name: name) }
 
-    /// Exchanges every phone twice, then checks each equals a fresh attachment's view (nothing lost or applied twice).
-    func converge(_ phones: [DevicePhone], _ label: String, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    /// Exchanges every phone twice, then checks each equals a fresh attachment's view (nothing lost or applied twice), the
+    /// fresh phone signed in with `password`.
+    func converge(_ phones: [DevicePhone], _ label: String, password: String = "alice-password-1",
+                  sourceLocation: SourceLocation = #_sourceLocation) async throws {
         for _ in 0..<2 { for phone in phones { await phone.exchange(sourceLocation: sourceLocation) } }
-        let fresh = try await attach("fresh-\(label)")
+        let fresh = try await ExchangePhone.attach(server: server, root: root, name: "fresh-\(label)", password: password)
         let expected = try await fresh.view()
         for phone in phones {
             let differences = try await phone.view().withoutTitles.differences(from: expected.withoutTitles)
@@ -217,11 +219,29 @@ extension ExchangeWorld {
         return try #require(try FileManager.default.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil).first)
     }
 
-    /// The server restored from `backup` with the server stopped (PROTOCOL §11): every token is gone, the epoch moves on.
+    /// The server restored from `backup` with the server stopped (PROTOCOL §11): the epoch moves on; the tokens the backup
+    /// holds keep working unless an access removal since the backup took them away (PROTOCOL §11.3).
     func restore(_ backup: URL) async throws {
         server.stop(keepingData: true)
         _ = try server.command(["restore", "--data-dir", server.data.path, "--from", backup.path, "--keys",
                                 root.appendingPathComponent("keys.bundle").path, "--passphrase-file", root.appendingPathComponent("passphrase").path])
         try await server.launch()
+    }
+
+    /// `backup` restored onto a new, empty data folder before the server's first start there (a new machine, OPERATIONS
+    /// "Restoring onto an empty /config"): with no record of what was signed out since, every device signs in again.
+    func restoreOntoANewFolder(_ backup: URL) async throws {
+        try server.wipe()
+        try FileManager.default.createDirectory(at: server.data, withIntermediateDirectories: true)
+        _ = try server.command(["restore", "--data-dir", server.data.path, "--from", backup.path, "--keys",
+                                root.appendingPathComponent("keys.bundle").path, "--passphrase-file", root.appendingPathComponent("passphrase").path])
+        try await server.launch()
+    }
+
+    /// A request with `phone`'s own token (the person acting from that device).
+    func send(as phone: DevicePhone, _ method: String, _ path: String, _ body: ContractJSON) async throws -> ContractJSON {
+        let install = try await phone.installID()
+        let token = try #require(try phone.secrets.installation(library: phone.libraryID, install: install)?.usableToken)
+        return try await NTPClient(base: server.base, token: token).send(method, path, body)
     }
 }

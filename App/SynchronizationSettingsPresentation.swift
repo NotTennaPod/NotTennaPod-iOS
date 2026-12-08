@@ -385,7 +385,8 @@ import NotTennaPodCore
         case .serverLostChanges: return text("ntp_server_status_paused_title", "ntp_server_status_lost_changes_sum")
         case .changeTooLarge: return text("ntp_server_status_paused_title", "ntp_server_status_change_too_large_sum")
         case .changeRefused: return text("ntp_server_status_paused_title", "ntp_server_status_change_refused_sum")
-        case .unreachable: return ("", "")
+        case .unreachable: return text("ntp_server_subtitle_waiting", "ntp_server_status_unreachable_sum")
+        case .noAnswer: return text("ntp_server_subtitle_waiting", "ntp_server_status_no_answer_sum")
         case .waitingForBackground: return text("ntp_server_status_waiting_background_title", "ntp_server_status_waiting_background_sum")
         case .waitingForNetwork(.offline): return text("download_error_no_connection", "ntp_server_status_offline_sum")
         case .waitingForNetwork(.mobileDataOff): return text("ntp_server_status_wifi_title", "ntp_server_status_wifi_sum")
@@ -396,6 +397,8 @@ import NotTennaPodCore
         case .fullSynchronizing: return text("synchronization_full_sync_title", "ntp_server_status_full_sum")
         case .fullSynchronizationWaitsForNetwork(.mobileDataOff): return text("synchronization_full_sync_title", "ntp_server_status_full_wifi_sum")
         case .fullSynchronizationWaitsForNetwork(.offline): return text("synchronization_full_sync_title", "ntp_server_status_full_offline_sum")
+        case .recoveryWaitsForNetwork(.mobileDataOff): return text("ntp_server_status_restoring_title", "ntp_server_status_restoring_wifi_sum")
+        case .recoveryWaitsForNetwork(.offline): return text("ntp_server_status_restoring_title", "ntp_server_status_full_offline_sum")
         }
     }
 

@@ -24,6 +24,13 @@ public struct NotificationPreferences: Codable, Equatable, Sendable {
         return synchronizationFailed
     }
 
+    /// The account "Synchronization failed" belongs to: the gpodder.net or Nextcloud account, otherwise the open server
+    /// library while it syncs (its own sync provider, `SynchronizationSettings.isProviderConnected()` on Android), so the
+    /// row works in server mode too and a choice lasts while that library stays the one that syncs.
+    public static func synchronizationAccount(provider: UUID?, serverLibrary: String?) -> UUID? {
+        provider ?? serverLibrary.flatMap(UUID.init(uuidString:))
+    }
+
     public enum BackupFailureDelivery: Equatable, Sendable {
         /// Post the system notification.
         case notification
