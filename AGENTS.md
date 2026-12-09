@@ -24,6 +24,14 @@ What doesn't matter: differences nobody can perceive (timing in microseconds, su
 
 **It must look like AntennaPod.** Keep Android's icons, wording, composition (order, grouping, placement) and capabilities; check by eye with side-by-side screenshots against Android. Adapting measurements to screen size is fine; relocation, missing features or an iOS redesign are not. When an Apple platform difference prevents literal Android behaviour, use the smallest adaptation that keeps the capability, meaning, wording and icons. Don't copy Android crashes or data-loss bugs.
 
+## The pillars
+
+These are of the utmost importance, in every change:
+- The code is elegant and simple, with low technical debt: as simple as it can be while doing what it needs to do, and no simpler. Prefer the simple solution to the complex one. Build each rule once, in the code that owns it, and extend what exists instead of adding a second path. Refactor when a fix needs it.
+- Fix the problems that matter, at their cause, and move on. Don't chase edge cases that don't matter, and don't build complex patchworks of code or patches on patches.
+- Delicate things still require rigor. Anything that could lose or change a person's data, such as sync, backups, restores, migrations, imports and exports, gets careful design and tests that prove it. Rigor still means one clear design, never a patchwork of guards.
+- Never spin in endless rounds of review and fixes on anything, delicate work included. Fix what matters, verify it once, and move on.
+
 ## Building and testing
 
 - Before building a feature, write a short checklist (screens, wording, rules) from the [Android AntennaPod source](https://github.com/AntennaPod/AntennaPod) (the latest release tag) and the Android app. Look at how Pocket Casts and other open-source podcast apps solve iOS-specific problems; they inform, they don't decide behaviour.
