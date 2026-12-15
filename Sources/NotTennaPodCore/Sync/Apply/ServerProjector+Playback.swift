@@ -62,8 +62,7 @@ extension ServerProjector {
     /// Whether an op is a pending local fact (an unretired outbox entry or a draft) that this projection does not retire.
     func isPendingOp(_ op: String) throws -> Bool {
         if excludedOps.contains(op) { return false }
-        return try db.scalar("SELECT (SELECT count(*) FROM ntp_outbox WHERE op_id = ?) + (SELECT count(*) FROM ntp_drafts WHERE op_id = ?)",
-                             [.text(op), .text(op)]) > 0
+        return try ServerUnsent.isPendingLocal(op, db)
     }
 
     /// Displayed played time (PROTOCOL §8.8): `others + Σ max(0, C − K)` over this library's sessions of the episode, where
@@ -77,7 +76,7 @@ extension ServerProjector {
         } ?? ServerSyncSession.load(db, episode: localID)
         if !commitResets.isEmpty, let history {
             for index in sessions.indices {
-                for reset in commitResets { try sessions[index].noteAcceptedCut(by: reset, history) }
+                for reset in commitResets { try sessions[index].noteAcceptedCut(by: reset, history, unsentIn: db) }
             }
         }
         var othersAtReset: Int64??

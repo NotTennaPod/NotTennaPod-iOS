@@ -83,7 +83,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
 
     private struct Waiter {
         let token: UUID
-        var taskID: Int?
+        let taskID: Int
         let continuation: CheckedContinuation<Void, any Error>
         let progress: @Sendable (MediaDownloadProgress) -> Void
         let base: Int64
@@ -104,7 +104,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         /// Each task's own failure (its body or record could not be kept, too little space), delivered as its outcome.
         var failures: [Int: any Error] = [:]
         var checkedCapacity: Set<String> = []
-        /// Tasks cancelled by `reconcile`: they belong to no download, so their late events are dropped.
+        /// Retired tasks whose late callbacks must not affect a successor at the same destination.
         var discarded: Set<Int> = []
         var eventsCompletion: (@Sendable () -> Void)?
         /// Finished bodies whose response record could not be written yet, by task.
@@ -239,7 +239,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
             configuration.httpCookieStorage = nil
             configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
             // AntennapodHttpClient read timeout (AntennapodHttpClient.java:25–26, 74–76).
-            configuration.timeoutIntervalForRequest = 30
+            configuration.timeoutIntervalForRequest = MediaDownloadRequest.idleTimeout
             configuration.httpMaximumConnectionsPerHost = 8
             let queue = OperationQueue()
             queue.maxConcurrentOperationCount = 1
@@ -293,7 +293,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
     }
 
     func reconcile(listed tasks: [any ReconciledTransfer], ownership: @Sendable () async throws -> BackgroundTransferOwnership) async throws -> Int {
-        let live = tasks.filter { $0.state == .running || $0.state == .suspended }
+        let live = tasks.filter { $0.isLive }
         guard !live.isEmpty else { return 0 }
         // Listed before the libraries are read: a listed task's job, if any, already existed at the read.
         let owners = try await ownership()
@@ -365,13 +365,39 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         throw MediaDownloadError.tooManyFollowUps
     }
 
+    func isTransferCandidate(_ task: any ReconciledTransfer, destination: String) -> Bool {
+        task.isLive && Self.record(of: task.taskDescription).map(resolved)?.destination == destination
+    }
+
+    /// A background request can stall before the first response. Give it a full idle interval
+    /// from creation, each new batch of bytes and each return to the foreground.
+    struct IdleTimer {
+        private var received: Int64
+        private var lastProgress: ContinuousClock.Instant
+
+        init(received: Int64, now: ContinuousClock.Instant = .now) {
+            self.received = received
+            lastProgress = now
+        }
+
+        mutating func expired(received bytes: Int64, foregroundSince: ContinuousClock.Instant?,
+                              now: ContinuousClock.Instant = .now) -> Bool {
+            if bytes > received { lastProgress = now }
+            received = bytes
+            guard let foregroundSince else { return false }
+            return max(lastProgress, foregroundSince).duration(to: now) >= .seconds(MediaDownloadRequest.idleTimeout)
+        }
+    }
+
     private func transfer(url: URL, input: MediaDownloadRequest, files: Files, offset: Int64,
                           representation: MediaDownloadRepresentation?, userAgent: String,
                           capacity: @escaping @Sendable (URL) throws -> Int64,
                           progress: @escaping @Sendable (MediaDownloadProgress) -> Void) async throws {
         let session = activate()
         let key = files.key
-        let resume = offset > 0 && representation?.resource == url
+        // A redirect's validator belongs to the final resource. Only that resource gets the range request.
+        let resume = offset > 0 && representation != nil
+        let requestURL = resume ? representation?.resource ?? url : url
         let library = state.withLock { $0.libraries[files.directory.deletingLastPathComponent().standardizedFileURL.path] }
         let record = TaskRecord(destination: key, base: resume ? offset : 0, resource: resume ? representation?.resource : nil,
                                 entityTag: resume ? representation?.entityTag : nil, total: resume ? representation?.total : nil,
@@ -384,20 +410,58 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         // task that moved it: its completion leaves the destination's files to this transfer.
         dropDeferred(key: key)
         state.withLock { _ = $0.retained.removeValue(forKey: key) }
-        let (live, adopted) = LibraryMoveLock.withLock { () -> ([URLSessionTask], URLSessionTask?) in
-            let live = tasks.filter { Self.record(of: $0).map(resolved)?.destination == key && $0.state != .canceling }
+        let (live, adopted) = LibraryMoveLock.withLock { () -> ([URLSessionDownloadTask], URLSessionDownloadTask?) in
+            let live = tasks.compactMap { $0 as? URLSessionDownloadTask }.filter { isTransferCandidate($0, destination: key) }
             guard let task = live.first, adopts(task.taskDescription, as: record) else { return (live, nil) }
             task.taskDescription = Self.describe(record)
             return (live, task)
         }
         for task in live where task !== adopted { task.cancel() }
+        try Task.checkCancellation()
+        let task: URLSessionDownloadTask
+        if let adopted { task = adopted }
+        else {
+            if let data = LibraryMoveLock.withLock({ files.resumeData(matching: record) }) {
+                task = session.downloadTask(withResumeData: data)
+            } else {
+                var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: MediaDownloadRequest.idleTimeout)
+                let unmetered = input.networkConstraint == .unmetered
+                // UNMETERED: WorkManager's NET_CAPABILITY_NOT_METERED; on iOS neither an expensive
+                // (cellular, hotspot) nor a constrained (Low Data Mode) network.
+                request.allowsExpensiveNetworkAccess = !unmetered
+                request.allowsConstrainedNetworkAccess = !unmetered
+                request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                if requestURL.scheme?.lowercased() == "http" { request.setValue("1", forHTTPHeaderField: "Upgrade-Insecure-Requests") }
+                if resume, let validator = representation?.validator {
+                    request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+                    request.setValue(validator.value, forHTTPHeaderField: "If-Range")
+                }
+                task = session.downloadTask(with: request)
+            }
+            do { try files.write(record) }
+            catch { task.cancel(); throw error }
+            files.removeResumeData()
+            task.taskDescription = Self.describe(record)
+        }
+
         let token = UUID()
+        // A background session retries silent sockets internally. Off screen, leave it to the system.
+        let initial = IdleTimer(received: task.countOfBytesReceived)
+        let watchdog = Task {
+            var timer = initial
+            repeat {
+                try await Task.sleep(for: .seconds(1))
+            } while !timer.expired(received: task.countOfBytesReceived, foregroundSince: input.foregroundSince())
+            self.interrupt(task, record: record, token: token, error: URLError(.timedOut))
+        }
+        defer { watchdog.cancel() }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                let waiter = Waiter(token: token, taskID: adopted?.taskIdentifier, continuation: continuation, progress: progress,
+                let waiter = Waiter(token: token, taskID: task.taskIdentifier, continuation: continuation, progress: progress,
                                     base: record.base, capacity: capacity, destination: input.destination)
                 let early: Result<Void, any Error>? = state.withLock { state in
-                    if Task.isCancelled { return .failure(CancellationError()) }
                     if adopted != nil, let outcome = state.unclaimed.removeValue(forKey: key) { return outcome }
                     state.unclaimed[key] = nil
                     state.checkedCapacity.remove(key)
@@ -406,65 +470,34 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
                     return nil
                 }
                 if let early { continuation.resume(with: early); return }
-                if let adopted {
-                    adopted.resume()
-                    return
-                }
-                do {
-                    let task: URLSessionDownloadTask
-                    if let data = LibraryMoveLock.withLock({ files.resumeData(matching: record) }) {
-                        task = session.downloadTask(withResumeData: data)
-                    } else {
-                        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-                        let unmetered = input.networkConstraint == .unmetered
-                        // UNMETERED: WorkManager's NET_CAPABILITY_NOT_METERED; on iOS neither an expensive
-                        // (cellular, hotspot) nor a constrained (Low Data Mode) network.
-                        request.allowsExpensiveNetworkAccess = !unmetered
-                        request.allowsConstrainedNetworkAccess = !unmetered
-                        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-                        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-                        if url.scheme?.lowercased() == "http" { request.setValue("1", forHTTPHeaderField: "Upgrade-Insecure-Requests") }
-                        if resume, let validator = representation?.validator {
-                            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
-                            request.setValue(validator.value, forHTTPHeaderField: "If-Range")
-                        }
-                        task = session.downloadTask(with: request)
-                    }
-                    files.removeResumeData()
-                    try files.write(record)
-                    task.taskDescription = Self.describe(record)
-                    state.withLock { state in
-                        if state.waiters[key]?.token == token { state.waiters[key]?.taskID = task.taskIdentifier }
-                    }
-                    task.resume()
-                } catch {
-                    let removed = state.withLock { $0.waiters[key]?.token == token ? $0.waiters.removeValue(forKey: key) : nil }
-                    removed?.continuation.resume(throwing: error)
-                }
+                if Task.isCancelled { interrupt(task, record: record, token: token, error: CancellationError()) }
+                else { task.resume() }
             }
         } onCancel: {
-            let (waiter, detached) = self.state.withLock { state in
-                (state.waiters[key]?.token == token ? state.waiters.removeValue(forKey: key) : nil, state.detaching)
-            }
-            waiter?.continuation.resume(throwing: CancellationError())
-            // Detached by a Keep: the transfer keeps running for the job's next attempt.
-            guard !detached else { return }
-            Task {
-                for task in await session.allTasks where task.taskDescription == Self.describe(record) {
-                    if let download = task as? URLSessionDownloadTask {
-                        // Keep what was received for the next attempt (interruption, not failure).
-                        // Written into the library's current folder, wherever a Keep moved it meanwhile.
-                        if let data = await download.cancelByProducingResumeData() {
-                            LibraryMoveLock.withLock {
-                                let current = self.resolved(record)
-                                guard Files.libraryFolderExists(current.destination) else { return }
-                                try? Files(key: current.destination).writeResumeData(data)
-                            }
-                        }
-                    } else { task.cancel() }
+            self.interrupt(task, record: record, token: token, error: CancellationError())
+        }
+    }
+
+    /// Retire just this attempt. Its successor can start as soon as the resume data is in place.
+    private func interrupt(_ task: URLSessionDownloadTask, record: TaskRecord, token: UUID, error: any Error) {
+        let key = record.destination
+        let (waiter, detached) = state.withLock { state -> (Waiter?, Bool) in
+            guard state.waiters[key]?.token == token else { return (nil, false) }
+            if !state.detaching { state.discarded.insert(task.taskIdentifier) }
+            return (state.waiters.removeValue(forKey: key), state.detaching)
+        }
+        guard let waiter else { return }
+        // Detached by a Keep: leave the transfer running for its next owner.
+        if detached { waiter.continuation.resume(throwing: CancellationError()); return }
+        task.cancel { data in
+            if let data {
+                LibraryMoveLock.withLock {
+                    let current = self.resolved(record)
+                    guard Files.libraryFolderExists(current.destination) else { return }
+                    try? Files(key: current.destination).writeResumeData(data)
                 }
             }
+            waiter.continuation.resume(throwing: error)
         }
     }
 
@@ -540,7 +573,14 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
     private static func adopt(_ held: HeldBody, response: ResponseRecord, record: TaskRecord, input: MediaDownloadRequest,
                               capacity: @Sendable (URL) throws -> Int64) async throws -> Assembly {
         let bodySize = held.stamp.size
-        guard (200..<300).contains(response.status) else { held.removeAll(); throw MediaDownloadError.httpStatus(response.status) }
+        guard (200..<300).contains(response.status) else {
+            held.removeAll()
+            // A signed CDN link may have expired. Go through the enclosure once to get a fresh link.
+            if record.base > 0, record.resource?.absoluteString != input.source, [401, 403, 404, 410].contains(response.status) {
+                return .restartFull
+            }
+            throw MediaDownloadError.httpStatus(response.status)
+        }
         let length = response.header("Content-Length").flatMap(Int64.init)
         if response.header("Content-Type")?.hasPrefix("text/") == true, (length ?? -1) < 100 * 1024 {
             held.removeAll(); throw MediaDownloadError.fileType
@@ -733,12 +773,11 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         // Called for every few KB: find the waiting download by task, without decoding the
         // task's JSON description each time (a handful of waiters at most).
         let task = downloadTask.taskIdentifier
-        let found = state.withLock { state -> (key: String, waiter: Waiter, firstCheck: Bool)? in
+        let found = state.withLock { state -> (Waiter, Bool)? in
             guard let entry = state.waiters.first(where: { $0.value.taskID == task }) else { return nil }
-            return (entry.key, entry.value, state.checkedCapacity.insert(entry.key).inserted)
+            return (entry.value, state.checkedCapacity.insert(entry.key).inserted)
         }
-        guard let found else { return }
-        let (key, waiter, firstCheck) = found
+        guard let (waiter, firstCheck) = found else { return }
         let received = waiter.base + totalBytesWritten
         let expected = totalBytesExpectedToWrite >= 0 ? waiter.base + totalBytesExpectedToWrite : nil
         if firstCheck, let expected {
@@ -816,7 +855,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
             let outcome: Result<Void, any Error>
             if let failure { outcome = .failure(failure) }
             else if finding == .unavailable { outcome = .failure(SavedStateUnavailable()) }
-            else if let error { outcome = .failure((error as? URLError)?.code == .cancelled ? CancellationError() : error) }
+            else if let error { outcome = .failure(error) }
             else { outcome = files.finishedResponse() == nil ? .failure(URLError(.badServerResponse)) : .success(()) }
             if current != nil { state.waiters[record.destination] = nil }
             else if state.waiters[record.destination] == nil {
@@ -1042,6 +1081,10 @@ protocol ReconciledTransfer: AnyObject {
     var taskDescription: String? { get }
     var state: URLSessionTask.State { get }
     func cancel()
+}
+
+extension ReconciledTransfer {
+    var isLive: Bool { state == .running || state == .suspended }
 }
 
 extension URLSessionTask: ReconciledTransfer {}

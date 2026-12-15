@@ -62,6 +62,13 @@ struct ServerRecoveryRecord: Codable, Equatable, Sendable {
     /// the server still held the cursor (`prefix`, PROTOCOL §6.11). Known after the recovery snapshot's first answer.
     var epoch: Int64?
     var prefix: Bool?
+    /// Protocol 2 (PROTOCOL §17.14, "The fork"): the commit of the server's chain this library's records fork from, when the
+    /// server named one (the encoded cursor): the inventory starts after it and the catch-up is a delta from it. Kept once
+    /// found, so an interruption never turns the catch-up into pulls from a cursor the delta has not corrected yet.
+    var fork: String?
+    /// Protocol 2: the last upload carried `final: true` (the server's derivation starts on it) after this library's seals and
+    /// superseded receipts.
+    var finalSent: Bool
     /// The library has caught up with the server after the uploads (PROTOCOL §6.11): its outbox may be pushed.
     var caughtUp: Bool
     /// Caught up, some entries still wait for a dependency another device may restore: the upload is tried again at
@@ -75,10 +82,15 @@ struct ServerRecoveryRecord: Codable, Equatable, Sendable {
     var finishSent: Bool
     /// Facts of this library quarantined because they could never be restored.
     var quarantined: Int
+    /// This library's own changes sent again as late changes (PROTOCOL §17.14, "Merging after a restore").
+    var sentAgain: Int
     /// `POST /v1/sync/recovery/finish` was answered: the recovery is over.
     var finished: Bool
     /// Whether nothing ended `invalid_receipt`, `invalid`, `conflict` or with a dependency nobody restored.
     var complete: Bool?
+    /// Protocol 2: the finish's report went to the Synchronization log, what couldn't be recovered with the status line's
+    /// note (PROTOCOL §17.14), which stands for an incomplete outcome.
+    var reported: Bool
     /// Entries that could not be restored (the page and the log say so).
     var problems: Int
     /// The facts and decisions that could not be restored (at most `unrestoredLimit`): a later `dependency_missing`
@@ -100,18 +112,21 @@ struct ServerRecoveryRecord: Codable, Equatable, Sendable {
         caughtUp = false
         waiting = false
         finishSent = false
+        fork = nil
+        finalSent = false
     }
 
     init(recoveryID: String = ContractIdentity.randomUUID(), cause: Cause, from: String?, startedAt: Int64) {
         self.recoveryID = recoveryID; self.cause = cause; self.from = from; epoch = nil; prefix = nil
         caughtUp = false; finished = false; complete = nil; problems = 0; unrestored = []; self.startedAt = startedAt
-        waiting = false; missingNodes = []; finishSent = false; quarantined = 0
+        waiting = false; missingNodes = []; finishSent = false; quarantined = 0; sentAgain = 0; fork = nil; finalSent = false
+        reported = false
     }
 
     private enum CodingKeys: String, CodingKey {
         case cause, from, epoch, prefix, finished, complete, problems, unrestored, waiting, quarantined
         case recoveryID = "recovery_id", caughtUp = "caught_up", startedAt = "started_at", missingNodes = "missing_nodes"
-        case finishSent = "finish_sent"
+        case finishSent = "finish_sent", fork, finalSent = "final_sent", sentAgain = "sent_again", reported
     }
 
     init(from decoder: any Decoder) throws {
@@ -131,6 +146,10 @@ struct ServerRecoveryRecord: Codable, Equatable, Sendable {
         missingNodes = try values.decodeIfPresent([String].self, forKey: .missingNodes) ?? []
         finishSent = try values.decodeIfPresent(Bool.self, forKey: .finishSent) ?? false
         quarantined = try values.decodeIfPresent(Int.self, forKey: .quarantined) ?? 0
+        fork = try values.decodeIfPresent(String.self, forKey: .fork)
+        finalSent = try values.decodeIfPresent(Bool.self, forKey: .finalSent) ?? false
+        sentAgain = try values.decodeIfPresent(Int.self, forKey: .sentAgain) ?? 0
+        reported = try values.decodeIfPresent(Bool.self, forKey: .reported) ?? false
     }
 }
 

@@ -16,13 +16,14 @@ import Testing
             try await fixture.store.setCursorForTesting(try SyncCursor(logID: log, epoch: 1, seq: 0, digest: String(repeating: "0", count: 64)))
         }
 
+        /// Applies `records` as the next commit, projected at `now` (the time a new row without a date shows).
         @discardableResult
-        func apply(_ records: [ServerRecord]) async throws -> ServerUnitResult {
+        func apply(_ records: [ServerRecord], now: Int64 = 1_760_000_000_000) async throws -> ServerUnitResult {
             let next = seq + 1
             let cursor = try SyncCursor(logID: log, epoch: 1, seq: next, digest: ContractIdentity.sha256Hex(Array("\(log)\(next)".utf8)))
             let result = try await fixture.store.applyServerUnit(
                 ServerUnitInput(commit: ServerCommit(epoch: 1, seq: next, records: records), cursor: cursor, watermark: nil,
-                                now: 1_760_000_000_000), history: nil, maxWork: nil)
+                                now: now), history: nil, maxWork: nil)
             seq = next
             return result
         }

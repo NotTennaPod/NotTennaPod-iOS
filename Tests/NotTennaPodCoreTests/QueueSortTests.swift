@@ -175,16 +175,16 @@ import Testing
             let job = try #require(try await store.requestDownload(episodeID: 102, directory: directory))
             #expect(job.enqueuedByDownload)
             #expect(try queueTable(url) == [113, 101, 111, 102, 104, 108])
-            // Cancelling that download removes it from the queue again.
+            // Cancelling keeps the new episode in its sorted position.
             #expect(try await store.cancelDownload(id: job.id))
-            #expect(try queueTable(url) == [113, 101, 111, 104, 108])
+            #expect(try queueTable(url) == [113, 101, 111, 102, 104, 108])
             // Enqueue downloaded off: the queue is untouched.
             _ = try await store.requestDownload(episodeID: 103, directory: directory, enqueue: false)
-            #expect(try queueTable(url) == [113, 101, 111, 104, 108])
+            #expect(try queueTable(url) == [113, 101, 111, 102, 104, 108])
             // Undo of a removal restores the index without sorting.
             let removal = try await store.removeFromQueueWithUndo(113)
             _ = try await store.undoQueueRemoval(try #require(removal.receipt))
-            #expect(try queueTable(url) == [113, 101, 111, 104, 108])
+            #expect(try queueTable(url) == [113, 101, 111, 102, 104, 108])
             try await setQueue([108, 113, 104], store)
             // A drifted queue is re-sorted in full at the next addition (playback start of an unqueued episode) ...
             _ = try await store.beginPlayback(episodeID: 115)

@@ -36,19 +36,31 @@ extension ServerArchive {
         }
     }
 
-    /// The archived facts and decisions, received after `after` (`(epoch, seq)`, exclusive) when given.
-    func recoveryItems(after: (epoch: Int64, seq: Int64)?) throws -> [RecoveryItem] {
-        let bound = after.map { [LibrarySQLValue.integer($0.epoch), .integer($0.epoch), .integer($0.seq)] } ?? []
-        let condition = after == nil ? "" : " WHERE epoch > ? OR (epoch = ? AND seq > ?)"
-        var items = try database.rows("SELECT op_id, content_hash, epoch, seq, idx FROM archive_entries" + condition, bound).compactMap { row -> RecoveryItem? in
+    /// The archived facts and decisions, all of them, or those published after `after` (`(epoch, seq)`, exclusive): received
+    /// after it, or named in `published`, the nodes the library knows were published after it (a receipt is never later than
+    /// its publication, which a fact recovered after a restore has later than its receipt).
+    func recoveryItems(after: (epoch: Int64, seq: Int64)?, published: Set<String> = []) throws -> [RecoveryItem] {
+        let list = LibrarySQLValue.text(ContractJSON.array(published.sorted().map(ContractJSON.string)).canonicalText)
+        let bound = after.map { [LibrarySQLValue.integer($0.epoch), .integer($0.epoch), .integer($0.seq), list] } ?? []
+        func condition(_ id: String) -> String {
+            after == nil ? "" : " WHERE epoch > ? OR (epoch = ? AND seq > ?) OR \(id) IN (SELECT value FROM json_each(?))"
+        }
+        var items = try database.rows("SELECT op_id, content_hash, epoch, seq, idx FROM archive_entries" + condition("op_id"), bound).compactMap { row -> RecoveryItem? in
             guard let id = row[0].text, let hash = row[1].text, let epoch = row[2].integer, let seq = row[3].integer else { return nil }
             return RecoveryItem(kind: .fact, id: id, contentHash: hash, epoch: epoch, seq: seq, index: row[4].integer ?? 0)
         }
-        items += try database.rows("SELECT decision_id, epoch, seq, idx FROM archive_decisions" + condition, bound).compactMap { row -> RecoveryItem? in
+        items += try database.rows("SELECT decision_id, epoch, seq, idx FROM archive_decisions" + condition("decision_id"), bound).compactMap { row -> RecoveryItem? in
             guard let id = row[0].text, let epoch = row[1].integer, let seq = row[2].integer else { return nil }
             return RecoveryItem(kind: .decision, id: id, epoch: epoch, seq: seq, index: row[3].integer ?? 0)
         }
         return items
+    }
+
+    /// The archived facts these authors wrote.
+    func facts(authoredBy authors: Set<String>) throws -> Set<String> {
+        guard !authors.isEmpty else { return [] }
+        return Set(try database.rows("SELECT op_id FROM archive_entries WHERE author_id IN (SELECT value FROM json_each(?))",
+                                     [.text(ContractJSON.array(authors.sorted().map(ContractJSON.string)).canonicalText)]).compactMap { $0[0].text })
     }
 
     /// An archived fact and its receipt, the content hash checked (PROTOCOL §15.2).
@@ -84,9 +96,16 @@ extension ServerArchive {
         static let recovered: Set<String> = ["have", "joined", "known", "replaced"]
         /// Quarantined because it depends on an entry that can never be restored.
         static let blocked = "blocked"
-        static let problems: Set<String> = ["conflict", "invalid_receipt", "invalid", "too_large", blocked]
+        /// Protocol 2: the server can't join it at its place (PROTOCOL §17.14). This library's own change is sent again as a late
+        /// change; another device's can't be recovered.
+        static let beforeFloor = "before_floor"
+        /// Protocol 2: this library's own `before_floor` change, back in the outbox as a late change: done for the recovery.
+        static let sentAgain = "sent_again"
+        static let problems: Set<String> = ["conflict", "invalid_receipt", "invalid", "too_large", blocked, beforeFloor]
         var isRecovered: Bool { Self.recovered.contains(status) }
         var isProblem: Bool { Self.problems.contains(status) }
+        /// Neither restored, nor sent again, nor a problem: it waits.
+        var isWaiting: Bool { !isRecovered && !isProblem && status != Self.sentAgain }
     }
 
     static func progressKey(recovery: String, epoch: Int64, _ kind: RecoveryItem.Kind, _ id: String) -> String {

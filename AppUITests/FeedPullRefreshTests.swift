@@ -7,14 +7,14 @@ final class FeedPullRefreshTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18767/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("pull-refresh") + "/feed.xml?session=\(session)")
         // Subscribing refreshes the feed, which starts the 20 s same-feed manual-refresh cooldown.
         let subscribed = Date()
         let title = app.buttons["feedTitle"]
         XCTAssertTrue(title.waitUntilExists(timeout: 10))
         let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Pull episode 4")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
-        let base = "http://127.0.0.1:18767"
+        let base = fixtureURL("pull-refresh")
         let (initial, _) = try await URLSession.shared.data(from: URL(string: "\(base)/arm?session=\(session)")!)
         @MainActor func pull(_ distance: CGFloat) {
             // Start in the episode list just below the podcast header (where a pull begins), so a long

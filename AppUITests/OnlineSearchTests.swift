@@ -7,7 +7,7 @@ final class OnlineSearchTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback", "-test-online-search"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
+        app.subscribe(to: fixtureURL("listening") + "/feed.xml")
         XCTAssertTrue(app.buttons["feedSearch"].waitForExistence(timeout: 10)); app.buttons["feedSearch"].tap()
         let local = app.textFields["librarySearchQuery"]
         XCTAssertTrue(local.waitForExistence(timeout: 3)); local.tap(); local.typeTextSettled("podcasts\n")
@@ -32,7 +32,7 @@ final class OnlineSearchTests: XCTestCase {
         XCTAssertTrue(empty.waitForExistence(timeout: 10)); XCTAssertEqual(empty.label, "No results were found for \"zz9c7fzz\"")
         app.buttons["toolbarBack"].tap(); XCTAssertTrue(local.waitForExistence(timeout: 5))
         XCTAssertEqual(local.value as? String, "podcasts")
-        local.tap(); app.buttons["searchClearQuery"].tap(); local.typeTextSettled("http://127.0.0.1:18765/online-feed.xml\n")
+        local.tap(); app.buttons["searchClearQuery"].tap(); local.typeTextSettled(fixtureURL("listening") + "/online-feed.xml\n")
         app.buttons["searchOnline"].tap()
         XCTAssertTrue(app.buttons["feedInformation"].waitForExistence(timeout: 10))
         XCTAssertFalse(online.exists); XCTAssertFalse(app.buttons["subscribeFeed"].exists)

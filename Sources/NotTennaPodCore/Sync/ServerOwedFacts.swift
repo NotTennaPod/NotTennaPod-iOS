@@ -286,9 +286,7 @@ extension FeedLibraryStore {
     /// a position overlay of the owed add's fact, so the queue keeps the load's order through pulled commits until
     /// that fact retires. Nothing is shown once the fact has retired.
     private func showOwedPlacement(_ s: RecordingSession, _ id: Int64, with op: String) throws {
-        let pending = try database.scalar("SELECT (SELECT count(*) FROM ntp_outbox WHERE op_id = ?) + (SELECT count(*) FROM ntp_drafts WHERE op_id = ?)",
-                                          [.text(op), .text(op)])
-        guard pending > 0, let key = s.queueKeys[id], let binding = try queueBinding(id, s, register: false),
+        guard try ServerUnsent.isPendingLocal(op, database), let key = s.queueKeys[id], let binding = try queueBinding(id, s, register: false),
               let reference = try episodeReference(id, binding: binding, s) else { return }
         let clock = try database.scalar("SELECT knowledge_clock FROM ntp_nodes WHERE node_id = ?", [.text(op)])
         try s.writer.writeOverlays([ServerOverlay(entity: "episode", id: reference.entityID, property: "queue_position", kind: .register,

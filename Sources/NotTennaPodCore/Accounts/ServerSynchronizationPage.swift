@@ -8,6 +8,8 @@ public struct ServerLibrarySummary: Equatable, Sendable {
     public var lastSynchronization: ServerLibraryStatus?
     /// The current installation has a token the server has not refused.
     public var hasUsableToken: Bool
+    /// The library's server speaks protocol 2 (PROTOCOL §17.1): Use the server's library is offered.
+    public var speaksProtocol2 = false
 
     public init(entry: LibraryRegistry.ServerLibrary, unsentChanges: Int = 0, lastSynchronization: ServerLibraryStatus? = nil,
                 hasUsableToken: Bool = false) {
@@ -62,6 +64,11 @@ public struct ServerSynchronizationSignals: Equatable, Sendable {
     public var fullSynchronizationWaits: ServerNetworkWait?
     /// A full recovery's download of the server's library waits for a network it may use (Low Data Mode, mobile data).
     public var recoveryNetworkWait: ServerNetworkWait?
+    /// Changes merging after a restore couldn't recover (PROTOCOL §17.14, "Merging after a restore"), until the person has
+    /// seen their log entry: the status row's short note, which blocks nothing.
+    public var unrecoveredChanges = 0
+    /// Paused `lineage_unknown` because Replace library replaced the account's library at this time (PROTOCOL §17.16).
+    public var libraryReplacedAt: Date?
     public init(pause: Pause? = nil, recovery: Recovery? = nil, unreachable: Bool = false, timedOut: Bool = false, attentionItems: Int = 0,
                 waitingForBackground: Bool = false, networkWait: ServerNetworkWait? = nil) {
         self.pause = pause; self.recovery = recovery; self.unreachable = unreachable; self.timedOut = timedOut
@@ -109,6 +116,9 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         case serverNeedsUpdate
         case appNeedsUpdate
         case lineageUnknown
+        /// `lineage_unknown` because the account's library was replaced on this date (PROTOCOL §17.16): as `lineageUnknown`,
+        /// saying when.
+        case libraryReplaced(Date)
         /// The recovery's pauses (PROTOCOL §15.5 "Synchronization paused"), each with the cause it can honestly
         /// name.
         case serverRestored
@@ -131,6 +141,8 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         case fullSynchronizing
         /// A requested Force full synchronization waits for Wi-Fi (or Wi-Fi without Low Data Mode); other changes go on.
         case fullSynchronizationWaitsForNetwork(ServerNetworkWait)
+        /// "3 changes couldn't be recovered": after a restore, until its log entry has been seen. It opens the log.
+        case unrecovered(Int)
         /// A running recovery has sent what it could and waits for Wi-Fi (or Wi-Fi without Low Data Mode) to download the
         /// server's library.
         case recoveryWaitsForNetwork(ServerNetworkWait)
@@ -144,10 +156,13 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         case changeLogin
         case synchronize
         case fullSynchronization
+        /// "Use the server's library" (PROTOCOL §17.9), beside Force full synchronization, with a protocol-2 server.
+        case useServerLibrary
         case log
         case attention
         case logout
-        /// "Server libraries on this device", after the page's ordinary rows when no provider is chosen.
+        /// "Server libraries on this device", after the page's ordinary rows when no provider is chosen, and after Logout in
+        /// server mode.
         case keptLibraries
         /// "Library from before %1$@": a library kept aside at logout (PROTOCOL §15.4), in any state.
         case previousLibrary(String)
@@ -167,7 +182,7 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
     public var condition: Condition?
     /// The server library the rows are about (attaching, ready or open).
     public var library: ServerLibrarySummary?
-    /// Kept libraries offered under "Server libraries on this device" (no provider chosen only).
+    /// Kept libraries offered under "Server libraries on this device" (no provider chosen, or in server mode).
     public var keptLibraries: [ServerLibrarySummary]
     public var exchange: ServerSynchronizationSignals
     /// Libraries kept aside at logout, oldest first (PROTOCOL §15.4).
@@ -244,7 +259,7 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
             let library = summary(entry)
             let server: Condition? = exchange.unreachable ? .unreachable : exchange.timedOut ? .noAnswer : nil
             // A server that no longer has this library's history explains itself first: signing in again cannot help.
-            let condition: Condition? = if exchange.pause == .lineageUnknown { .lineageUnknown }
+            let condition: Condition? = if exchange.pause == .lineageUnknown { exchange.libraryReplacedAt.map(Condition.libraryReplaced) ?? .lineageUnknown }
                 else if !library.hasUsableToken { .needsSignIn }
                 // What only freeing space unblocks comes first: nothing else moves until then.
                 else if exchange.insufficientSpace { .waitingForSpace }
@@ -267,8 +282,10 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
                 else if let server { server }
                 else if exchange.waitingForBackground { .waitingForBackground }
                 else if exchange.fullSynchronizing { .fullSynchronizing }
+                // The note of changes a restore couldn't bring back never hides what holds sync back.
+                else if exchange.unrecoveredChanges > 0 { .unrecovered(exchange.unrecoveredChanges) }
                 else { nil }
-            return ServerSynchronizationPage(mode: .server, condition: condition, library: library, exchange: exchange)
+            return ServerSynchronizationPage(mode: .server, condition: condition, library: library, keptLibraries: kept, exchange: exchange)
         }
         if !otherProvider {
             if let entry = registry.libraries.first(where: { $0.state == .attaching }) {
@@ -294,10 +311,14 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         case .server:
             var rows: [Row] = [.provider]
             if condition != nil { rows.append(.status) }
-            if condition == .lineageUnknown { rows.append(.startOver) }
-            rows += [.changeLogin, .synchronize, .fullSynchronization, .log]
+            if condition?.startsOver == true { rows.append(.startOver) }
+            rows += [.changeLogin, .synchronize, .fullSynchronization]
+            if library?.speaksProtocol2 == true { rows.append(.useServerLibrary) }
+            rows.append(.log)
             if exchange.attentionItems > 0 { rows.append(.attention) }
             rows.append(.logout)
+            // An earlier library of this account (Start over, Replace library) or another account's, with Export and Remove.
+            if !keptLibraries.isEmpty { rows.append(.keptLibraries) }
             return rows + previous
         }
     }
@@ -316,12 +337,12 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         // A recovery that waits for space is still restoring; the status row says what unblocks it.
         case .waitingForSpace where exchange.recovery == .running: return .restoring
         case .needsSignIn: return .signInAgain
-        case .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .serverRestored, .sharedInstallation, .serverLostChanges,
+        case .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .libraryReplaced, .serverRestored, .sharedInstallation, .serverLostChanges,
              .changeTooLarge, .changeRefused: return .paused
         case .unreachable, .noAnswer: return .waitingForServer
         case .waitingForNetwork(let wait): return .waitingForNetwork(wait)
         case .recoveryWaiting, .recoveryIncomplete, .waitingForBackground, .waitingForSpace, .fullSynchronizing,
-             .fullSynchronizationWaitsForNetwork, nil:
+             .fullSynchronizationWaitsForNetwork, .unrecovered, nil:
             guard mode == .server else { return nil }
             return library?.lastSynchronization.map(Subtitle.report)
         }
@@ -329,6 +350,16 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
 
     /// The unsent changes "Synchronize now" mentions.
     public var unsentChanges: Int { library?.unsentChanges ?? 0 }
+}
+
+extension ServerSynchronizationPage.Condition {
+    /// The server no longer has this library's history (PROTOCOL §6.11, §17.16): "Start over with the server's library" is offered.
+    public var startsOver: Bool {
+        switch self {
+        case .lineageUnknown, .libraryReplaced: true
+        default: false
+        }
+    }
 }
 
 extension ServerSynchronizationSignals.Pause {

@@ -7,7 +7,8 @@ import Synchronization
 @Suite
 struct DownloadCoordinatorTests {
     private func withCoordinator(source: String, network: DownloadNetworkMonitor,
-                                 sharedMedia: Bool = false,
+                                 sharedMedia: Bool = false, count: Int = 2,
+                                 transfer: any MediaTransferring = MediaDownloadTransfer(),
                                  preferences: @escaping @MainActor () -> DownloadPreferences = { .init() },
                                  allowMobile: @escaping @MainActor () -> Bool = { false },
                                  _ operation: (DownloadCoordinator, FeedLibraryStore, URL) async throws -> Void) async throws {
@@ -15,7 +16,7 @@ struct DownloadCoordinatorTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
-        let episodes = (1...2).map { index in
+        let episodes = (1...count).map { index in
             ParsedEpisode(identifier: "\(index)", title: "Episode \(index)",
                           media: ParsedMedia(url: sharedMedia ? source : source + "?episode=\(index)", size: 100_000, durationMilliseconds: 30_000))
         }
@@ -23,7 +24,7 @@ struct DownloadCoordinatorTests {
                                               source: "https://example.test/feed", responseURL: URL(string: "https://example.test/feed")!,
                                               validator: nil, permanentRedirectURL: nil))
         let coordinator = DownloadCoordinator(store: store, directory: directory.appendingPathComponent("media"),
-                                               network: network, preferences: preferences, allowMobile: allowMobile)
+                                               transfer: transfer, network: network, preferences: preferences, allowMobile: allowMobile)
         do { try await operation(coordinator, store, directory); await coordinator.stop(); try await store.close() }
         catch { await coordinator.stop(); try? await store.close(); throw error }
     }
@@ -40,6 +41,108 @@ struct DownloadCoordinatorTests {
         try #require(try await condition())
     }
 
+    @Test(arguments: [false, true])
+    func fourTransfersRunAndTapsPassWaitingAutomaticDownloadsInRequestOrder(waitForWiFi: Bool) async throws {
+        let server = try await LoopbackHTTPServer.start { _ in
+            .init(headers: ["Content-Length": "100000"], body: Data(repeating: 1, count: 8192), keepConnectionOpen: true)
+        }
+        defer { server.stop() }
+        let monitor = network(metered: waitForWiFi)
+        try await withCoordinator(source: server.url.absoluteString, network: monitor, count: 8) { coordinator, store, _ in
+            for id: Int64 in 1...6 {
+                try await coordinator.requestAutomatic(episodeID: id)
+                if id == 4, !waitForWiFi { try await waitUntil { server.requests.count == 4 } }
+                if id == (waitForWiFi ? 4 : 6) {
+                    for manual: Int64 in [8, 7] { try await coordinator.requestBatch(episodeID: manual) }
+                }
+            }
+            if waitForWiFi {
+                #expect(server.requests.isEmpty)
+                monitor.update(.init(connected: true, metered: false, cellular: false))
+            }
+            try await waitUntil { server.requests.count >= 4 }
+            func transferring() async throws -> [Int64] {
+                try await store.downloadJobs().filter { $0.state == .transferring }.map(\.episodeID)
+            }
+            try await waitUntil { try await transferring().count >= 4 }
+            let first: [Int64] = waitForWiFi ? [1, 2, 8, 7] : [1, 2, 3, 4]
+            let remaining: [Int64] = waitForWiFi ? [3, 4, 5, 6] : [8, 7, 5, 6]
+            try #require(try await transferring() == first)
+            #expect(try await store.downloadJobs().filter { $0.state == .waiting }.allSatisfy { $0.attempts == 0 })
+            for (finished, next) in zip(first, remaining) {
+                try await coordinator.cancel(episodeID: finished)
+                try await waitUntil { try await transferring().count == 4 }
+                #expect(try await transferring().contains(next))
+            }
+        }
+    }
+
+    @Test func leavingTheAppStartsAllEligibleDownloadsAndReturningLimitsOnlyNewOnes() async throws {
+        let server = try await LoopbackHTTPServer.start { _ in
+            .init(headers: ["Content-Length": "100000"], body: Data(repeating: 1, count: 8192), keepConnectionOpen: true)
+        }
+        defer { server.stop() }
+        try await withCoordinator(source: server.url.absoluteString, network: network(), count: 7) { coordinator, store, _ in
+            for id: Int64 in 1...6 { try await coordinator.requestBatch(episodeID: id) }
+            try await waitUntil { server.requests.count == 4 }
+            coordinator.setForeground(false)
+            try await waitUntil { server.requests.count == 6 }
+            coordinator.setForeground(true)
+            try await coordinator.requestBatch(episodeID: 7)
+            for id: Int64 in 1...2 {
+                try await coordinator.cancel(episodeID: id)
+                let jobs = try await store.downloadJobs()
+                #expect(jobs.filter { $0.state == .transferring }.count == 6 - Int(id))
+                #expect(jobs.last?.state == .waiting && jobs.last?.attempts == 0)
+            }
+            try await coordinator.cancel(episodeID: 3)
+            try await waitUntil { server.requests.count == 7 }
+            #expect(try await store.downloadJobs().allSatisfy { $0.state == .transferring && $0.attempts == 1 })
+        }
+    }
+
+    private final class FailedPartial: MediaTransferring {
+        let request = Mutex<MediaDownloadRequest?>(nil)
+        let finish = AsyncStream<Void>.makeStream()
+        func download(_ input: MediaDownloadRequest,
+                      progress: @escaping @Sendable (MediaDownloadProgress) -> Void) async throws -> MediaDownloadResult {
+            request.withLock { $0 = input }
+            defer { request.withLock { $0 = nil } }
+            progress(.init(received: 42, expected: 100))
+            for await _ in finish.stream { break }
+            throw URLError(.timedOut)
+        }
+    }
+
+    @Test func aRunningTransferSeesTheAppLeaveAndReturnToTheForeground() async throws {
+        let transfer = FailedPartial()
+        try await withCoordinator(source: "https://example.test/media", network: network(), transfer: transfer) { coordinator, _, _ in
+            try await coordinator.requestBatch(episodeID: 1)
+            try await waitUntil { transfer.request.withLock { $0 != nil } }
+            let request = try #require(transfer.request.withLock { $0 })
+            #expect(request.foregroundSince() != nil)
+            coordinator.setForeground(false)
+            #expect(request.foregroundSince() == nil)
+            let returning = ContinuousClock.now
+            coordinator.setForeground(true)
+            let resumed = try #require(request.foregroundSince())
+            #expect(resumed >= returning)
+        }
+    }
+
+    @Test func retryWaitDropsTheFailedAttemptsProgress() async throws {
+        let transfer = FailedPartial()
+        try await withCoordinator(source: "https://example.test/media", network: network(), transfer: transfer) { coordinator, _, _ in
+            try await coordinator.requestBatch(episodeID: 1)
+            let id = try #require(coordinator.jobs.first?.id)
+            try await waitUntil { coordinator.progress[id]?.received == 42 }
+            transfer.finish.continuation.finish()
+            try await waitUntil { coordinator.jobs.first?.retryAt != nil }
+            #expect(coordinator.jobs.first?.state == .waiting)
+            #expect(coordinator.progress[id] == nil)
+        }
+    }
+
     @Test func batchRequestsUseServiceConstraintsDisplayOrderAndSourceDeduplication() async throws {
         let server = try await LoopbackHTTPServer.start { _ in .init(body: Data("audio".utf8)) }
         defer { server.stop() }
@@ -52,7 +155,7 @@ struct DownloadCoordinatorTests {
             #expect(try await store.downloadJobs().allSatisfy { $0.networkConstraint == .unmetered && $0.attempts == 0 })
             #expect(server.requests.isEmpty)
             try await coordinator.cancel(episodeID: 2)
-            #expect(try await store.queue().map(\.id) == [1])
+            #expect(try await store.queue().map(\.id) == [2, 1])
             #expect(try await store.episode(id: 2)?.userState.autoDownloadEnabled == false)
         }
     }
@@ -87,7 +190,7 @@ struct DownloadCoordinatorTests {
             #expect(try await store.downloadJobs().allSatisfy { $0.state == .waiting && $0.networkConstraint == .unmetered && $0.attempts == 0 })
             #expect(server.requests.isEmpty)
             try await coordinator.cancel(episodeID: 1)
-            #expect(try await store.queue().map(\.id) == [2])
+            #expect(try await store.queue().map(\.id) == [1, 2])
             #expect(try await store.episode(id: 1)?.userState.autoDownloadEnabled == false)
         }
     }
@@ -145,21 +248,35 @@ struct DownloadCoordinatorTests {
         }
     }
 
-    @Test func stalledTransferProgressUpdatesWithoutAnotherDataCallbackAndCancelCleansUp() async throws {
+    @Test(arguments: [false, true], [false, true])
+    func cancellingAndRetryingAStalledDownloadKeepsItsQueuePosition(prequeued: Bool, deleteRemoves: Bool) async throws {
         let server = try await LoopbackHTTPServer.start { _ in
             .init(headers: ["Content-Length": "100000"], body: Data(repeating: 5, count: 8192), keepConnectionOpen: true)
         }
         defer { server.stop() }
-        try await withCoordinator(source: server.url.absoluteString, network: network()) { coordinator, store, _ in
+        let monitor = network()
+        try await withCoordinator(source: server.url.absoluteString, network: monitor, preferences: {
+            var settings = DownloadPreferences()
+            settings.deleteRemovesFromQueue = deleteRemoves
+            return settings
+        }) { coordinator, store, _ in
+            if prequeued { _ = try await store.enqueue([1]) }
             _ = try await coordinator.request(episodeID: 1)
             let job = try #require(coordinator.jobs.first)
             try await waitUntil { coordinator.progress[job.id]?.received == 8192 }
             #expect(coordinator.progress[job.id]?.expected == 100_000)
             #expect(coordinator.jobs.first?.state == .transferring)
+            _ = try await store.enqueue([2])
+            #expect(try await store.queue().map(\.id) == [1, 2])
             try await coordinator.cancel(episodeID: 1)
             #expect(!FileManager.default.fileExists(atPath: job.destination.path))
-            #expect(try await store.queue().isEmpty)
             #expect(coordinator.progress[job.id] == nil)
+            #expect(try await store.queue().map(\.id) == [1, 2])
+
+            monitor.update(.init(connected: true, metered: true, cellular: true))
+            try await coordinator.requestBatch(episodeID: 1)
+            #expect(try await store.downloadJobs().map(\.episodeID) == [1])
+            #expect(try await store.queue().map(\.id) == [1, 2])
         }
     }
 
@@ -180,7 +297,7 @@ struct DownloadCoordinatorTests {
             try await coordinator.cancel(episodeID: 2)
             #expect(coordinator.activeJob(source: server.url.absoluteString) == nil)
             #expect(try await store.downloadJob(id: job.id)?.state == .cancelled)
-            #expect(try await store.queue().map(\.id) == [1])
+            #expect(try await store.queue().map(\.id) == [2, 1])
             #expect(try await store.episode(id: 1)?.userState.autoDownloadEnabled == true)
             #expect(try await store.episode(id: 2)?.userState.autoDownloadEnabled == false)
             #expect(FileManager.default.fileExists(atPath: job.destination.path) == transferring)
@@ -191,7 +308,7 @@ struct DownloadCoordinatorTests {
             })
             #expect(server.requests.count == (transferring ? 1 : 0))
             try await coordinator.cancel(episodeID: 2)
-            #expect(try await store.queue().map(\.id) == [1])
+            #expect(try await store.queue().map(\.id) == [2, 1])
         }
     }
 

@@ -18,7 +18,7 @@ final class KeepSkippedEpisodesTests: XCTestCase {
         app.launchArguments = ["-test-library-id", library, "-test-muted-playback"]
         app.launch(); defer { app.terminate() }
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
+        app.subscribe(to: fixtureURL("listening") + "/feed.xml")
         for id in [1, 2] {
             let action = app.buttons["episode-action-\(id)"]
             XCTAssertTrue(action.waitForExistence(timeout: 5)); action.tap(); label(action, "Play")

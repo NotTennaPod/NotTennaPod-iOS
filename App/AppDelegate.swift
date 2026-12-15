@@ -667,7 +667,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                                              }, allowMobile: { mobilePreferences.allows(.episodeDownload) }, credentials: { episodeID in
                                                  try await feedAuthentication.credentials(feedID: store.feedID(forEpisode: episodeID))
                                              })
-            if let downloads { startDownloadErrorDelivery(downloads, directory: directory) }
+            if let downloads {
+                // The system can open a library for background work before a scene is active.
+                downloads.setForeground(UIApplication.shared.applicationState != .background)
+                startDownloadErrorDelivery(downloads, directory: directory)
+            }
             let automaticPreferences = try settingsFile("automatic-download-preferences.json") { try AutomaticDownloadPreferenceStore(file: $0) }
             automaticDownloadPreferences = automaticPreferences
             if let playback, let downloads {

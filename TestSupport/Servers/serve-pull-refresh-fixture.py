@@ -1,4 +1,5 @@
 """Explicitly armed synthetic refresh response for native/original gesture tests."""
+from fixture_ports import PORTS
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit,parse_qs
 from threading import Lock, Event
@@ -25,4 +26,4 @@ class Handler(BaseHTTPRequestHandler):
    print(json.dumps({'session':session,'request':count,'armed':active}),flush=True)
   else:self.send_error(404);return
   self.send_response(200);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
-ThreadingHTTPServer(('0.0.0.0',18767),Handler).serve_forever()
+ThreadingHTTPServer(('0.0.0.0',PORTS["pull-refresh"]),Handler).serve_forever()

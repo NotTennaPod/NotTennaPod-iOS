@@ -61,7 +61,7 @@ public actor TranscriptLoader {
     /// constraint (a Wi-Fi-only download never fetches its transcript over mobile data) and the budget of the network
     /// it runs on. The URL's earlier budget outcomes hold here too, and its own are kept for the transcript screen: a
     /// transcript over the restricted budget waits for an unrestricted network, one over the unrestricted budget is
-    /// not fetched again this session. The media worker owns this write and waits for cancellation before deletion.
+    /// not fetched again this session. Publication and removal share a lock so a late fetch cannot recreate a deleted sidecar.
     public func storeSidecar(_ descriptor: FeedTranscript, media: URL, constraint: DownloadNetworkConstraint,
                              network: DownloadNetworkMonitor) async throws {
         guard media.isFileURL else { throw FeedLibraryError.invalidLocation }
@@ -70,8 +70,10 @@ public actor TranscriptLoader {
         else { throw FeedBodyLimitExceeded() }
         let text = try remoteText(response, for: request)
         try Task.checkCancellation()
-        guard FileManager.default.fileExists(atPath: media.path) else { throw CocoaError(.fileNoSuchFile) }
-        try Data(text.utf8).write(to: URL(fileURLWithPath: media.path + ".transcript"), options: .atomic)
+        try LibraryMoveLock.withLock {
+            guard FileManager.default.fileExists(atPath: media.path) else { throw CocoaError(.fileNoSuchFile) }
+            try Data(text.utf8).write(to: URL(fileURLWithPath: media.path + ".transcript"), options: .atomic)
+        }
     }
 
     private func request(_ descriptor: FeedTranscript) throws -> URLRequest {

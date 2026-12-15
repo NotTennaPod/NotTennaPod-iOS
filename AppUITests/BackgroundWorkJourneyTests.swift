@@ -271,14 +271,14 @@ final class BackgroundWorkJourneyTests: XCTestCase {
                 object: app.staticTexts["synchronizationStatus"])], timeout: 40), .completed)
         }
         func playActions() async throws -> [[String: Any]] {
-            let (data, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18812/inspect/" + username)!)
+            let (data, _) = try await URLSession.shared.data(from: URL(string: fixtureURL("synchronization") + "/inspect/" + username)!)
             let report = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             return (report["episode_uploads"] as? [[String: Any]] ?? []).flatMap { $0["actions"] as? [[String: Any]] ?? [] }
                 .filter { ($0["action"] as? String) == "play" && ($0["guid"] as? String) == "sync-episode" }
         }
         openSynchronization()
         tap("preference_synchronization_description"); tap("syncProvider-gpodder")
-        fill("gpodderHost", "http://127.0.0.1:18812"); tap("gpodderProceed")
+        fill("gpodderHost", fixtureURL("synchronization")); tap("gpodderProceed")
         fill("gpodderUsername", username); fill("gpodderPassword", "fixture-password", secure: true)
         tap("gpodderLogin"); tap("gpodderDevice-fixture-device")
         XCTAssertTrue(app.buttons["gpodderSyncNow"].waitForExistence(timeout: 10)); tap("gpodderSyncNow")

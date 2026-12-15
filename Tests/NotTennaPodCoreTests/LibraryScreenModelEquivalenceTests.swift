@@ -20,6 +20,10 @@ import Testing
              statisticsReset, randomize, dateTie, subscribe, archive, unsubscribe, feedFilter, feedSort, refreshAdd, refreshRemove,
              refreshChange, refreshUnchanged, pin, unpin, hideFeed, revealFeed, hideEpisode, revealEpisode,
              heldRemoval, reAdd, releaseHeld
+
+        static let standalone = allCases.filter {
+            ![.hideFeed, .revealFeed, .hideEpisode, .revealEpisode, .heldRemoval, .reAdd, .releaseHeld].contains($0)
+        }
     }
 
     /// One library with its screen model kept incrementally, and the checks against a fresh read.
@@ -318,7 +322,7 @@ import Testing
                 guard let feed = pick(feeds) else { return false }
                 try await store.setFeedEpisodeSortOrder(feedID: feed, order: pick(FeedEpisodeSortOrder.allCases)!)
             case .refreshAdd, .refreshRemove, .refreshChange, .refreshUnchanged:
-                guard let feed = pick(feeds), var source = sources[feed] else { return false }
+                guard let feed = pick(feeds.filter { sources[$0] != nil }), var source = sources[feed] else { return false }
                 var removing: Set<Int> = []
                 switch op {
                 case .refreshAdd: source.count += 1 + random.below(3)

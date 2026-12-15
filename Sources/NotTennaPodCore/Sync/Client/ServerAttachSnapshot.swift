@@ -77,14 +77,20 @@ public struct ServerAttachSnapshotDownload: Sendable {
         self.client = client; self.token = token; self.installID = installID; self.folder = folder
     }
 
-    /// `progress` receives the number of items received so far.
+    /// `progress` receives the number of items received so far. Asked through the client's synchronization transport, in the
+    /// version both sides speak: a protocol-2 server answers a compacted account's first attachment with a `state` snapshot,
+    /// which `ServerAttachBuilder` applies as it applies a protocol-1 one (PROTOCOL §17.11), and a view still being built with
+    /// `202`, which the transport waits out.
     public func run(progress: @Sendable (Int) async -> Void = { _ in }) async throws -> ServerAttachSnapshot {
-        let client = client, token = token, installID = installID, folder = folder, disk = disk, network = network
+        let transport = client.exchangeTransport(token: token, network: network), installID = installID, folder = folder, disk = disk
+        let network = network
         var spool = ServerSnapshotSpool(folder: folder, identity: .init(mode: "attach", installID: installID), fetch: { page in
-            try await client.snapshotPage(token: token, installID: installID, page: page, allowsMobile: await network?.allowsMobile() ?? true)
+            var body: ContractObject = ["mode": "attach", "install_id": .string(installID), "acked_install_seq": 0]
+            if let page { body["page"] = .string(page) }
+            return try await transport.snapshot(.object(body))
         }, restarts: { error, resumed in
-            let failure = error as? ServerClientError
-            return failure == .viewExpired || (resumed && failure == .server(status: 400, code: "invalid_request"))
+            let code = (error as? ServerExchangeError)?.code
+            return code == "view_expired" || (resumed && code == "invalid_request")
         })
         spool.beforeRequest = {
             if let wait = await network?.bulkWaitReason() { throw ServerBulkNetworkWait(reason: wait) }

@@ -157,12 +157,12 @@ import XCTest
         app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
         let address = app.textFields["rssAddress"]
         XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18778/feed.xml?run=\(run)")
+        address.typeTextSettled(fixtureURL("playback-end") + "/feed.xml?run=\(run)")
         app.buttons["Confirm"].tapWhenSettled()
         XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 15))
         XCTAssertTrue(row("Earlier episode").waitForExistence(timeout: 15))
         if publishingNewEpisodes {
-            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:18778/advance?run=\(run)&stage=1"))
+            let url = try XCTUnwrap(URL(string: fixtureURL("playback-end") + "/advance?run=\(run)&stage=1"))
             XCTAssertEqual(String(decoding: try Data(contentsOf: url), as: UTF8.self), "1")
         }
         app.buttons["subscribeFeed"].tap()

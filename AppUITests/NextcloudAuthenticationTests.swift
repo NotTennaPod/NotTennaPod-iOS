@@ -40,7 +40,7 @@ final class NextcloudAuthenticationTests: XCTestCase {
         tap("syncProvider-nextcloud", app)
         let field = app.textFields["nextcloudHost"]
         XCTAssertTrue(field.waitForExistence(timeout: 10))
-        field.tap(); field.typeTextSettled("http://127.0.0.1:18813/cloud/" + identifier)
+        field.tap(); field.typeTextSettled(fixtureURL("nextcloud") + "/cloud/" + identifier)
         tap("nextcloudProceed", app)
     }
     @MainActor private func browser() -> XCUIApplication {
@@ -64,12 +64,12 @@ final class NextcloudAuthenticationTests: XCTestCase {
             predicate: NSPredicate(format: "label BEGINSWITH %@", prefix), object: app.staticTexts["synchronizationStatus"])], timeout: 40), .completed)
     }
     @MainActor private func inspect(_ identifier: String) async throws -> [String: Any] {
-        let (data, response) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18813/inspect/" + identifier)!)
+        let (data, response) = try await URLSession.shared.data(from: URL(string: fixtureURL("nextcloud") + "/inspect/" + identifier)!)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
     @MainActor private func control(_ identifier: String, _ changes: [String: Int]) async throws {
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:18813/control/" + identifier)!)
+        var request = URLRequest(url: URL(string: fixtureURL("nextcloud") + "/control/" + identifier)!)
         request.httpMethod = "POST"; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: changes)
         let (_, response) = try await URLSession.shared.data(for: request)

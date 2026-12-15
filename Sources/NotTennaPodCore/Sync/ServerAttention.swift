@@ -127,24 +127,28 @@ extension FeedLibraryStore {
     /// What an item needs that the refused fact alone does not say, read in the unit that retires it (before the fact
     /// leaves the outbox and the projection removes a podcast the account no longer has): a stale subscription's feed
     /// URL (without userinfo) and title; the title of the podcast whose feed URL edit was refused.
+    /// A podcast's name as the app shows it: its local feed's title (a registration's own `feed`, else the podcast's), else
+    /// the server's record of it. Nil when neither is known.
+    func serverPodcastName(podcast: String?, feed: Int64?) throws -> String? {
+        let local = try feed ?? podcast.flatMap { try database.rows("SELECT feed_id FROM ntp_podcasts WHERE podcast_id = ?", [.text($0)]).first?.first?.integer }
+        if let local, let title = try loadFeedHeader(local)?.title, !title.isEmpty { return title }
+        return try podcast.flatMap { try serverRecord("podcast", $0, "metadata")?["title"]?.stringValue }
+    }
+
     func attentionContext(_ kind: String, opID: String) throws -> ContractObject {
         switch kind {
         case "stale_subscribe":
             guard let row = try database.rows("SELECT feed_url, feed_id FROM ntp_registrations WHERE op_id = ?", [.text(opID)]).first else { return [:] }
             var result: ContractObject = [:]
             if let url = row[0].text { result["feed_url"] = .string(ContractURL.stripUserinfo(url)) }
-            if let feed = row[1].integer, let title = try loadFeedHeader(feed)?.title { result["title"] = .string(title) }
+            if let title = try serverPodcastName(podcast: nil, feed: row[1].integer) { result["title"] = .string(title) }
             return result
         case "alias_conflict":
             guard let data = try database.rows("SELECT fact FROM ntp_outbox WHERE op_id = ?", [.text(opID)]).first?.first?.data,
                   let fact = try? ContractJSON.decode(data),
                   let podcast = fact["targets"]?.arrayValue?.first(where: { $0["entity"]?.stringValue == "podcast" })?["id"]?.stringValue
             else { return [:] }
-            var title = try serverRecord("podcast", podcast, "metadata")?["title"]?.stringValue
-            if title == nil, let feed = try database.rows("SELECT feed_id FROM ntp_podcasts WHERE podcast_id = ?", [.text(podcast)]).first?.first?.integer {
-                title = try loadFeedHeader(feed)?.title
-            }
-            return title.map { ["podcast_title": .string($0)] } ?? [:]
+            return try serverPodcastName(podcast: podcast, feed: nil).map { ["podcast_title": .string($0)] } ?? [:]
         default:
             return [:]
         }

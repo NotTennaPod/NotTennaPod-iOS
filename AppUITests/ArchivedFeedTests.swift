@@ -7,7 +7,7 @@ final class ArchivedFeedTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18768/selection.xml")
+        app.subscribe(to: fixtureURL("feed-selection") + "/selection.xml")
         XCTAssertTrue(app.buttons["feedListMore"].waitForExistence(timeout: 10))
         app.buttons["feedListMore"].tap(); app.buttons["removeArchiveFeed"].tap()
         XCTAssertTrue(app.buttons["archiveFeed"].waitForExistence(timeout: 5)); app.buttons["archiveFeed"].tap()

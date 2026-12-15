@@ -8,7 +8,7 @@ final class FeedInformationTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
+        app.subscribe(to: fixtureURL("listening") + "/feed.xml")
         XCTAssertTrue(app.buttons["feedInformation"].waitForExistence(timeout: 10))
         app.buttons["feedInformation"].tap()
         XCTAssertTrue(app.buttons["statisticsButton"].waitForExistence(timeout: 5))

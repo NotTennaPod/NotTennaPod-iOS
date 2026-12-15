@@ -7,7 +7,7 @@ final class DownloadLogTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18776/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("download-log") + "/feed.xml?session=\(session)")
         let download = app.buttons["episode-action-1"]
         XCTAssertTrue(download.waitForExistence(timeout: 10)); XCTAssertEqual(download.label, "Download"); download.tap()
         // Android reports the failed download with its message ("Download of "…" failed." with Details),
@@ -23,13 +23,13 @@ final class DownloadLogTests: XCTestCase {
         app.buttons["downloadLogOpenPodcast"].tap()
         XCTAssertTrue(app.buttons["feedSettings"].waitForExistence(timeout: 5))
         openLog(app)
-        _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18776/recover-media?session=\(session)")!)
+        _ = try await URLSession.shared.data(from: URL(string: fixtureURL("download-log") + "/recover-media?session=\(session)")!)
         app.buttons["downloadLogRetry-media-1"].tap()
         let two = XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == 2"), object: app.cells.matching(identifier: "downloadLogRow"))
         await fulfillment(of: [two], timeout: 20)
         XCTAssertFalse(app.buttons["downloadLogRetry-media-1"].exists)
         closeLog(app)
-        _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18776/fail-feed?session=\(session)")!)
+        _ = try await URLSession.shared.data(from: URL(string: fixtureURL("download-log") + "/fail-feed?session=\(session)")!)
         app.terminate(); app.launch()
         app.buttons["SubscriptionFragment"].tap()
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 5)); app.buttons["subscriptionFeed-1"].tap()

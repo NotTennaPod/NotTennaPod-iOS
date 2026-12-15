@@ -1,7 +1,7 @@
 import Foundation
 
 /// What one library's read transaction holds for an export (PROTOCOL §11.5): feeds with their episodes, the queue, the
-/// download log, statistics units and the feeds' credential IDs.
+/// download log, statistics units, the feeds' credential IDs and, for a server library, its export facts (§11.7).
 public struct LibraryExportContents: Sendable {
     public var identity: String
     public var serverLibrary: Bool
@@ -11,6 +11,8 @@ public struct LibraryExportContents: Sendable {
     public var statisticsUnits: [Int64: [LibraryStatisticsUnit]]
     /// Feed ID → its Keychain credential ID.
     public var credentialIDs: [Int64: UUID]
+    /// A server library's export facts (PROTOCOL §11.7), read in the same transaction; nil for a standalone library.
+    public var server: ServerLibraryExportFacts?
 }
 
 /// One immutable export source (PROTOCOL §11.5): everything the four writers need, collected once
@@ -38,7 +40,7 @@ public struct LibraryExportSource: Sendable {
     public var backup: AndroidDatabaseBackup.Source {
         AndroidDatabaseBackup.Source(feeds: contents.feeds, queue: contents.queue, downloadLog: contents.downloadLog,
                                      credentials: credentials, speeds: speeds, statisticsUnits: contents.statisticsUnits,
-                                     checksUnitLastPlayed: contents.serverLibrary)
+                                     checksUnitLastPlayed: contents.serverLibrary, server: contents.server)
     }
 
     /// The database file. A server library's file that breaks the last-played promise is refused with the existing
@@ -55,7 +57,7 @@ public struct LibraryExportSource: Sendable {
         }
     }
     public func opmlData(createdAt: Date = Date(), timeZone: TimeZone = .current) throws -> Data {
-        try OPMLExportWriter.data(for: contents.feeds, createdAt: createdAt, timeZone: timeZone)
+        try OPMLExportWriter.data(for: contents.feeds, createdAt: createdAt, timeZone: timeZone, server: contents.server)
     }
     public func htmlData(favorites: Bool) -> Data {
         favorites ? HTMLExportWriter.favorites(contents.feeds) : HTMLExportWriter.subscriptions(contents.feeds)
@@ -99,7 +101,7 @@ extension FeedLibraryStore {
             }
             return LibraryExportContents(identity: identity.identity, serverLibrary: isServerLibrary, feeds: feeds, queue: queue,
                                          downloadLog: try loadDownloadLog(), statisticsUnits: try loadStatisticsUnits(of: feeds),
-                                         credentialIDs: credentials)
+                                         credentialIDs: credentials, server: isServerLibrary ? try serverExportFacts() : nil)
         }
     }
 }

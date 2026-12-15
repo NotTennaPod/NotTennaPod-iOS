@@ -6,8 +6,8 @@ import Foundation
 extension FeedLibraryStore {
     /// Items at most per observation fact: the server's own refresh parts' size (PROTOCOL §9.4).
     static let observationItems = 200
-    /// An observation fact's size in canonical bytes at most, under the default unframed bound (PROTOCOL §6.4 256 KiB);
-    /// a single larger item goes alone and is framed by the pusher. Each item counts with its whole entry: its fields
+    /// Target size in canonical bytes, under the default unframed bound (PROTOCOL §6.4 256 KiB).
+    /// A single larger record goes alone and is framed by the pusher. Each item counts with its whole entry: its fields
     /// and its occurrence (which repeats the title) exactly, the rest as `observationEntryOverhead`; the fact's envelope
     /// and the feed record count with the chunk.
     static let observationBytes = 240 << 10
@@ -16,9 +16,6 @@ extension FeedLibraryStore {
     static let observationEntryOverhead = 600
     /// A fact's envelope besides its items, at most (op and author IDs, sequence, type, times, the podcast target).
     static let observationFactOverhead = 2 << 10
-    /// An item larger than this, with its occurrence and entry, is never observed (nor one over half the fact bound the
-    /// server advertises, PROTOCOL §6.13): the server's own fetch covers it, and the outbox is never blocked by it.
-    static let observationItemLimit = 4 << 20
     /// How long a newly registered podcast's observations wait for its first canonical metadata (PROTOCOL §9.4).
     static let firstPopulationWait: Int64 = 10 * 60_000
 
@@ -121,13 +118,15 @@ extension FeedLibraryStore {
     /// first. Returns their op IDs.
     private func emitObservations(_ changed: [ServerDiscoveryBatch.Item], feedRecord: ContractJSON?, batchID: String, fetchTime: Int64,
                                   binding: PodcastBinding, _ s: RecordingSession) throws -> [String] {
-        // Within the bound the server advertises (PROTOCOL §6.13): an item, or the podcast's own record, too large for a fact
-        // of its own is not observed (the server's own fetch covers it); the log says so, and everything else is observed. The
-        // bound is read only when something is to be observed (an unchanged refresh observes nothing).
+        guard feedRecord != nil || !changed.isEmpty else { return [] }
+        // Keep each whole record within half the advertised fact bound (PROTOCOL §6.13). The server's own fetch
+        // covers larger records. The unframed target limits batching, never an individual record.
+        let factBound = s.writer.factBound
+        let recordLimit = factBound / 2
         var feedRecord = feedRecord
-        if let record = feedRecord, try record.canonicalBytes().count + Self.observationFactOverhead > min(Self.observationBytes, s.writer.factBound / 2) {
-            let bytes = try record.canonicalBytes().count
-            s.capture.afterCommit.append { $0.noteServerDiagnostic("too_large", "catalog.observe podcast record \(bytes) bytes: not observed") }
+        let feedBytes = try feedRecord?.canonicalBytes().count ?? 0
+        if feedRecord != nil, feedBytes > recordLimit || feedBytes + Self.observationFactOverhead > factBound {
+            s.capture.afterCommit.append { $0.noteServerDiagnostic("too_large", "catalog.observe podcast record \(feedBytes) bytes: not observed") }
             feedRecord = nil
         }
         var skipped = 0
@@ -172,7 +171,7 @@ extension FeedLibraryStore {
             }
             let occurrence = try ContractJSON.object(item.evidence.occurrence(item.key)).canonicalBytes().count
             let size = item.size + occurrence + Self.observationEntryOverhead
-            guard size <= min(Self.observationItemLimit, s.writer.factBound / 2) else { skipped += 1; continue }
+            guard size <= recordLimit else { skipped += 1; continue }
             var record: ContractObject = ["fields": item.fields]
             if let revision = canonical?["revision"]?.stringValue { record["base"] = .string(revision) }
             items.append((item, .object(record), size, wire))
@@ -180,14 +179,16 @@ extension FeedLibraryStore {
         guard feedRecord != nil || !items.isEmpty else { try noteObserved(notes, s); return [] }
         // Chunks within the fact bounds (PROTOCOL §15.2, §9.4), the feed record with the first.
         var chunks: [[(item: ServerDiscoveryBatch.Item, record: ContractJSON, size: Int, wire: String?)]] = [[]]
-        var bytes = try Self.observationFactOverhead + (feedRecord?.canonicalBytes().count ?? 0)
+        let chunkLimit = min(Self.observationBytes, factBound)
+        var bytes = Self.observationFactOverhead + (feedRecord == nil ? 0 : feedBytes)
         // One episode at most once a fact: a provisional release names its earlier release's
         // identity.
         var named = Set<String>()
         for entry in items {
             let name = entry.wire ?? "\(entry.item.key.kind)\u{0}\(entry.item.key.value)"
-            if !chunks[chunks.count - 1].isEmpty,
-               chunks[chunks.count - 1].count >= Self.observationItems || bytes + entry.size > Self.observationBytes || named.contains(name) {
+            // A podcast record alone is already a valid chunk (PROTOCOL §9.4).
+            if bytes > Self.observationFactOverhead,
+               named.count >= Self.observationItems || bytes + entry.size > chunkLimit || named.contains(name) {
                 chunks.append([]); bytes = Self.observationFactOverhead; named = []
             }
             chunks[chunks.count - 1].append(entry); bytes += entry.size; named.insert(name)

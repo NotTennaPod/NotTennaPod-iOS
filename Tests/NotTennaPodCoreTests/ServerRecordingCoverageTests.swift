@@ -235,7 +235,7 @@ import Testing
                 if let id = try await episode(f, &r) { _ = try await f.store.requestDownload(episodeID: id, directory: f.directory, enqueue: Bool.random(using: &r)) }
             },
             Mutator(name: "cancelDownload", owner: .recorded) { f, r, _ in
-                if let job = pick(try await f.store.downloadJobs(), &r) { _ = try await f.store.cancelDownload(id: job.id, deleteRemovesFromQueue: Bool.random(using: &r)) }
+                if let job = pick(try await f.store.downloadJobs(), &r) { _ = try await f.store.cancelDownload(id: job.id) }
             },
             Mutator(name: "requestMediaDeletion", owner: .recorded) { f, r, _ in
                 guard let id = try await episode(f, &r), try await f.store.episode(id: id)?.details.media != nil,

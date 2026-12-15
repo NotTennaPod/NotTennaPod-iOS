@@ -1,4 +1,5 @@
 """Per-run chapter refresh gate; empty late responses by default, optional successful rotation fixtures."""
+from fixture_ports import PORTS
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
@@ -40,8 +41,8 @@ class Handler(BaseHTTPRequestHandler):
                 with condition:state['completed']=True;condition.notify_all()
         elif url.path=='/media.mp3':self.reply('audio/mpeg',media)
         elif url.path=='/feed.xml':
-            data=(f'<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Dismissal parity</title><description>Chapter refresh cancellation</description><item><guid>{run}</guid><title>Chapter episode</title><enclosure url="http://127.0.0.1:18809/media.mp3" type="audio/mpeg" length="{len(media)}"/><podcast:chapters url="http://127.0.0.1:18809/chapters?run={run}&amp;count={20 if long_list else 3}" type="application/json+chapters"/></item></channel></rss>').encode()
+            data=(f'<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Dismissal parity</title><description>Chapter refresh cancellation</description><item><guid>{run}</guid><title>Chapter episode</title><enclosure url="http://127.0.0.1:{self.server.server_port}/media.mp3" type="audio/mpeg" length="{len(media)}"/><podcast:chapters url="http://127.0.0.1:{self.server.server_port}/chapters?run={run}&amp;count={20 if long_list else 3}" type="application/json+chapters"/></item></channel></rss>').encode()
             self.reply('application/rss+xml',data)
         else:self.send_error(404)
 
-ThreadingHTTPServer(('127.0.0.1',18809),Handler).serve_forever()
+ThreadingHTTPServer(('127.0.0.1',PORTS["chapter-dismissal"]),Handler).serve_forever()

@@ -263,6 +263,8 @@ import Testing
         private var log: [URLRequest] = []
         var requests: [URLRequest] { lock.withLock { log } }
         func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
+            // The server's version, asked before the first request that needs it: answered, and not one of the requests counted.
+            if request.url?.path == "/v1/info" { return .init(status: 200, body: Data(#"{"protocol":{"min":1,"max":2}}"#.utf8)) }
             lock.withLock { log.append(request) }
             return SynchronizationHTTPResponse(status: 200, body: Data("{}".utf8))
         }

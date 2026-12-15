@@ -12,7 +12,7 @@ final class ProxySettingsTests: XCTestCase {
         for _ in 0..<5 where !row.isHittable { app.scrollViews["libraryContent"].swipeUp() }
         XCTAssertTrue(row.isHittable); row.tap()
         app.buttons["proxyType"].tap(); app.buttons["proxyType-HTTP"].tap()
-        for (id, text) in [("proxyHost", "localhost"), ("proxyPort", "18790"), ("proxyUsername", "fixture-user")] {
+        for (id, text) in [("proxyHost", "localhost"), ("proxyPort", String(fixturePort("proxy"))), ("proxyUsername", "fixture-user")] {
             let field = app.textFields[id]
             for _ in 0..<4 where !field.isHittable { app.scrollViews["sourceMessageBody"].swipeUp() }
             field.tap(); field.typeTextSettled(text)
@@ -58,7 +58,7 @@ final class ProxySettingsTests: XCTestCase {
         for _ in 0..<5 where !row.isHittable { app.scrollViews["libraryContent"].swipeUp() }
         XCTAssertTrue(row.isHittable); row.tap()
         app.buttons["proxyType"].tap(); app.buttons["proxyType-HTTP"].tap()
-        for (id, text) in [("proxyHost", "localhost"), ("proxyPort", "18790"), ("proxyUsername", "fixture-user")] {
+        for (id, text) in [("proxyHost", "localhost"), ("proxyPort", String(fixturePort("proxy"))), ("proxyUsername", "fixture-user")] {
             let field = app.textFields[id]
             for _ in 0..<4 where !field.isHittable { app.scrollViews["sourceMessageBody"].swipeUp() }
             field.tap(); field.typeTextSettled(text)
@@ -96,7 +96,7 @@ final class ProxySettingsTests: XCTestCase {
                 if mode == "live-recovery" {
                     let deadline = ContinuousClock.now + .seconds(25)
                     var resumed = false
-                    var request = URLRequest(url: URL(string: "http://127.0.0.1:18790/recovery-status?session=\(identifier)")!)
+                    var request = URLRequest(url: URL(string: fixtureURL("proxy") + "/recovery-status?session=\(identifier)")!)
                     request.setValue("Basic " + Data("fixture-user:fixture-secret".utf8).base64EncodedString(), forHTTPHeaderField: "Proxy-Authorization")
                     while !resumed, ContinuousClock.now < deadline {
                         let (data, _) = try await URLSession.shared.data(for: request)

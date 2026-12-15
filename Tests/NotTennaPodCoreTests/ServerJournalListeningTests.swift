@@ -48,8 +48,8 @@ import Testing
     /// listening, a remote entry a minute and an hour later): the cut removes the remote entry and the history shows this
     /// phone's unexported save, which no remote cut can cover. Taking the unexported listening from what the row showed
     /// (the first revision, a mutation) keeps the removed remote time.
-    @Test(arguments: TestSeeds.pick([(5, Int64(60_000), false), (30, Int64(3_600_000), false), (5, Int64(60_000), true)],
-                                    short: [(5, Int64(60_000), false), (30, Int64(3_600_000), false)]))
+    @Test(arguments: [(5, Int64(60_000), false), (30, Int64(3_600_000), false)]
+          + (TestSeeds.full ? [(5, Int64(60_000), true)] : []))
     func aRemoteHistoryCutLeavesOnlyTheUnexportedListening(seconds: Int, later: Int64, mutated: Bool) async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store

@@ -10,6 +10,7 @@ public final class DownloadNetworkMonitor: @unchecked Sendable {
     private struct Waiter {
         let constraint: DownloadNetworkConstraint
         let invalidatedAfter: UInt64?
+        let continueOffline: Bool
         let continuation: CheckedContinuation<Void, any Error>
     }
     private struct State {
@@ -20,7 +21,7 @@ public final class DownloadNetworkMonitor: @unchecked Sendable {
         var listeners: [UUID: AsyncStream<DownloadNetworkState>.Continuation] = [:]
         var revision: UInt64 = 0
         var disconnectedRevision: UInt64 = 0
-        /// The last update an UNMETERED job may not continue across: a restricted network (`DownloadNetworkState.restricted`).
+        /// The last connected path that was restricted. An offline transition is tracked separately.
         var meteredRevision: UInt64 = 0
     }
     private enum OperationResult<Value: Sendable>: Sendable { case completed(Value), networkLost }
@@ -88,7 +89,7 @@ public final class DownloadNetworkMonitor: @unchecked Sendable {
         try await wait(constraint, invalidatedAfter: nil)
     }
 
-    public func perform<Value: Sendable>(under constraint: DownloadNetworkConstraint,
+    public func perform<Value: Sendable>(under constraint: DownloadNetworkConstraint, continueOffline: Bool = false,
                                          operation: @escaping @Sendable () async throws -> Value) async throws -> Value {
         try Task.checkCancellation()
         guard let revision = state.withLock({ state -> UInt64? in
@@ -103,42 +104,43 @@ public final class DownloadNetworkMonitor: @unchecked Sendable {
                     return .completed(try await operation())
                 }
                 group.addTask {
-                    try await self.wait(constraint, invalidatedAfter: revision)
+                    try await self.wait(constraint, invalidatedAfter: revision, continueOffline: continueOffline)
                     return .networkLost
                 }
                 switch try await group.next()! {
                 case .completed(let value):
                     try Task.checkCancellation()
-                    if self.invalidated(constraint, after: revision) { throw DownloadNetworkInterruption.constraintsChanged }
+                    if self.invalidated(constraint, after: revision, continueOffline: continueOffline) { throw DownloadNetworkInterruption.constraintsChanged }
                     return value
                 case .networkLost: throw DownloadNetworkInterruption.constraintsChanged
                 }
             }
         } catch {
             try Task.checkCancellation()
-            if invalidated(constraint, after: revision) { throw DownloadNetworkInterruption.constraintsChanged }
+            if invalidated(constraint, after: revision, continueOffline: continueOffline) { throw DownloadNetworkInterruption.constraintsChanged }
             throw error
         }
     }
 
-    private func invalidated(_ constraint: DownloadNetworkConstraint, after revision: UInt64) -> Bool {
-        state.withLock { Self.lossRevision(constraint, $0) > revision }
+    private func invalidated(_ constraint: DownloadNetworkConstraint, after revision: UInt64, continueOffline: Bool) -> Bool {
+        state.withLock { Self.lossRevision(constraint, $0, continueOffline: continueOffline) > revision }
     }
 
-    private static func lossRevision(_ constraint: DownloadNetworkConstraint, _ state: State) -> UInt64 {
-        constraint == .connected ? state.disconnectedRevision : max(state.disconnectedRevision, state.meteredRevision)
+    private static func lossRevision(_ constraint: DownloadNetworkConstraint, _ state: State, continueOffline: Bool) -> UInt64 {
+        // A media transfer may ride out a transient outage. A connected path it cannot use always stops it.
+        max(continueOffline ? 0 : state.disconnectedRevision, constraint == .unmetered ? state.meteredRevision : 0)
     }
 
-    private func wait(_ constraint: DownloadNetworkConstraint, invalidatedAfter: UInt64?) async throws {
+    private func wait(_ constraint: DownloadNetworkConstraint, invalidatedAfter: UInt64?, continueOffline: Bool = false) async throws {
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 let immediate: Result<Void, any Error>? = state.withLock { state in
                     if Task.isCancelled { return .failure(CancellationError()) }
                     if let revision = invalidatedAfter {
-                        if Self.lossRevision(constraint, state) > revision { return .success(()) }
+                        if Self.lossRevision(constraint, state, continueOffline: continueOffline) > revision { return .success(()) }
                     } else if let network = state.network, constraint.permits(network) { return .success(()) }
-                    state.waiters[id] = Waiter(constraint: constraint, invalidatedAfter: invalidatedAfter, continuation: continuation)
+                    state.waiters[id] = Waiter(constraint: constraint, invalidatedAfter: invalidatedAfter, continueOffline: continueOffline, continuation: continuation)
                     return nil
                 }
                 if let immediate { continuation.resume(with: immediate) }
@@ -154,9 +156,9 @@ public final class DownloadNetworkMonitor: @unchecked Sendable {
             state.network = network
             state.revision += 1
             if !network.connected { state.disconnectedRevision = state.revision }
-            if network.restricted { state.meteredRevision = state.revision }
+            if network.connected && network.restricted { state.meteredRevision = state.revision }
             let ready = state.waiters.filter { _, waiter in
-                if let revision = waiter.invalidatedAfter { return Self.lossRevision(waiter.constraint, state) > revision }
+                if let revision = waiter.invalidatedAfter { return Self.lossRevision(waiter.constraint, state, continueOffline: waiter.continueOffline) > revision }
                 return waiter.constraint.permits(network)
             }
             for id in ready.keys { state.waiters[id] = nil }

@@ -29,8 +29,8 @@ import Testing
     }
 
     /// A phone with the five-episode podcast, its catalog arrived.
-    static func subscribed(_ world: ExchangeWorld, _ name: String = "A") async throws -> (phone: DevicePhone, ids: [Int64]) {
-        let phone = try await world.device(name)
+    static func subscribed(_ world: ExchangeWorld, _ name: String = "A", protocol1: Bool = false) async throws -> (phone: DevicePhone, ids: [Int64]) {
+        let phone = try await world.device(name, protocol1: protocol1)
         let feed = try await phone.store.insert(Agreement.fetched(world.url("one.xml"), title: "One", prefix: "one", count: 5))
         try await waitForCatalog(phone, feedID: feed.id)
         return (phone, feed.episodes.map(\.id).sorted())

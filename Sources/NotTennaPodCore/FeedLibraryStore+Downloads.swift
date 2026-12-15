@@ -60,7 +60,7 @@ extension FeedLibraryStore {
             var job = LibraryDownloadJob(id: id, episodeID: episodeID, source: source,
                                          destination: retained?.destination ?? directory.appendingPathComponent("episode-\(episodeID)-download-\(id).media"),
                                          enqueuedByDownload: shouldEnqueue, createdAt: now, state: .waiting, attempts: 0, updatedAt: now,
-                                         networkConstraint: networkConstraint)
+                                         networkConstraint: networkConstraint, automatic: automatic)
             job.representation = retained?.representation
             job.fileResetRequired = retained?.fileResetRequired
             try saveDownloadJob(job)
@@ -157,11 +157,10 @@ extension FeedLibraryStore {
         }
     }
 
-    public func cancelDownload(id: Int64, callerEpisodeID: Int64? = nil,
-                               deleteRemovesFromQueue: Bool = false, now: Date = Date()) throws -> Bool {
+    public func cancelDownload(id: Int64, callerEpisodeID: Int64? = nil, now: Date = Date()) throws -> Bool {
         try Task.checkCancellation()
         _ = try milliseconds(now)
-        return try write(.queueRemove(.downloadDeleted), now: now) {
+        return try write(.local, now: now) {
             guard var job = try loadDownloadJob(id), job.state.isActive else { return false }
             let episodeID = callerEpisodeID ?? job.episodeID
             guard var episode = try loadEpisode(episodeID) else {
@@ -174,8 +173,7 @@ extension FeedLibraryStore {
             let feedID = try database.scalar("SELECT feed_id FROM episodes WHERE id = ?", [.integer(episode.id)])
             let callerFile = episodeID == job.episodeID ? job.destination
                 : episode.userState.localFileURL.map { URL(fileURLWithPath: $0) }
-            let fileExisted = callerFile.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-            if fileExisted, let callerFile {
+            if let callerFile, FileManager.default.fileExists(atPath: callerFile.path) {
                 guard let feed = try loadFeedHeader(feedID) else { throw FeedLibraryError.missingFeed(feedID) }
                 try appendEffect(.init(feedID: feedID, date: now,
                                        kind: .deleteDownloadFile(file: callerFile, episode: episode, source: feed.source,
@@ -186,12 +184,6 @@ extension FeedLibraryStore {
                     episode.userState.downloadDate = nil
                     episode.details.media?.hasEmbeddedPicture = false
                 }
-            }
-            let history = try downloadJobs(activeOnly: false)
-            if history.contains(where: { $0.source.utf16.elementsEqual(job.source.utf16) && $0.enqueuedByDownload })
-                || (fileExisted && deleteRemovesFromQueue) {
-                let queue = try loadQueue().filter { $0.id != episode.id }
-                try saveQueue(queue)
             }
             episode.userState.autoDownloadEnabled = false
             try saveEpisode(episode, feedID: feedID, scope: .media)

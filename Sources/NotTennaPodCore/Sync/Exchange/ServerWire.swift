@@ -131,6 +131,8 @@ struct ServerSlot: Sendable, Equatable {
 struct ServerCommit: Sendable {
     var epoch: Int64
     var seq: Int64
+    /// The commit it applies over: the one before it, or a delta snapshot's `since` (the phone's own, never on the wire).
+    var predecessor: Int64
     var accepted: [ServerAcceptedEntry]
     var decisions: [ServerDecision]
     var slots: [ServerSlot]
@@ -140,7 +142,7 @@ struct ServerCommit: Sendable {
         guard let epoch = json["epoch"]?.integerValue, let seq = json["seq"]?.integerValue else {
             throw ServerWireError.invalid("commit")
         }
-        self.epoch = epoch; self.seq = seq
+        self.epoch = epoch; self.seq = seq; predecessor = seq - 1
         accepted = try (json["accepted"]?.arrayValue ?? []).map(ServerAcceptedEntry.init)
         decisions = try (json["decisions"]?.arrayValue ?? []).map(ServerDecision.init)
         slots = try (json["slots"]?.arrayValue ?? []).map(ServerSlot.init)
@@ -148,8 +150,8 @@ struct ServerCommit: Sendable {
     }
 
     init(epoch: Int64, seq: Int64, accepted: [ServerAcceptedEntry] = [], decisions: [ServerDecision] = [],
-         slots: [ServerSlot] = [], records: [ServerRecord] = []) {
-        self.epoch = epoch; self.seq = seq; self.accepted = accepted; self.decisions = decisions
+         slots: [ServerSlot] = [], records: [ServerRecord] = [], predecessor: Int64? = nil) {
+        self.epoch = epoch; self.seq = seq; self.predecessor = predecessor ?? seq - 1; self.accepted = accepted; self.decisions = decisions
         self.slots = slots; self.records = records
     }
 }

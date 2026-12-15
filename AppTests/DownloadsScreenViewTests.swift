@@ -15,6 +15,50 @@ struct DownloadsScreenViewTests {
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition())
     }
+    @Test func fifthDownloadShowsAWaitingRingAndCanBeCancelled() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let server = try await LoopbackHTTPServer.start { _ in nil }
+        defer { server.stop() }
+        let store = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
+        let network = DownloadNetworkMonitor(startMonitoring: false)
+        network.update(.init(connected: true, metered: false, cellular: false))
+        let downloads = DownloadCoordinator(store: store, directory: root.appendingPathComponent("media"), network: network)
+        do {
+            let episodes = (1...5).map { id in
+                ParsedEpisode(identifier: "\(id)", title: "Episode \(id)", media: .init(url: server.url.appendingPathComponent("\(id)").absoluteString, size: 100))
+            }
+            _ = try await store.insert(.init(feed: .init(format: .rss, title: "Downloads", episodes: episodes),
+                source: server.url.absoluteString, responseURL: server.url, validator: nil, permanentRedirectURL: nil))
+            for id: Int64 in 1...5 { try await downloads.requestBatch(episodeID: id) }
+            try await wait { server.requests.count >= 4 }
+            try await downloads.refresh()
+            let navigation = try NavigationPreferenceStore(file: root.appendingPathComponent("navigation.json"))
+            var preferences = navigation.value
+            preferences.defaultPage = NavigationDestination.downloads.rawValue
+            try navigation.update(preferences)
+            let controller = LibraryViewController(library: store, startupError: nil, downloads: downloads, playback: nil,
+                timeDisplayPreferences: nil, navigationPreferences: navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
+            try await withViewTestWindow { host, _ in
+                host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
+                defer { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
+                controller.view.frame = host.view.bounds
+                await controller.reloadLibrary()?.value
+                controller.view.layoutIfNeeded()
+                let button: UIButton = try #require(find("episode-action-5", in: controller.view))
+                #expect(button.accessibilityLabel == Appearance.text("cancel_download_label"))
+                #expect(button.accessibilityValue == Appearance.text("queued_label"))
+                let ring = try #require(button.subviews.compactMap { $0 as? DownloadRingView }.first)
+                #expect(ring.indeterminate)
+                button.sendActions(for: .touchUpInside)
+                try await wait { downloads.jobs.first { $0.episodeID == 5 }?.state == .cancelled }
+                #expect(server.requests.count == 4)
+            }
+            await downloads.stop(); try await store.close()
+        } catch { await downloads.stop(); try? await store.close(); throw error }
+    }
+
     @Test func crossFeedSelectionUsesVisibleDownloadsAndCancelsActiveJobsWithoutDeletingOtherEpisodes() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("DownloadsSelection-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

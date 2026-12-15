@@ -22,6 +22,8 @@ public struct LibraryDownloadJob: Codable, Equatable, Sendable {
     public var logs: [DownloadAttemptLog]?
     public var representation: MediaDownloadRepresentation?
     public var networkConstraint: DownloadNetworkConstraint?
+    /// Older jobs have no origin and keep the priority of a manual request.
+    var automatic: Bool?
     /// Attempts that were stopped (network constraint lost, app stopped or relaunched) instead of
     /// ending in a result. `attempts` stays the fencing identity; only the other attempts count toward
     /// the three-attempt budget and the 30 s / 60 s retry delays. Android lets every stop consume an

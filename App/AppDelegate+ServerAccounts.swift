@@ -152,7 +152,7 @@ extension AppDelegate {
         }
         let proxy = proxyNetwork?.sharedConfiguration()
         let hints = ServerEventStream(base: base, proxy: proxy?.isConfigured == true ? proxy : nil, userAgent: HTTPUserAgent.current,
-                                      allowsMobile: allowsMobile, token: token)
+                                      allowsMobile: allowsMobile, protocolVersion: { try await transport.protocolVersion() }, token: token)
         let scheduler = ServerSyncScheduler(engine: engine, hints: hints, outbox: { await store.serverOutboxChanges() }, network: network,
                                             eligibility: eligibility, snapshotsNeedForeground: true)
         scheduler.callbacks.reported = { [weak self] report in
@@ -163,8 +163,7 @@ extension AppDelegate {
         scheduler.callbacks.networkWaitChanged = { [weak self] wait in self?.serverAccounts?.networkWaitChanged(wait) }
         // Work started in the background (a pause on the lock screen pushes its position) asks for granted time.
         scheduler.callbacks.workStarted = { [weak self] in self?.backgroundWork.workStarted() }
-        // A remote position waiting for the player's paused episode is adopted after each catch-up and at each pause
-        // (PROTOCOL §8.6); sync never moves playing audio.
+        // One idle player follows the latest listen and any waiting position (§8.6–7).
         let adoption = playback.map { ServerPlaybackAdoption(store: store, playback: $0) }
         // At most once a second during catch-up (PROTOCOL §6.8), and only when a sync step changed something the screens
         // show (its exact change set); each screen coalesces its own reloads.

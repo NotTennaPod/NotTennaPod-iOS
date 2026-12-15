@@ -8,7 +8,7 @@ final class FeedPreviewTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
         app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap()
-        let source = "http://127.0.0.1:18774/preview.xml?run=playback-\(UUID())"
+        let source = fixtureURL("preview") + "/preview.xml?run=playback-\(UUID())"
         func open() {
             app.buttons["addRSS"].tap()
             let address = app.textFields["rssAddress"]
@@ -37,7 +37,7 @@ final class FeedPreviewTests: XCTestCase {
     @MainActor func testPreviewPersistsEpisodeActionsNavigatesInformationAndSubscribesWithRefresh() async throws {
         continueAfterFailure = false
         let app = XCUIApplication(), key = UUID().uuidString
-        let path = "/preview.xml?run=\(key)", source = "http://127.0.0.1:18774" + path
+        let path = "/preview.xml?run=\(key)", source = fixtureURL("preview") + path
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
@@ -88,7 +88,7 @@ final class FeedPreviewTests: XCTestCase {
         XCTAssertTrue(app.buttons["feedInformation"].waitUntilExists(timeout: 5)); XCTAssertFalse(app.buttons["subscribeFeed"].exists)
     }
     @MainActor private func requestCount(_ path: String) async throws -> Int {
-        let (data, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18774/counts")!)
+        let (data, _) = try await URLSession.shared.data(from: URL(string: fixtureURL("preview") + "/counts")!)
         return try JSONDecoder().decode([String: Int].self, from: data)[path] ?? 0
     }
 }

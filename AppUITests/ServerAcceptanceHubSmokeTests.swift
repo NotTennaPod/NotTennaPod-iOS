@@ -8,8 +8,8 @@ import XCTest
 @MainActor final class ServerAcceptanceHubSmokeTests: XCTestCase {
     private let app = XCUIApplication()
     private let library = UUID().uuidString
-    private let server = "http://127.0.0.1:18830"
-    private let hub = URL(string: "http://127.0.0.1:18831")!
+    private var server: String { fixtureURL("server") }
+    private var hub: URL { URL(string: fixtureURL("ntp-server"))! }
 
     override func setUp() {
         continueAfterFailure = false

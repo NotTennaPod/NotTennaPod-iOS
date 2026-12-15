@@ -27,6 +27,46 @@ import Testing
         try #require(try await phone.store.episode(id: episode)).userState
     }
 
+    @Test func lastListenOnAnotherPhoneChangesTheSelectionAndPlayContinuesThere() async throws {
+        try await ServerSyncSchedulingServerTests.inWorld { world in
+            let (a, c, _, ids, _) = try await Concurrency.twoPhones(world)
+            let remote = try await Concurrency.same(ids[2], from: a, on: c)
+            let engine = Engine()
+            let playback = Self.player(a, engine)
+            let adoption = ServerPlaybackAdoption(store: a.store, playback: playback)
+            try await Self.load(playback, engine, ids[1])
+            let playerC = StorePlayer(c.store, realTime: ())
+            try await playerC.load(remote)
+            try await playerC.play()
+            try await playerC.listen(120, every: 60)
+            try await playerC.pause()
+            await c.exchange()
+            await a.exchange()
+            let first = try await Self.state(a, ids[1]), second = try await Self.state(a, ids[2])
+            let queue = try await a.store.queueEpisodeIDs()
+            adoption.attempt()
+            await adoption.settle()
+            #expect(playback.systemSnapshot?.identity.episodeID == ids[2])
+            #expect(playback.sample?.positionMilliseconds == 120_000)
+            #expect(!engine.wantsPlayback && engine.generation == nil)
+            #expect(try await Self.state(a, ids[1]) == first)
+            #expect(try await Self.state(a, ids[2]) == second)
+            #expect(try await a.store.queueEpisodeIDs() == queue)
+            try await playback.play()
+            engine.ready()
+            try await playback.awaitPendingOperations()
+            #expect((119_200...120_000).contains(engine.position) && engine.wantsPlayback, "the ordinary short rewind")
+            engine.advance(to: 130_000)
+            try await playback.pause()
+            await a.exchange()
+            await c.exchange()
+            // The other phone still has this episode selected. Its paused player applies §8.6.
+            #expect(try await playerC.adopt() == 130_000)
+            try await Concurrency.converge(world, [a, c], "follow the last listen, play and pause")
+            #expect(try await Self.state(a, ids[2]).positionMilliseconds == 130_000)
+        }
+    }
+
     /// An episode loaded paused and never played, then left for another: its leave records the history mark only, and
     /// nothing local invents listening (no last-played date, no played time, still new).
     @Test func leavingANeverPlayedPausedLoadMustNotCreateListeningTime() async throws {

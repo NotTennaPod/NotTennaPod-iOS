@@ -415,7 +415,7 @@ extension FeedLibraryStore {
             var result = ServerUnitResult(seq: input.commit.seq)
             let live = try serverExchangeState().cursor
             if let live, live.logID == input.cursor.logID, input.commit.seq <= live.seq { result.alreadyApplied = true; return result }
-            guard let live, live.logID == input.cursor.logID, input.commit.seq == live.seq + 1 else {
+            guard let live, live.logID == input.cursor.logID, input.commit.predecessor == live.seq else {
                 throw ServerApplyError.outOfOrder(live: live?.seq, commit: input.commit.seq)
             }
             // Admitted only while nobody started using the app since it was allowed.
@@ -563,7 +563,7 @@ extension ServerSyncEngine {
                 let what = "commit \(input.commit.seq): \(kept.unitWork) row writes"
                 // A unit over the budget is staged only when it may run (and admitted again just before its switch).
                 if kept.large, !(await largePublicationMayRun(&report, what, work: kept.unitWork)) {
-                    deferredUnit = (input.cursor.logID, input.commit.seq, kept.unitWork)
+                    deferredUnit = (input.cursor.logID, input.commit.predecessor, input.commit.seq, kept.unitWork)
                     return nil
                 }
                 if !kept.staged {
@@ -591,7 +591,7 @@ extension ServerSyncEngine {
                 // in the background while audio plays, within the background budget).
                 if kept.large || deferredOnce {
                     guard let allowed = await largePublicationTicket(&report, what, work: kept.unitWork) else {
-                        deferredUnit = (input.cursor.logID, input.commit.seq, kept.unitWork)
+                        deferredUnit = (input.cursor.logID, input.commit.predecessor, input.commit.seq, kept.unitWork)
                         return nil
                     }
                     ticket = allowed
@@ -620,7 +620,7 @@ extension ServerSyncEngine {
                 // Someone started using the app (or audio started) while it waited for the store: it waits, kept.
                 let unitWork = keptShadow?.unitWork ?? 0
                 if !(await largePublicationMayRun(&report, "commit \(input.commit.seq): \(unitWork) row writes", work: unitWork)) {
-                    deferredUnit = (input.cursor.logID, input.commit.seq, unitWork)
+                    deferredUnit = (input.cursor.logID, input.commit.predecessor, input.commit.seq, unitWork)
                     return nil
                 }
             } catch ServerApplyError.deferred(let reason) {

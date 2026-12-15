@@ -48,7 +48,7 @@ final class EpisodeDownloadButton: UIButton {
         }
         icon.image = UIImage(named: imageName)
         accessibilityLabel = Appearance.text(label)
-        accessibilityValue = downloading ? "\(percent)%" : nil
+        accessibilityValue = downloading ? (presentation.downloadIndeterminate ? Appearance.text("queued_label") : "\(percent)%") : nil
         ring.update(presentation.downloadProgress, indeterminate: presentation.downloadIndeterminate)
     }
 
@@ -67,7 +67,7 @@ final class DownloadRingView: UIView {
     }
     private var percentage: Float?
     private var target: Float = 0
-    private var indeterminate = false
+    private(set) var indeterminate = false
     private var displayLink: CADisplayLink?
     private let tick = Tick()
 

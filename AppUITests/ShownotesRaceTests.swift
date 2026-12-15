@@ -8,7 +8,7 @@ final class ShownotesRaceTests: XCTestCase {
         app.launch()
         addTeardownBlock { @MainActor in app.terminate() }
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/shownotes-race.xml")
+        app.subscribe(to: fixtureURL("listening") + "/shownotes-race.xml")
 
         func label(_ element: XCUIElement, _ value: String) {
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(

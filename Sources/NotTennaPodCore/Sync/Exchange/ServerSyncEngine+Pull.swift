@@ -22,6 +22,10 @@ enum ServerPullReach: Equatable, Sendable {
 extension ServerSyncEngine {
     @discardableResult
     func pull(_ report: inout ServerExchangeReport) async throws -> ServerPullReach {
+        // A `state` snapshot activated before an interruption, or whose unit applied since, finishes first.
+        try await finishStateActivation()
+        // A reconnection whose cursor the server no longer serves takes what changed by a `state` snapshot (PROTOCOL §17.9).
+        if let since = try await reconnectionSnapshotSince() { return try await stateCatchUp(since: since, &report) }
         for attempt in 0..<2 {
             do {
                 let (count, reach) = try await pullView()
@@ -78,6 +82,11 @@ extension ServerSyncEngine {
             var body: ContractObject = ["cursor": .string(spool.state.from), "install_id": .string(state.installID),
                                         "acked_install_seq": .integer(state.acked)]
             if let page = spool.state.next { body["page"] = .string(page) }
+            try stampMember(&body)
+            // The recovery floor this library last pruned on (PROTOCOL §17.10): the server's cut answers are exact through it.
+            if speaksProtocol2, let floor = try archive.appliedRecoveryFloor() { body["pruned_through"] = [.integer(floor.epoch), .integer(floor.seq)] }
+            // A reconnection's pull is not checked for absence (PROTOCOL §17.10).
+            if speaksProtocol2, try archive.reconnection() != nil { body["reconnect"] = true }
             let answer = try await ServerRequestRefused.mapping(.pull) { try await transport.pull(.object(body)) }
             guard let encoded = answer["head"]?.stringValue, (try? SyncCursor(encoded: encoded)) != nil else {
                 throw ServerPullError.verificationFailed("a page without a head")
@@ -113,23 +122,44 @@ extension ServerSyncEngine {
             throw ServerPullError.verificationFailed("the chain ends at \(seq), not the head \(head.seq)")
         }
         guard onChain else { throw ServerPullError.verificationFailed("the kept view does not hold the cursor \(cursor.seq)") }
-        guard seq > cursor.seq else { return (0, .head) }
+        // The stamp of the head the view reached, stored once its commits are archived (PROTOCOL §17.8).
+        let last = try spool.pageJSON(spool.state.pages - 1)
+        guard seq > cursor.seq else {
+            try await noteStamp(last["sync_stamp"], horizon: last["floor"]?["horizon"])
+            try notePulledFloor(last["floor"])
+            return (0, .head)
+        }
         // Pass 2: archive every commit of the verified view after the cursor, in order, in bounded transactions (a
         // playback save never waits behind a long archive write). Cut off here, what was archived applies first next time.
         var count = 0
         let now = now()
         digest = ContractHex.decode(from.digest) ?? []
-        try forEachCommit(spool) { json in
+        // A protocol-2 library keeps each pulled commit's record keys and seal for a later fork (PROTOCOL §17.18), and the
+        // server's cut answers (§17.12); the keys are recorded before the commit is archived, so none is ever missing.
+        let ledger = try archive.forkFloor() != nil
+        try forEachCommit(spool, evidence: { kind, body in
+            guard ledger else { return }
+            if kind == "seal", let seq = body["seq"]?.integerValue, let sealed = body["digest"]?.stringValue {
+                try archive.holdCommit(seq: seq, digest: sealed, seal: body)
+            } else if kind == "cut_coverage" {
+                try archive.recordCutCoverage(body)
+            }
+        }) { json in
             try Task.checkCancellation()
             digest = try Self.nextDigest(digest, json)
             guard let commit = try? ServerCommit(json) else { throw ServerPullError.verificationFailed("a malformed commit \(json["seq"]?.integerValue ?? -1)") }
             guard commit.seq > cursor.seq else { return }
-            try archive.archiveBounded(commit, body: json, cursor: try SyncCursor(logID: head.logID, epoch: commit.epoch, seq: commit.seq,
+            if ledger { try archive.recordPulledCommit(seq: commit.seq, digest: ContractHex.encode(digest), keys: commit.records.map(\.key), seal: nil) }
+            // The cursor names the server's epoch (its head's), not the epoch the commit was made in: after a restore the
+            // commits before it keep their own, and a cursor naming one would be refused (PROTOCOL §6.3).
+            try archive.archiveBounded(commit, body: json, cursor: try SyncCursor(logID: head.logID, epoch: head.epoch, seq: commit.seq,
                                                                                   digest: ContractHex.encode(digest)), now: now)
             count += 1
         }
         pullWatermark = spool.state.watermark
         try crash("pull.archived")
+        try await noteStamp(last["sync_stamp"], horizon: last["floor"]?["horizon"])
+        try notePulledFloor(last["floor"])
         log("pull", "\(count) commits to \(head.seq)")
         return (count, .head)
     }
@@ -142,9 +172,11 @@ extension ServerSyncEngine {
         return next
     }
 
-    /// The commits of spooled pages in order, a commit larger than a page reassembled from its parts. A kept page that is
-    /// missing, damaged or does not decode makes the view useless (`ServerPullError`): it is discarded and pulled again.
-    private func forEachCommit(_ spool: ServerPullSpool, _ body: (ContractJSON) throws -> Void) throws {
+    /// The commits of spooled pages in order, a commit larger than a page reassembled from its parts; a protocol-2 page's
+    /// `{seal}` and `{cut_coverage}` items to `evidence`, by kind, after the commit they follow. A kept page that is missing,
+    /// damaged or does not decode makes the view useless (`ServerPullError`): it is discarded and pulled again.
+    private func forEachCommit(_ spool: ServerPullSpool, evidence: (String, ContractJSON) throws -> Void = { _, _ in },
+                               _ body: (ContractJSON) throws -> Void) throws {
         var parts: (seq: Int64, count: Int64, next: Int64, bytes: [UInt8])?
         for page in 0..<spool.state.pages {
             let decoded = try spool.pageJSON(page)
@@ -152,6 +184,11 @@ extension ServerSyncEngine {
                 if let commit = item["commit"] {
                     guard parts == nil else { throw ServerPullError.verificationFailed("an unfinished framed commit") }
                     try body(commit)
+                    continue
+                }
+                if let kind = ["seal", "cut_coverage"].first(where: { item[$0] != nil }), let value = item[kind] {
+                    guard parts == nil else { throw ServerPullError.verificationFailed("an unfinished framed commit") }
+                    try evidence(kind, value)
                     continue
                 }
                 guard let part = item["commit_part"], let seq = part["seq"]?.integerValue, let index = part["part_index"]?.integerValue,
@@ -300,6 +337,7 @@ struct ServerPullSpool {
         case let error as ServerExchangeError:
             switch error {
             case .server(let status, let code, _): return !(code == "server_busy" || status == 429 || (500...599).contains(status))
+            case .historyExpired, .lineageUnknown: return true
             case .notAServer, .unreachable, .timedOut, .noToken, .networkNotPermitted: return false
             }
         default: return false

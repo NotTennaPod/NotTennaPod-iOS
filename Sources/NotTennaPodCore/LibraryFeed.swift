@@ -133,14 +133,15 @@ public struct LibraryFeed: Equatable, Codable, Sendable {
     public var id: Int64
     public var source: String
     public private(set) var metadata: ParsedFeed
-    /// Explicit import provenance, independent of failed/zero refresh timestamps.
-    /// Missing in legacy records preserves their established parsed format.
+    /// Whether no feed document this device parsed gave the feed its type (an OPML or Android import's placeholder, a
+    /// server podcast this device has not refreshed), independent of failed/zero refresh timestamps; a successful parsed
+    /// refresh clears it. Missing in legacy records preserves their established parsed format.
     private var sourceTypeAbsent: Bool?
     public var sourceFeedType: String? {
         guard !source.isLocalFeedSource, sourceTypeAbsent != true else { return nil }
         return metadata.format.rawValue
     }
-    mutating func markImportedPlaceholder() { sourceTypeAbsent = true }
+    mutating func markTypeUnknown() { sourceTypeAbsent = true }
     public var episodes: [LibraryEpisode]
     public var customTitle: String?
     public var subscriptionState: FeedSubscriptionState = .subscribed

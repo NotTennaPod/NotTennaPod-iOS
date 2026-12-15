@@ -42,15 +42,18 @@ import AVFoundation
     }
     public var reading: PlaybackEngineReading? {
         guard let generation, let commandID else { return nil }
-        if let value = selected.reading, value.generation == backendGeneration {
+        let backendReading = selected.reading
+        if let value = backendReading, value.generation == backendGeneration {
             let value = translated(value)
             if value.commandID == commandID { return value }
         }
+        // A failure or media services reset can drop the reading before unload. The fallback
+        // position alone cannot confirm a pending Picture in Picture seek.
         return .init(generation: generation, commandID: commandID,
                      sample: .init(positionMilliseconds: position, durationMilliseconds: duration,
                                    status: wantsPlayback ? .playing : .paused),
                      buffering: wantsPlayback && !backendPrepared, speed: speed,
-                     skipSilence: silence, isPrepared: backendPrepared)
+                     skipSilence: silence, isPrepared: backendPrepared && backendReading != nil)
     }
 
     private let local: any PlaybackEngine

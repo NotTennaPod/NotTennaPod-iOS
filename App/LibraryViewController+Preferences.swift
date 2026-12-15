@@ -227,7 +227,7 @@ extension LibraryViewController {
                 return
             }
             switch action {
-            case .serverPassword, .startOver, .log, .attention, .keptLibraries, .previousLibrary, .stopPlayback:
+            case .serverPassword, .startOver, .log, .attention, .keptLibraries, .previousLibrary, .stopPlayback, .useServerLibrary:
                 performServerAction(action, page: serverPage, presentation: presentation)
             case .choose:
                 // While keeping a library at logout, the provider choice opens only once the Keep has finished (PROTOCOL §15.5).

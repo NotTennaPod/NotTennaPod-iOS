@@ -28,13 +28,13 @@ extension ServerSyncEngine {
             guard let live = state.cursor else { return false }
             if let pause = state.pause, !pause.pullsContinue { report.pause = pause; return false }
             if let through, live.seq >= through { return false }
-            if let deferred = deferredUnit, deferred.logID == live.logID, deferred.seq == live.seq + 1,
+            if let deferred = deferredUnit, deferred.logID == live.logID, deferred.after == live.seq,
                !(await largePublicationMayRun(&report, "commit \(deferred.seq): about \(deferred.unit) row writes", work: deferred.unit)) { return false }
             guard let next = try archive.nextPendingCommit(after: live.seq) else {
                 try archive.dropPendingCommits(through: live.seq, logID: live.logID)
                 return true
             }
-            guard next.cursor.logID == live.logID, next.commit.seq == live.seq + 1 else {
+            guard next.cursor.logID == live.logID, next.commit.predecessor == live.seq else {
                 // A commit of another lineage, or one missing: the archive's pending commits are pulled again.
                 try archive.dropPendingCommits(through: Int64.max, logID: live.logID)
                 log("apply", "dropped pending commits after \(live.seq)")
@@ -75,7 +75,7 @@ extension ServerSyncEngine {
         // it again at every exchange would spend the processor the player shares (PROTOCOL §6.8). It is built when it may run.
         // A new podcast's rows are staged in bounded transactions, so only the rest counts.
         if unitEstimate > publishWorkLimit, !(await largePublicationMayRun(&report, "commit \(input.commit.seq): about \(unitEstimate) row writes", work: unitEstimate)) {
-            deferredUnit = (input.cursor.logID, input.commit.seq, unitEstimate)
+            deferredUnit = (input.cursor.logID, input.commit.predecessor, input.commit.seq, unitEstimate)
             return nil
         }
         deferredUnit = nil

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import SQLite3
 import Testing
 @testable import NotTennaPodCore
 
@@ -25,7 +26,7 @@ final class ExchangeWorld: @unchecked Sendable {
             return .init(headers: ["Content-Type": "application/rss+xml"],
                          body: Data(ServerAgreementTests.rss(title: feed.title, prefix: feed.prefix, count: feed.count).utf8))
         }
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ExchangeWorld-\(UUID())")
+        let root = ExchangeServer.throwaway.appendingPathComponent("ExchangeWorld-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         do { try await server.setUp() }
         catch { loopback.stop(); server.stop(); throw error }
@@ -56,9 +57,13 @@ final class ExchangeWorld: @unchecked Sendable {
     func url(_ path: String) -> String { "http://127.0.0.1:\(feeds.url.port!)/\(path)" }
 
     /// A new phone: an installation signed in, its library provisioned and attached to the account's snapshot.
-    /// `network`: the app's network gate in its HTTP transport (nil: none, every request may go).
-    func attach(_ name: String, recoverable: Bool = false, network: (any ServerSyncNetworkGate)? = nil) async throws -> ExchangePhone {
-        let phone = try await ExchangePhone.attach(self, name: name, recoverable: recoverable, network: network)
+    /// `network`: the app's network gate in its HTTP transport (nil: none, every request may go). `protocol1`: the server it
+    /// sees speaks protocol 1 only (`Protocol1Server`). `stateAttach`: the server answers the first attachment as it answers
+    /// it for a compacted account, by a full `state` snapshot and refuses protocol 1 (`CompactedServer`).
+    func attach(_ name: String, recoverable: Bool = false, network: (any ServerSyncNetworkGate)? = nil,
+                protocol1: Bool = false, stateAttach: Bool = false) async throws -> ExchangePhone {
+        let phone = try await ExchangePhone.attach(self, name: name, recoverable: recoverable, network: network, protocol1: protocol1,
+                                                   stateAttach: stateAttach)
         phones.append(phone)
         return phone
     }
@@ -110,7 +115,15 @@ final class ExchangeServer: @unchecked Sendable {
     var base: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var data: URL { directory.appendingPathComponent("data") }
 
-    private init(port: UInt16, directory: URL) { self.port = port; self.directory = directory }
+    /// How far the server's clock runs ahead of this Mac's (`--dev-clock-offset`), kept across launches: the days a test lets
+    /// pass on the server (`comeBack`). It only ever moves forward.
+    private(set) var clockOffset: TimeInterval = 0
+
+    private let offline: Bool
+
+    private init(port: UInt16, directory: URL, offline: Bool) {
+        self.port = port; self.directory = directory; self.offline = offline
+    }
 
     static var repositoryRoot: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -155,10 +168,16 @@ final class ExchangeServer: @unchecked Sendable {
         return UInt16(bigEndian: address.sin_port)
     }
 
-    static func start() async throws -> ExchangeServer {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ntp-exchange-\(UUID())")
+    /// Where a world keeps its throwaway server data and phone libraries: the test run's RAM-backed folder when there is
+    /// one (`NTP_TEST_TMP`, set by `Tools/test-host.sh`), otherwise the system's temporary folder. A server asks the drive
+    /// to write out its cache at every commit, and worlds running side by side queue behind each other's flushes.
+    static let throwaway: URL = ProcessInfo.processInfo.environment["NTP_TEST_TMP"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        ?? FileManager.default.temporaryDirectory
+
+    static func start(offline: Bool = false) async throws -> ExchangeServer {
+        let directory = throwaway.appendingPathComponent("ntp-exchange-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let server = ExchangeServer(port: try freePort(), directory: directory)
+        let server = ExchangeServer(port: try freePort(), directory: directory, offline: offline)
         try await server.launch()
         return server
     }
@@ -166,8 +185,11 @@ final class ExchangeServer: @unchecked Sendable {
     /// Starts the process on the data directory (kept across `stop(keepingData: true)`).
     func launch() async throws {
         let process = Process()
-        process.executableURL = try Self.binary()
-        process.arguments = ["--listen", "127.0.0.1:\(port)", "--data-dir", data.path, "--dev-allow-loopback-feeds", "--refresh-interval", "24h"]
+        process.executableURL = Self.repositoryRoot.appendingPathComponent("TestSupport/Servers/local-server.sh")
+        process.arguments = (offline ? ["--offline"] : [])
+            + [try Self.binary().path, "--listen", "127.0.0.1:\(port)", "--data-dir", data.path,
+               "--dev-allow-loopback-feeds", "--refresh-interval", "24h"]
+            + (clockOffset > 0 ? ["--dev-clock-offset", "\(Int(clockOffset))s"] : [])
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
@@ -219,6 +241,84 @@ final class ExchangeServer: @unchecked Sendable {
         let text = String(decoding: data, as: UTF8.self)
         guard process.terminationStatus == 0 else { throw HarnessError.server("\(arguments.first ?? ""): \(text)") }
         return text
+    }
+
+    /// The server comes back `days` days later by its clock (PROTOCOL §17.4, §17.17): its daily job, overdue by then, takes the
+    /// daily backup, advances the replay base and compacts every account its gate lets through, and this waits until each
+    /// such account's compaction has run (its service-page line, read as the owner). The horizon is then 30 days before the
+    /// server's now, and the log floor and the recovery floor are the server's own. `running`: the server ran all along, so
+    /// its running record covers the days (PROTOCOL §17.8; the record a server that kept running writes every five minutes,
+    /// written here at once) and a phone's absence is `away`; otherwise it was stopped, an outage.
+    func comeBack(afterDays days: Int, running: Bool) async throws {
+        let before = try await compactions()
+        stop(keepingData: true)
+        clockOffset += TimeInterval(days) * 86_400
+        if running { try recordRunning(until: Date().addingTimeInterval(clockOffset)) }
+        try await launch()
+        let clock = ContinuousClock(), deadline = clock.now.advanced(by: .seconds(600))
+        while true {
+            let now = try await compactions()
+            if !now.isEmpty, now.allSatisfy({ $0.value > (before[$0.key] ?? 0) }) { return }
+            guard clock.now < deadline else { throw HarnessError.server("the daily job compacted nothing within 600 s: \(now)") }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+    }
+
+    /// Each account's last compaction time on the service page (absent: never compacted, or held by its gate).
+    func compactions() async throws -> [String: Int64] {
+        let service = try await owner("GET", "v1/admin/service")
+        var last: [String: Int64] = [:]
+        for account in service["compaction"]?["accounts"]?.arrayValue ?? [] {
+            if let id = account["account_id"]?.stringValue, let at = account["last_at"]?.integerValue, at > 0 { last[id] = at }
+        }
+        return last
+    }
+
+    /// The owner's web session (its cookie), signed in again when the server refuses it (a moved clock ends sessions).
+    private var ownerCookie: String?
+
+    /// A request of the owner (the administrator `setUp` made) from a web session of its own.
+    func owner(_ method: String, _ path: String, _ body: ContractJSON? = nil, username: String = "alice",
+               password: String = "alice-password-1") async throws -> ContractJSON {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        func send(_ method: String, _ path: String, _ body: ContractJSON?) async throws -> (ContractJSON, HTTPURLResponse) {
+            var request = URLRequest(url: base.appendingPathComponent(path))
+            request.httpMethod = method
+            request.setValue(base.absoluteString, forHTTPHeaderField: "Origin")
+            if let body { request.setValue("application/json", forHTTPHeaderField: "Content-Type"); request.httpBody = try body.canonicalData() }
+            if let ownerCookie { request.setValue(ownerCookie, forHTTPHeaderField: "Cookie") }
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw HarnessError.server("\(path): no HTTP answer") }
+            guard (200..<300).contains(http.statusCode) else { throw HarnessError.http(http.statusCode, String(decoding: data, as: UTF8.self)) }
+            return (try ContractJSON.decode(data), http)
+        }
+        func signIn() async throws {
+            ownerCookie = nil
+            let (_, signedIn) = try await send("POST", "v1/auth/web", ["username": .string(username), "password": .string(password)])
+            ownerCookie = (signedIn.value(forHTTPHeaderField: "Set-Cookie") ?? "").components(separatedBy: ";").first
+        }
+        if ownerCookie == nil { try await signIn() }
+        do { return try await send(method, path, body).0 } catch HarnessError.http(401, _) {
+            try await signIn()
+            return try await send(method, path, body).0
+        }
+    }
+
+    /// The server's running record extended to `end` (PROTOCOL §17.8), the server stopped: it ran until then.
+    private func recordRunning(until end: Date) throws {
+        var database: OpaquePointer?
+        guard sqlite3_open(data.appendingPathComponent("nottennapod.db").path, &database) == SQLITE_OK else {
+            sqlite3_close(database)
+            throw HarnessError.server("the server's database does not open")
+        }
+        defer { sqlite3_close(database) }
+        let sql = "UPDATE server_alive SET end = \(Int64(end.timeIntervalSince1970 * 1_000)) WHERE start = (SELECT MAX(start) FROM server_alive)"
+        guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK, sqlite3_changes(database) == 1 else {
+            throw HarnessError.server("the running record: \(String(cString: sqlite3_errmsg(database)))")
+        }
     }
 
     func setUp(username: String = "alice", password: String = "alice-password-1") async throws {
@@ -279,13 +379,15 @@ final class ExchangePhone: @unchecked Sendable {
     }
 
     static func attach(_ world: ExchangeWorld, name: String, recoverable: Bool = false,
-                       network: (any ServerSyncNetworkGate)? = nil) async throws -> ExchangePhone {
-        try await attach(server: world.server, root: world.root, name: name, recoverable: recoverable, network: network)
+                       network: (any ServerSyncNetworkGate)? = nil, protocol1: Bool = false, stateAttach: Bool = false) async throws -> ExchangePhone {
+        try await attach(server: world.server, root: world.root, name: name, recoverable: recoverable, network: network, protocol1: protocol1,
+                         stateAttach: stateAttach)
     }
 
     /// A new phone of `username` on `server`, its library under `root`.
     static func attach(server: ExchangeServer, root: URL, name: String, username: String = "alice", password: String = "alice-password-1",
-                       recoverable: Bool = false, network: (any ServerSyncNetworkGate)? = nil) async throws -> ExchangePhone {
+                       recoverable: Bool = false, network: (any ServerSyncNetworkGate)? = nil, protocol1: Bool = false,
+                       stateAttach: Bool = false) async throws -> ExchangePhone {
         let secrets = recoverable ? MemoryServerSecrets() : nil
         let nonce = ContractIdentity.randomUUID()
         let installation = try await server.signIn(username: username, password: password, nonce: nonce)
@@ -299,16 +401,21 @@ final class ExchangePhone: @unchecked Sendable {
             namespace: installation.namespace, username: username, installID: installation.installID,
             deviceMarker: try secrets?.deviceMarker() ?? ContractIdentity.randomUUID()))
         try secrets?.saveInstallation(.init(transportNonce: nonce, token: token, device: DevicePhone.device), library: libraryID, install: installation.installID)
-        let client = ServerClient(address: ServerAddress(entered: server.base.absoluteString)!)
+        let address = ServerAddress(entered: server.base.absoluteString)!
+        let client = stateAttach ? ServerClient(address: address, transport: CompactedServer())
+            : protocol1 ? ServerClient(address: address, transport: Protocol1Server(URLSessionSynchronizationTransport())) : ServerClient(address: address)
         let snapshot = try await ServerAttachSnapshotDownload(client: client, token: token, installID: installation.installID,
                                                               folder: location.staging!.appendingPathComponent("attach")).run()
         let box = TokenBox(token)
-        let transport = ProxyTransport(HTTPServerExchangeTransport(base: server.base, network: network,
-                                                                   token: { try await box.current() }))
+        let http: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport(requestTimeout: HTTPServerExchangeTransport.requestTimeout)
+        let transport = ProxyTransport(HTTPServerExchangeTransport(base: server.base, transport: protocol1 ? Protocol1Server(http) : http,
+                                                                   network: network, token: { try await box.current() }))
         let vault = MemoryCredentialVault()
-        try await ServerExchangeAttachApplier(vault: { vault }, transport: { _ in transport })
-            .apply(snapshot, to: ServerAttachmentTarget(location: location, libraryID: libraryID, installID: installation.installID,
-                                                        token: token, client: client))
+        // A compacted account's attachment goes through the applier as the app builds it, on the client's own transport.
+        let applier = stateAttach ? ServerExchangeAttachApplier(vault: { vault })
+            : ServerExchangeAttachApplier(vault: { vault }, transport: { _ in transport })
+        try await applier.apply(snapshot, to: ServerAttachmentTarget(location: location, libraryID: libraryID, installID: installation.installID,
+                                                                     token: token, client: client))
         let phone = try ExchangePhone(name: name, location: location, installation: installation, token: token, transport: transport, vault: vault)
         phone.tokenBox = box
         phone.nonce = nonce
@@ -405,6 +512,8 @@ final class ProxyTransport: ServerExchangeTransport, @unchecked Sendable {
         set { lock.withLock { current = newValue } }
     }
 
+    func protocolVersion() async throws -> Int { try await server.protocolVersion() }
+
     /// Every request sent, in order.
     var requests: [(path: String, body: ContractJSON?)] { lock.withLock { log } }
 
@@ -412,6 +521,43 @@ final class ProxyTransport: ServerExchangeTransport, @unchecked Sendable {
         lock.withLock { log.append((path, body)) }
         if let handler { return try await handler(method, path, body, server) }
         return try await server.send(method, path, body: body)
+    }
+}
+
+/// A protocol-1 server in front of the pinned one: its `GET /v1/info` says it speaks protocol 1 only, so the phone speaks
+/// protocol 1 and the server serves a protocol-1 request by protocol 1's rules (PROTOCOL §17.1).
+struct Protocol1Server: SynchronizationHTTPTransport {
+    let inner: any SynchronizationHTTPTransport
+    init(_ inner: any SynchronizationHTTPTransport) { self.inner = inner }
+
+    func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
+        let response = try await inner.send(request)
+        guard request.url?.path.hasSuffix("/v1/info") == true, case .object(var info) = try ContractJSON.decode(response.body),
+              case .object(var versions) = info["protocol"] ?? .null else { return response }
+        versions["max"] = 1
+        info["protocol"] = .object(versions)
+        return SynchronizationHTTPResponse(status: response.status, body: try ContractJSON.object(info).canonicalData())
+    }
+}
+
+/// The pinned server answering as it does for a compacted account (PROTOCOL §17.11): a first attachment's `attach` request
+/// is asked as a full `state` snapshot, which the server serves in the state form (frontier pages, evidence, seals, floor),
+/// and a synchronization request in protocol 1 is refused with `426 version_unsupported`, as a compacted account refuses it.
+struct CompactedServer: SynchronizationHTTPTransport {
+    let inner: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport(requestTimeout: HTTPServerExchangeTransport.requestTimeout)
+
+    func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
+        let path = request.url?.path ?? ""
+        if request.value(forHTTPHeaderField: "NotTennaPod-Protocol") == "1",
+           ["/v1/pull", "/v1/push", "/v1/snapshot", "/v1/secrets"].contains(where: path.contains) {
+            return SynchronizationHTTPResponse(status: 426, body: try ContractJSON.object(["error": "version_unsupported"]).canonicalData())
+        }
+        guard path.hasSuffix("/v1/snapshot"), let data = request.httpBody, case .object(var body) = try ContractJSON.decode(data),
+              body["mode"] == "attach" else { return try await inner.send(request) }
+        body["mode"] = "state"
+        var changed = request
+        changed.httpBody = try ContractJSON.object(body).canonicalData()
+        return try await inner.send(changed)
     }
 }
 

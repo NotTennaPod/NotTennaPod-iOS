@@ -486,7 +486,7 @@ public actor FeedLibraryStore {
             var options = FeedRefreshOptions(now: now)
             options.refreshAttempt = Date(timeIntervalSince1970: 0)
             var feed = try insertRecord(fetched, options: options, subscriptionState: .subscribed)
-            feed.markImportedPlaceholder()
+            feed.markTypeUnknown()
             try saveHeader(feed)
             try Task.checkCancellation()
             return feed

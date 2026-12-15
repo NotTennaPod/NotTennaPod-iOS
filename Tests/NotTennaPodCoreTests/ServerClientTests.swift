@@ -5,7 +5,7 @@ import Testing
 
 /// A scripted server: each request is answered by `respond`, which sees the method, path and decoded body.
 final class StubServerTransport: SynchronizationHTTPTransport, Sendable {
-    struct Request: Sendable { let method: String; let path: String; let body: ContractJSON?; let authorization: String? }
+    struct Request: Sendable { let method: String; let path: String; let body: ContractJSON?; let authorization: String?; var version: String? = nil }
     private let requests = Mutex<[Request]>([])
     private let respond: @Sendable (Request) throws -> (Int, String)
     init(_ respond: @escaping @Sendable (Request) throws -> (Int, String)) { self.respond = respond }
@@ -13,7 +13,8 @@ final class StubServerTransport: SynchronizationHTTPTransport, Sendable {
     func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
         let recorded = Request(method: request.httpMethod ?? "GET", path: request.url?.path ?? "",
                                body: request.httpBody.flatMap { try? ContractJSON.decode($0) },
-                               authorization: request.value(forHTTPHeaderField: "Authorization"))
+                               authorization: request.value(forHTTPHeaderField: "Authorization"),
+                               version: request.value(forHTTPHeaderField: "NotTennaPod-Protocol"))
         requests.withLock { $0.append(recorded) }
         let (status, body) = try respond(recorded)
         return .init(status: status, body: Data(body.utf8))
@@ -50,8 +51,10 @@ struct ServerClientTests {
             do { return .success(try await client.info()) } catch { return .failure(error as! ServerClientError) }
         }
         let ok = try await info(#"{"server_id":"s1","protocol":{"min":1,"max":3},"bounds":{"max_operations":500}}"#).get()
-        #expect(ok.serverID == "s1" && ok.protocolVersion == 1 && ok.bounds?["max_operations"]?.integerValue == 500)
-        #expect(await info(#"{"server_id":"s1","protocol":{"min":2,"max":3}}"#) == .failure(.appNeedsUpdate))
+        #expect(ok.serverID == "s1" && ok.protocolVersion == 2 && ok.bounds?["max_operations"]?.integerValue == 500,
+                "the highest version both speak")
+        #expect(try await info(#"{"server_id":"s1","protocol":{"min":1,"max":1}}"#).get().protocolVersion == 1)
+        #expect(await info(#"{"server_id":"s1","protocol":{"min":3,"max":4}}"#) == .failure(.appNeedsUpdate))
         #expect(await info(#"{"server_id":"s1","protocol":{"min":0,"max":0}}"#) == .failure(.serverNeedsUpdate))
         #expect(await info("<html>It works!</html>") == .failure(.notAServer))
         #expect(await info(#"{"status":"ok"}"#) == .failure(.notAServer))
@@ -75,7 +78,9 @@ struct ServerClientTests {
         let client = ServerClient(address: address, transport: transport)
         let device = ServerDevice(name: "NotTennaPod on iPhone", appVersion: "1.0 (1)")
         let install = ContractIdentity.randomUUID(), nonce = ContractIdentity.randomUUID()
-        let answer = try await client.signIn(username: "alice", password: "secret-1", installID: install, transportNonce: nonce, device: device)
+        let answer = try await client.signIn(username: "alice", password: "secret-1", installID: install, transportNonce: nonce, device: device,
+                                             protocolVersion: 2)
+        #expect(transport.seen.last?.version == "2", "a sign-in carries the version both speak")
         #expect(answer.token == "ntp1_x" && answer.installID == install && answer.username == "Alice")
         let body = try #require(transport.seen.last?.body)
         #expect(body["instance_nonce"]?.stringValue == nonce && body["device"]?["platform"]?.stringValue == "ios")
@@ -84,7 +89,8 @@ struct ServerClientTests {
         for (password, expected) in [("wrong", ServerClientError.wrongCredentials), ("busy", .busy(retryAfter: 2)),
                                      ("many", .rateLimited(retryAfter: 61)), ("copy", .installationConflict), ("disabled", .forbidden)] {
             await #expect(throws: expected) {
-                _ = try await client.signIn(username: "alice", password: password, installID: install, transportNonce: nonce, device: device)
+                _ = try await client.signIn(username: "alice", password: password, installID: install, transportNonce: nonce, device: device,
+                                            protocolVersion: 1)
             }
         }
         // On an authenticated request a 401 means the token is gone, not a wrong password.
@@ -134,6 +140,8 @@ struct ServerClientTests {
     private func download(_ pages: [String], expireFirst: Bool = false) async throws -> (ServerAttachSnapshot, StubServerTransport) {
         let expired = Mutex(expireFirst)
         let transport = StubServerTransport { request in
+            // The download asks the server's versions first, to ask in the version both speak.
+            if request.path.hasSuffix("/v1/info") { return (200, #"{"server_id":"s","protocol":{"min":1,"max":1}}"#) }
             let page = request.body?["page"]?.stringValue
             if page != nil, expired.withLock({ let value = $0; $0 = false; return value }) {
                 return (410, #"{"error":"view_expired","message":"…"}"#)
@@ -161,10 +169,11 @@ struct ServerClientTests {
                                "value": ["state": "removed", "generation_id": .string(String(repeating: "g", count: 3_000))], "provenance": []]])
         let (framed, transport) = try await download(pages(big, perPage: 2, frameLast: 700))
         #expect(framed.itemCount == 5 && framed.podcastCount == 3 && !framed.isEmptyAccount)
-        #expect(transport.seen.allSatisfy { $0.authorization == "Bearer t" && $0.body?["mode"]?.stringValue == "attach" })
+        let snapshots = transport.seen.filter { $0.path.hasSuffix("/v1/snapshot") }
+        #expect(!snapshots.isEmpty && snapshots.allSatisfy { $0.authorization == "Bearer t" && $0.body?["mode"]?.stringValue == "attach" })
         let (restarted, again) = try await download(pages(big, perPage: 2), expireFirst: true)
         #expect(restarted.itemCount == 5)
-        #expect(again.seen.filter { $0.body?["page"] == nil }.count == 2, "view_expired restarts from the first page")
+        #expect(again.seen.filter { $0.path.hasSuffix("/v1/snapshot") && $0.body?["page"] == nil }.count == 2, "view_expired restarts from the first page")
         await #expect(throws: ServerSnapshotError.verificationFailed) {
             _ = try await download(pages(big, perPage: 2, digest: String(repeating: "1", count: 64)))
         }

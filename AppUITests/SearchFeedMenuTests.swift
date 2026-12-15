@@ -7,7 +7,7 @@ final class SearchFeedMenuTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
+        app.subscribe(to: fixtureURL("listening") + "/feed.xml")
         openSearch(app)
         let card = app.buttons["searchFeed-1"]
         XCTAssertTrue(card.waitForExistence(timeout: 8)); card.press(forDuration: 0.7)

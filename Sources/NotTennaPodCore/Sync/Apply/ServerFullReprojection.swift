@@ -30,36 +30,51 @@ enum ServerFullReprojection {
         return file
     }
 
-    /// Writes the snapshot's records and episode identities as the staged base. Returns their counts.
-    @discardableResult
+    /// Writes the snapshot's records and episode identities as the staged base. Returns their counts. `over`: a recovery's
+    /// delta from its fork (PROTOCOL §17.14, "Applying the fork delta") changes the live base, the library database's
+    /// `ntp_records`: those are staged first, then the delta's records replace theirs and its removals take theirs away.
     /// `budget`: the bytes its writes may add (`SQLiteWriteBudget`; nil: no limit).
-    static func stageBase(_ snapshot: ServerAttachSnapshot, into url: URL, budget: Int64? = nil) throws -> (records: Int, identities: Int) {
+    @discardableResult
+    static func stageBase(_ snapshot: ServerAttachSnapshot, into url: URL, over live: URL? = nil, budget: Int64? = nil) throws -> (records: Int, identities: Int) {
         for suffix in ["", "-wal", "-shm", "-journal"] { try? FileManager.default.removeItem(at: URL(fileURLWithPath: url.path + suffix)) }
         let file = try open(url)
         defer { try? file.close() }
-        var count = 0, identities = 0
+        var identities = 0
+        // Attached outside the transaction (SQLite attaches no database inside one).
+        if let live { try file.execute("ATTACH DATABASE ? AS live", [.text(live.path)]) }
+        defer { if live != nil { try? file.execute("DETACH DATABASE live") } }
         try file.withWriteBudget(budget) { try file.transaction {
             for statement in schema + ServerShadow.schema.filter({ !$0.contains(" records ") && !$0.contains(" identities ") }) {
                 try file.execute(statement)
             }
+            if live != nil {
+                try file.execute("INSERT INTO records(entity, id, field_group, value, provenance) SELECT entity, id, field_group, value, provenance FROM live.ntp_records WHERE value IS NOT NULL")
+            }
             try snapshot.forEachItem { item in
+                if let removed = item["record_removed"] {
+                    guard let key = ServerRecordKey(removed) else { throw ServerWireError.invalid("a removed record without its key") }
+                    try file.execute("DELETE FROM records WHERE entity = ? AND id = ? AND field_group = ?", [.text(key.entity), .text(key.id), .text(key.fieldGroup)])
+                    return
+                }
                 guard let json = item["record"] else { return }
                 let record = try ServerRecord(json)
                 guard let value = record.value else { return }
                 try file.execute("INSERT OR REPLACE INTO records(entity, id, field_group, value, provenance) VALUES (?, ?, ?, ?, ?)",
                                  [.text(record.entity), .text(record.id), .text(record.fieldGroup), .blob(try value.canonicalData()),
                                   .text(ContractJSON.array(record.provenance.map(ContractJSON.string)).canonicalText)])
-                count += 1
-                if record.entity == "episode", record.fieldGroup == "identity", let podcast = value["podcast_id"]?.stringValue {
-                    identities += 1
-                    let occurrence = value["occurrence"]
-                    try file.execute("INSERT OR REPLACE INTO identities(episode_id, podcast_id, kind, value, occurrence, merged_into) VALUES (?, ?, ?, ?, ?, ?)",
-                                     [.text(record.id), .text(podcast), .text(occurrence?["k"]?.stringValue ?? "none"), .text(occurrence?["v"]?.stringValue ?? ""),
-                                      try occurrence.map { .blob(try $0.canonicalData()) } ?? .null, value["merged_into"]?.stringValue.map(LibrarySQLValue.text) ?? .null])
-                }
+            }
+            // The episode identities of the staged records, whichever way they came.
+            for row in try file.rows("SELECT id, value FROM records WHERE entity = 'episode' AND field_group = 'identity'") {
+                guard let id = row[0].text, let data = row[1].data, let podcast = try ContractJSON.decode(data)["podcast_id"]?.stringValue else { continue }
+                let value = try ContractJSON.decode(data)
+                let occurrence = value["occurrence"]
+                identities += 1
+                try file.execute("INSERT OR REPLACE INTO identities(episode_id, podcast_id, kind, value, occurrence, merged_into) VALUES (?, ?, ?, ?, ?, ?)",
+                                 [.text(id), .text(podcast), .text(occurrence?["k"]?.stringValue ?? "none"), .text(occurrence?["v"]?.stringValue ?? ""),
+                                  try occurrence.map { .blob(try $0.canonicalData()) } ?? .null, value["merged_into"]?.stringValue.map(LibrarySQLValue.text) ?? .null])
             }
         } }
-        return (count, identities)
+        return (Int(try file.scalar("SELECT count(*) FROM records")), identities)
     }
 
     /// The player's selection and session episodes.
@@ -97,6 +112,8 @@ enum ServerFullReprojection {
         // phone never saw: the ledger keeps every one it saw, its row keys included).
         projector.admissionsSeen = context.admissionsSeen
         projector.resolvedFeeds = context.resolvedFeeds
+        projector.excludedOps = context.retiring
+        projector.commitResets = context.commitResets
         // The record differences (a publication writes only these).
         var changes: [(entity: String, id: String, group: String, deleted: Bool)] = []
         for row in try connection.rows("SELECT f.entity, f.id, f.field_group FROM full.records f LEFT JOIN ntp_records r ON r.entity = f.entity AND r.id = f.id AND r.field_group = f.field_group WHERE r.value IS NULL OR r.value IS NOT f.value OR r.provenance IS NOT f.provenance") {
@@ -147,7 +164,8 @@ enum ServerFullReprojection {
     /// projected onto that feed, never matched by URL (a pending URL edit) or created anew.
     static func build(database: URL, file url: URL, history: ServerHistoryOracle?, now: Int64,
                       feedIDs: ClosedRange<Int64>, episodeIDs: ClosedRange<Int64>, touches: ServerTouchWatermark, target: SyncCursor? = nil,
-                      admissionsSeen: Bool = true, resolvedFeeds: [String: Int64] = [:], budget: Int64? = nil) throws -> ServerFullBuild {
+                      admissionsSeen: Bool = true, resolvedFeeds: [String: Int64] = [:], retiring: Set<String> = [], resets: [String] = [],
+                      budget: Int64? = nil) throws -> ServerFullBuild {
         let connection = try LibrarySQLite(readingOnly: database)
         defer { try? connection.close() }
         try connection.execute("ATTACH DATABASE ? AS full", [.text(url.path)])
@@ -155,7 +173,8 @@ enum ServerFullReprojection {
         do {
             stage = try connection.transaction(write: false) {
                 var nextFeed = feedIDs.lowerBound, nextEpisode = episodeIDs.lowerBound
-                let context = ServerProjectionContext(full: true, admissionsSeen: admissionsSeen, resolvedFeeds: resolvedFeeds)
+                let context = ServerProjectionContext(commitResets: resets, full: true, admissionsSeen: admissionsSeen, resolvedFeeds: resolvedFeeds,
+                                                      retiring: retiring)
                 var projection = try project(connection, history: history, now: now, context: context) { kind in
                     if kind == "feed" {
                         guard nextFeed <= feedIDs.upperBound else { throw ServerApplyError.needsLocalIDs }
@@ -249,7 +268,7 @@ extension FeedLibraryStore {
     func publishFullReprojection(_ build: ServerFullBuild, head: SyncCursor, now: Int64,
                                  crash: (@Sendable (String) throws -> Void)?, ticket: ServerPublicationTicket? = nil,
                                  workLimit: Int? = nil, history: ServerHistoryOracle? = nil,
-                                 resolutions: [ServerDecision] = [], budget: Int64? = nil) throws -> ServerUnitResult {
+                                 resolutions: [ServerDecision] = [], state: ServerStateSwitch? = nil, budget: Int64? = nil) throws -> ServerUnitResult {
         let context = try serverLibraryContext()
         try ensureServerExchangeTables()
         try database.execute("ATTACH DATABASE ? AS full", [.text(build.url.path)])
@@ -277,9 +296,10 @@ extension FeedLibraryStore {
                 // local rows and the snapshot's semantics, in this transaction.
                 guard limit == nil else { throw Self.deferred(reason, workLimit: workLimit, ticket: ticket) }
                 return try quietServerTouches { () throws -> ServerUnitResult in
+                    try switchState(state, head: head, context: context, history: history, result: &result)
                     try publishFullInTransaction(now: now, history: history, basis: build.revisions, crash: crash, result: &result)
                     try materializeResolutions(resolutions, context: context)
-                    if head != source { try setCursor(head, watermark: nil) }
+                    if head != source { try setCursor(head, watermark: state?.watermark) }
                     // The request is fulfilled with this publication, durably and atomically.
                     try database.execute("DELETE FROM ntp_requests WHERE name = ?", [.text(Self.fullSynchronizationRequest)])
                     try crash?("full.written")
@@ -287,6 +307,7 @@ extension FeedLibraryStore {
                 }
             }
             return try quietServerTouches { () throws -> ServerUnitResult in
+            try switchState(state, head: head, context: context, history: history, result: &result)
             // The base: exactly the snapshot's records.
             try database.execute("DELETE FROM ntp_records WHERE (entity, id, field_group) IN (SELECT entity, id, field_group FROM full.record_changes WHERE deleted = 1)")
             try database.execute("INSERT INTO ntp_records(entity, id, field_group, value, provenance) SELECT r.entity, r.id, r.field_group, r.value, r.provenance FROM full.records r JOIN full.record_changes c ON c.entity = r.entity AND c.id = r.id AND c.field_group = r.field_group WHERE c.deleted = 0 ON CONFLICT(entity, id, field_group) DO UPDATE SET value = excluded.value, provenance = excluded.provenance")
@@ -314,7 +335,7 @@ extension FeedLibraryStore {
             try writeRebase(rebase, basis: build.revisions, context: context, now: now, history: history, result: &result)
             result.work = build.work
             result.background = workLimit == nil && ticket?.budget != nil
-            if head != source { try setCursor(head, watermark: nil) }
+            if head != source { try setCursor(head, watermark: state?.watermark) }
             // The request is fulfilled with this publication, durably and atomically.
             try database.execute("DELETE FROM ntp_requests WHERE name = ?", [.text(Self.fullSynchronizationRequest)])
             try crash?("full.written")
@@ -354,6 +375,20 @@ extension FeedLibraryStore {
         try writePlan(projection.plan, now: now, result: &result)
         result.work = projection.plan.work + projection.changes.count
         result.wholeAtPause = true
+    }
+
+    /// A `state` snapshot's switch, in its publication's transaction and before anything is projected (PROTOCOL §17.11): the
+    /// outbox entries the server consumed through its head retire as a commit's slots retire them (overlays, attention,
+    /// registrations, playback), the statistics resets it brings cut this library's open sessions as a commit's do, and the
+    /// known frontier becomes the server's.
+    private func switchState(_ state: ServerStateSwitch?, head: SyncCursor, context: ServerLibraryContext, history: ServerHistoryOracle?,
+                             result: inout ServerUnitResult) throws {
+        guard let state else { return }
+        let consumed = ServerCommit(epoch: head.epoch, seq: head.seq, accepted: state.resets, slots: state.slots)
+        var scope = ServerProjectionScope()
+        try retire(consumed, context: context, scope: &scope, result: &result)
+        try noteRetiredPlayback(consumed, retired: result.retired, history: history)
+        try replaceServerFrontier(state.frontier)
     }
 
     /// Registrations the snapshot resolved materialize their drafts (idempotent: a resolved one is left as it is).

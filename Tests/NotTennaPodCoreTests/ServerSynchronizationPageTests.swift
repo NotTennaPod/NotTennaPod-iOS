@@ -118,6 +118,17 @@ struct ServerSynchronizationPageTests {
         #expect(waiting.condition == .recoveryWaiting && waiting.rows.contains(.status))
         let incomplete = page([entry(a, .active)], open: .server(a), signals: .init(recovery: .incomplete))
         #expect(incomplete.condition == .recoveryIncomplete && incomplete.rows.contains(.status))
+        // Replace library (PROTOCOL §17.16): the account's library was replaced, and when, with Start over; signed in to the
+        // new library, the earlier one is listed after Logout.
+        let when = Date(timeIntervalSince1970: 1_795_824_000)
+        var replacedSignals = ServerSynchronizationSignals(pause: .lineageUnknown)
+        replacedSignals.libraryReplacedAt = when
+        let replaced = page([entry(a, .active)], open: .server(a), signals: replacedSignals)
+        #expect(replaced.condition == .libraryReplaced(when) && replaced.subtitle == .paused)
+        #expect(replaced.rows == [.provider, .status, .startOver, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
+        let earlier = page([entry(a, .inactive), entry(b, .active)], open: .server(b))
+        #expect(earlier.mode == .server && earlier.keptLibraries.map(\.entry.id) == [a])
+        #expect(earlier.rows == [.provider, .changeLogin, .synchronize, .fullSynchronization, .log, .logout, .keptLibraries])
     }
 
     @Test func serverModeRowsAndEveryStatus() {

@@ -16,61 +16,55 @@ struct SharedDownloadCancellationTests {
         catch { try? await store.close(); throw error }
     }
 
-    @Test func callerEffectsPreserveTheOtherEpisodesPartialForResumptionAcrossReopen() async throws {
-        for ownerPrequeued in [false, true] {
-            for callerHasFile in [false, true] {
-                for deleteRemoves in [false, true] {
-                    try await fixture { store, root in
-                        try await store.selectSynchronizationAccount(UUID())
-                        _ = try await store.enqueue(ownerPrequeued ? [1, 2] : [2])
-                        let job = try #require(try await store.requestDownload(episodeID: 1, directory: root))
-                        let attempt = try #require(try await store.beginDownloadAttempt(id: job.id))
-                        try Data("owner partial".utf8).write(to: job.destination)
-                        #expect(try await store.attachDownloadFile(id: job.id, attempt: attempt.attempts))
-                        let callerFile = root.appendingPathComponent("caller-partial.media")
-                        if callerHasFile {
-                            try Data("caller partial".utf8).write(to: callerFile)
-                            try await store.updateEpisode(id: 2) {
-                                $0.userState.localFileURL = callerFile.path
-                                $0.details.media?.hasEmbeddedPicture = true
-                            }
-                        }
-                        let originalOwner = try #require(try await store.episode(id: 1))
-                        #expect(try await store.cancelDownload(id: job.id, callerEpisodeID: 2, deleteRemovesFromQueue: deleteRemoves))
-                        let reopened = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
-                        let owner = try #require(try await reopened.episode(id: 1))
-                        let caller = try #require(try await reopened.episode(id: 2))
-                        #expect(owner == originalOwner)
-                        #expect(!caller.userState.autoDownloadEnabled && caller.userState.localFileURL == nil)
-                        if callerHasFile { #expect(caller.details.media?.hasEmbeddedPicture == false) }
-                        let queue = try await reopened.queue().map(\.id)
-                        #expect(queue.contains(1))
-                        #expect(queue.contains(2) == (ownerPrequeued && !(callerHasFile && deleteRemoves)))
-                        let cleanup = try await reopened.pendingEffects()
-                        #expect(cleanup.filter { if case .deleteDownloadFile(_, let episode, _, _) = $0.effect.kind { episode.id == 2 } else { false } }.count == (callerHasFile ? 1 : 0))
-                        #expect(FileManager.default.fileExists(atPath: job.destination.path))
-                        let worker = MediaDownloadWorker(store: reopened)
-                        try await worker.cleanCancelledFiles()
-                        #expect(try Data(contentsOf: job.destination) == Data("owner partial".utf8))
-                        #expect(!FileManager.default.fileExists(atPath: callerFile.path))
-                        // The caller's deleted partial is reported once (DELETE for its episode) and its work is done.
-                        #expect(try await reopened.pendingEffects().allSatisfy {
-                            if case .deleteDownloadFile = $0.effect.kind { false } else { true }
-                        })
-                        let deleted = try await reopened.synchronizationQueue().compactMap { change -> String? in
-                            if case .episode(let action) = change.value, action.action == .delete { action.guid } else { nil }
-                        }
-                        #expect(deleted == (callerHasFile ? ["2"] : []))
-                        let restarted = try #require(try await reopened.requestDownload(episodeID: 1, directory: root))
-                        #expect(restarted.id != job.id)
-                        #expect(try await reopened.completeDownload(id: job.id, attempt: attempt.attempts) == false)
-                        #expect(try await reopened.cancelDownload(id: job.id) == false)
-                        try await worker.cleanCancelledFiles()
-                        #expect(try Data(contentsOf: restarted.destination) == Data("owner partial".utf8))
-                        try await reopened.close()
-                    }
+    @Test(arguments: [false, true], [false, true])
+    func callerEffectsPreserveTheOtherEpisodesPartialForResumptionAcrossReopen(ownerPrequeued: Bool, callerHasFile: Bool) async throws {
+        try await fixture { store, root in
+            try await store.selectSynchronizationAccount(UUID())
+            _ = try await store.enqueue(ownerPrequeued ? [1, 2] : [2])
+            let job = try #require(try await store.requestDownload(episodeID: 1, directory: root))
+            let attempt = try #require(try await store.beginDownloadAttempt(id: job.id))
+            try Data("owner partial".utf8).write(to: job.destination)
+            #expect(try await store.attachDownloadFile(id: job.id, attempt: attempt.attempts))
+            let callerFile = root.appendingPathComponent("caller-partial.media")
+            if callerHasFile {
+                try Data("caller partial".utf8).write(to: callerFile)
+                try await store.updateEpisode(id: 2) {
+                    $0.userState.localFileURL = callerFile.path
+                    $0.details.media?.hasEmbeddedPicture = true
                 }
             }
+            let originalOwner = try #require(try await store.episode(id: 1))
+            #expect(try await store.cancelDownload(id: job.id, callerEpisodeID: 2))
+            let reopened = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
+            let owner = try #require(try await reopened.episode(id: 1))
+            let caller = try #require(try await reopened.episode(id: 2))
+            #expect(owner == originalOwner)
+            #expect(!caller.userState.autoDownloadEnabled && caller.userState.localFileURL == nil)
+            if callerHasFile { #expect(caller.details.media?.hasEmbeddedPicture == false) }
+            let queue = try await reopened.queue().map(\.id)
+            #expect(queue == (ownerPrequeued ? [1, 2] : [2, 1]))
+            let cleanup = try await reopened.pendingEffects()
+            #expect(cleanup.filter { if case .deleteDownloadFile(_, let episode, _, _) = $0.effect.kind { episode.id == 2 } else { false } }.count == (callerHasFile ? 1 : 0))
+            #expect(FileManager.default.fileExists(atPath: job.destination.path))
+            let worker = MediaDownloadWorker(store: reopened)
+            try await worker.cleanCancelledFiles()
+            #expect(try Data(contentsOf: job.destination) == Data("owner partial".utf8))
+            #expect(!FileManager.default.fileExists(atPath: callerFile.path))
+            // The caller's deleted partial is reported once (DELETE for its episode) and its work is done.
+            #expect(try await reopened.pendingEffects().allSatisfy {
+                if case .deleteDownloadFile = $0.effect.kind { false } else { true }
+            })
+            let deleted = try await reopened.synchronizationQueue().compactMap { change -> String? in
+                if case .episode(let action) = change.value, action.action == .delete { action.guid } else { nil }
+            }
+            #expect(deleted == (callerHasFile ? ["2"] : []))
+            let restarted = try #require(try await reopened.requestDownload(episodeID: 1, directory: root))
+            #expect(restarted.id != job.id)
+            #expect(try await reopened.completeDownload(id: job.id, attempt: attempt.attempts) == false)
+            #expect(try await reopened.cancelDownload(id: job.id) == false)
+            try await worker.cleanCancelledFiles()
+            #expect(try Data(contentsOf: restarted.destination) == Data("owner partial".utf8))
+            try await reopened.close()
         }
     }
 

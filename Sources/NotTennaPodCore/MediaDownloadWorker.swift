@@ -2,6 +2,7 @@ import AVFoundation
 import AudioToolbox
 import Foundation
 import Darwin
+import Synchronization
 
 public protocol MediaTransferring: Sendable {
     func download(_ input: MediaDownloadRequest,
@@ -84,24 +85,23 @@ public actor MediaDownloadWorker {
     public func run(id: Int64, credentials: FeedCredentials? = nil,
                     progress: @escaping @Sendable (MediaDownloadProgress) -> Void = { _ in },
                     attemptFailed: @escaping @Sendable (LibraryDownloadJob, MediaDownloadFailure) async -> Void = { _, _ in },
-                    accessDenied: @escaping @Sendable () -> Void = {})
+                    accessDenied: @escaping @Sendable () -> Void = {},
+                    mediaReady: @escaping @Sendable () async -> Void = {})
         async throws -> MediaDownloadOutcome {
         guard !recovering, !cancelling.contains(id) else { return .notStarted }
         if let existing = running[id] { return try await existing.task.value }
         try Task.checkCancellation()
         let token = UUID()
-        let task = Task { [store, transfer, clock, wait, duration, artwork, network, transcriptLoader, beforeSidecar] in
-            try await Self.execute(id: id, store: store, transfer: transfer, clock: clock, wait: wait,
-                                   duration: duration, artwork: artwork, network: network, transcriptLoader: transcriptLoader,
-                                   beforeSidecar: beforeSidecar, credentials: credentials, progress: progress,
-                                   attemptFailed: attemptFailed, accessDenied: accessDenied)
+        let task = Task {
+            try await execute(id: id, credentials: credentials, progress: progress, attemptFailed: attemptFailed,
+                              accessDenied: accessDenied, mediaReady: mediaReady)
         }
         running[id] = Running(token: token, task: task)
         defer { if running[id]?.token == token { running[id] = nil } }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
-    public func cancel(id: Int64, callerEpisodeID: Int64? = nil, deleteRemovesFromQueue: Bool = false) async throws -> Bool {
+    public func cancel(id: Int64, callerEpisodeID: Int64? = nil) async throws -> Bool {
         guard !recovering else { throw FeedLibraryError.invalidMutation }
         if let callerEpisodeID {
             guard let job = try await store.downloadJob(id: id), job.state.isActive else { return false }
@@ -117,8 +117,7 @@ public actor MediaDownloadWorker {
             active.task.cancel()
             _ = try await active.task.value
         }
-        let cancelled = try await store.cancelDownload(id: id, callerEpisodeID: callerEpisodeID,
-                                                       deleteRemovesFromQueue: deleteRemovesFromQueue, now: clock())
+        let cancelled = try await store.cancelDownload(id: id, callerEpisodeID: callerEpisodeID, now: clock())
         try await cleanCancelledFiles()
         return cancelled
     }
@@ -227,96 +226,146 @@ public actor MediaDownloadWorker {
         return seconds
     }
 
-    private nonisolated static func execute(id: Int64, store: FeedLibraryStore, transfer: any MediaTransferring,
-                                            clock: @Sendable () -> Date,
-                                            wait: @Sendable (TimeInterval) async throws -> Void,
-                                            duration: @Sendable (URL) async throws -> Int32?,
-                                            artwork: @Sendable (URL) async throws -> Bool,
-                                            network: DownloadNetworkMonitor,
-                                            transcriptLoader: TranscriptLoader?,
-                                            beforeSidecar: @Sendable () async -> Void,
-                                            credentials: FeedCredentials?,
-                                            progress: @escaping @Sendable (MediaDownloadProgress) -> Void,
-                                            attemptFailed: @Sendable (LibraryDownloadJob, MediaDownloadFailure) async -> Void,
-                                            accessDenied: @Sendable () -> Void) async throws -> MediaDownloadOutcome {
+    // Waiting jobs stay in the store. One wake on a network change admits eligible requests together
+    // in priority and job ID order, independent of the order in which network callbacks arrive.
+    private struct WaitingTransfer {
+        let automatic: Bool
+        let constraint: DownloadNetworkConstraint
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+    private var waiting: [Int64: WaitingTransfer] = [:]
+    private var networkWait: Task<Void, Never>?
+    private var transferring = 0
+    private nonisolated let foreground = Mutex<ContinuousClock.Instant?>(.now)
+    private nonisolated var foregroundSince: ContinuousClock.Instant? { foreground.withLock { $0 } }
+
+    /// Before suspension, give every eligible job to its engine. Returning to the app
+    /// limits new starts without stopping work the system already owns.
+    nonisolated func setForeground(_ visible: Bool) {
+        foreground.withLock { since in
+            if !visible { since = nil }
+            else if since == nil { since = .now }
+        }
+        if !visible { Task { await admit() } }
+    }
+
+    private func acquire(_ job: LibraryDownloadJob) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                waiting[job.id] = WaitingTransfer(automatic: job.automatic == true, constraint: job.networkConstraint ?? .unmetered,
+                                                   continuation: continuation)
+                admit()
+            }
+        } onCancel: {
+            Task { await self.cancelWait(job.id) }
+        }
+    }
+
+    private func cancelWait(_ id: Int64) {
+        guard let cancelled = waiting.removeValue(forKey: id) else { return }
+        cancelled.continuation.resume(throwing: CancellationError())
+        admit()
+    }
+
+    private func admit() {
+        networkWait?.cancel()
+        networkWait = nil
+        while !waiting.isEmpty, transferring < 4 || foregroundSince == nil {
+            let path = network.current
+            let eligible = waiting.lazy.filter { item in path.map(item.value.constraint.permits) == true }
+            guard let next = eligible.min(by: { lhs, rhs in
+                lhs.value.automatic == rhs.value.automatic ? lhs.key < rhs.key : !lhs.value.automatic
+            }) else {
+                let constraint: DownloadNetworkConstraint = waiting.values.contains { $0.constraint == .connected } ? .connected : .unmetered
+                networkWait = Task {
+                    do { try await network.waitUntilPermitted(constraint) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    networkWait = nil
+                    admit()
+                }
+                return
+            }
+            waiting.removeValue(forKey: next.key)
+            transferring += 1
+            next.value.continuation.resume()
+        }
+    }
+
+    private func execute(id: Int64, credentials: FeedCredentials?,
+                         progress: @escaping @Sendable (MediaDownloadProgress) -> Void,
+                         attemptFailed: @Sendable (LibraryDownloadJob, MediaDownloadFailure) async -> Void,
+                         accessDenied: @Sendable () -> Void, mediaReady: @Sendable () async -> Void) async throws -> MediaDownloadOutcome {
         var currentAttempt: Int?
         do {
             while let pending = try await store.downloadJob(id: id), pending.state == .waiting {
                 try Task.checkCancellation()
                 if pending.fileResetRequired == true {
-                    try deleteIfPresent(pending.destination)
+                    try Self.deleteIfPresent(pending.destination)
                     guard try await store.acknowledgeDownloadFileReset(id: id, attempt: pending.attempts) else { return .notStarted }
                 }
                 if let retryAt = pending.retryAt, retryAt > clock() {
                     try await wait(retryAt.timeIntervalSince(clock()))
                     continue
                 }
-                try await network.waitUntilPermitted(pending.networkConstraint ?? .unmetered)
-                try Task.checkCancellation()
-                guard let job = try await store.beginDownloadAttempt(id: id, now: clock()) else { return .notStarted }
-                currentAttempt = job.attempts
+                try await acquire(pending)
+                let job: LibraryDownloadJob
                 do {
+                    defer { transferring -= 1; admit() }
+                    try Task.checkCancellation()
+                    guard let path = network.current, (pending.networkConstraint ?? .unmetered).permits(path) else { continue }
+                    guard let started = try await store.beginDownloadAttempt(id: id, now: clock()) else { return .notStarted }
+                    job = started
+                    currentAttempt = job.attempts
                     if !FileManager.default.fileExists(atPath: job.destination.path) {
                         try Data().write(to: job.destination, options: .withoutOverwriting)
                     }
                     guard try await store.attachDownloadFile(id: id, attempt: job.attempts) else { return .notStarted }
                     let constraint = job.networkConstraint ?? .unmetered
-                    _ = try await network.perform(under: constraint) {
-                        try await transfer.download(.init(source: job.source, destination: job.destination, credentials: credentials,
-                                                          networkConstraint: constraint, representation: job.representation,
-                                                          acceptRepresentation: { representation in
+                    _ = try await network.perform(under: constraint, continueOffline: true) { [store, transfer] in
+                        var request = MediaDownloadRequest(source: job.source, destination: job.destination, credentials: credentials,
+                            networkConstraint: constraint, representation: job.representation, acceptRepresentation: { representation in
                             guard try await store.acceptDownloadRepresentation(id: id, attempt: job.attempts,
                                                                               representation: representation) else {
                                 throw CancellationError()
                             }
-                        }), progress: progress)
+                        })
+                        request.foregroundSince = { self.foregroundSince }
+                        return try await transfer.download(request, progress: progress)
                     }
                 } catch {
-                    if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+                    try Task.checkCancellation()
+                    guard let attempt = currentAttempt else { throw error }
                     // Saved state that cannot be reached now (before the first unlock) parks the job: no failure is
                     // counted, nothing is deleted, and it is not retried until access may have returned (no loop).
                     if error is SavedStateUnavailable {
                         accessDenied()
-                        guard try await store.interruptDownload(id: id, attempt: job.attempts, now: clock()) else { return .notStarted }
+                        guard try await store.interruptDownload(id: id, attempt: attempt, now: clock()) else { return .notStarted }
                         return .waitingForAccess
                     }
                     if error is DownloadNetworkInterruption {
-                        guard try await store.interruptDownload(id: id, attempt: job.attempts, now: clock()) else { return .notStarted }
+                        guard try await store.interruptDownload(id: id, attempt: attempt, now: clock()) else { return .notStarted }
                         currentAttempt = nil
                         continue
                     }
                     if error is FeedLibraryError { throw error }
                     let failure = MediaDownloadFailure(error)
                     let diagnostic = error is MediaDownloadError || error is MediaDownloadFailure ? nil : error.localizedDescription
-                    guard let failed = try await store.recordDownloadFailure(id: id, attempt: job.attempts, failure: failure,
+                    guard let failed = try await store.recordDownloadFailure(id: id, attempt: attempt, failure: failure,
                                                                             diagnostic: diagnostic, now: clock()) else { return .notStarted }
                     currentAttempt = nil
                     if failed.fileResetRequired == true {
-                        try deleteIfPresent(failed.destination)
+                        try Self.deleteIfPresent(failed.destination)
                         _ = try await store.acknowledgeDownloadFileReset(id: id, attempt: failed.attempts)
                     }
                     await attemptFailed(failed, failure)
                     if failed.state == .failed { return .failed(failure) }
                     continue
                 }
-                if let transcriptLoader, let episode = try await store.episode(id: job.episodeID),
-                   let descriptor = episode.details.transcript {
-                    await beforeSidecar()
-                    // Under the download's own constraint: a Wi-Fi-only download never fetches its transcript over
-                    // mobile data, even when the network changed after the media arrived.
-                    do { try await transcriptLoader.storeSidecar(descriptor, media: job.destination,
-                                                                 constraint: job.networkConstraint ?? .unmetered, network: network) }
-                    catch {
-                        // Missing/offline/refused/over-budget transcript never turns successful media into a failed download.
-                        try Task.checkCancellation()
-                        if error is CancellationError { throw error }
-                    }
-                }
                 let measured: Int32?
                 do { measured = try await duration(job.destination) }
                 catch {
                     try Task.checkCancellation()
-                    if error is CancellationError { throw error }
                     measured = nil
                 }
                 try Task.checkCancellation()
@@ -324,12 +373,19 @@ public actor MediaDownloadWorker {
                 do { hasPicture = try await artwork(job.destination) }
                 catch {
                     try Task.checkCancellation()
-                    if error is CancellationError { throw error }
                     hasPicture = false
                 }
                 try Task.checkCancellation()
-                return try await store.completeDownload(id: id, attempt: job.attempts, measuredDuration: measured,
-                    hasEmbeddedPicture: hasPicture, now: clock()) ? .completed : .notStarted
+                guard try await store.completeDownload(id: id, attempt: job.attempts, measuredDuration: measured,
+                    hasEmbeddedPicture: hasPicture, now: clock()) else { return .notStarted }
+                // Publish the audio first. The worker still owns and can stop the optional sidecar fetch.
+                if let transcriptLoader, let descriptor = try? await store.episode(id: job.episodeID)?.details.transcript {
+                    await mediaReady()
+                    await beforeSidecar()
+                    try? await transcriptLoader.storeSidecar(descriptor, media: job.destination,
+                        constraint: job.networkConstraint ?? .unmetered, network: network)
+                }
+                return .completed
             }
             return .notStarted
         } catch {

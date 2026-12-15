@@ -48,7 +48,7 @@
             ActionType = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">
             <ActionContent
                title = "Start UI-test fixture servers"
-               scriptText = "runs=&quot;$SRCROOT/.work/test-fixtures/runs&quot;; log=&quot;$SRCROOT/.work/test-fixtures/pre-action.log&quot;; run=&quot;${TEST_RUNNER_NTP_FIXTURE_RUN:-}&quot;&#10;if ! { mkdir -p &quot;$runs&quot; &amp;&amp; rm -f &quot;$runs/$TARGET_DEVICE_IDENTIFIER.receipt.json&quot;; }; then&#10;  echo &quot;test-fixtures: the pre-action could not remove the earlier receipt in $runs&quot; &gt; &quot;$log&quot;; exit 1&#10;fi&#10;if [ -z &quot;$run&quot; ]; then&#10;  echo &quot;test-fixtures: this test invocation names no run; start it as TEST_RUNNER_NTP_FIXTURE_RUN=\$(uuidgen) xcodebuild test ... (docs/TESTING.md). A run from Xcode&apos;s Test action names none, so the journeys do not run from it.&quot; &gt; &quot;$log&quot;; exit 1&#10;fi&#10;if grep -qxF &quot;$run&quot; &quot;$runs/$TARGET_DEVICE_IDENTIFIER.used&quot; 2&gt;/dev/null || ! echo &quot;$run&quot; &gt;&gt; &quot;$runs/$TARGET_DEVICE_IDENTIFIER.used&quot;; then&#10;  echo &quot;test-fixtures: the run $run was used before on this Simulator, or cannot be recorded; give every invocation a new TEST_RUNNER_NTP_FIXTURE_RUN&quot; &gt; &quot;$log&quot;; exit 1&#10;fi&#10;NTP_FIXTURE_INVOCATION=&quot;$run&quot; NTP_FIXTURE_INVOKER=$PPID &quot;$SRCROOT/Tools/test-fixtures.sh&quot; start &quot;$TARGET_DEVICE_IDENTIFIER&quot; &gt; &quot;$log&quot; 2&gt;&amp;1&#10;">
+               scriptText = "NTP_FIXTURE_INVOKER=$PPID &quot;$SRCROOT/Tools/test-fixtures.sh&quot; pre-action &quot;$TARGET_DEVICE_IDENTIFIER&quot;&#10;">
                <EnvironmentBuildable>
                   <BuildableReference
                      BuildableIdentifier = "primary"
@@ -66,7 +66,7 @@
             ActionType = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">
             <ActionContent
                title = "Stop UI-test fixture servers"
-               scriptText = "rm -f &quot;$SRCROOT/.work/test-fixtures/runs/$TARGET_DEVICE_IDENTIFIER.receipt.json&quot;&#10;&quot;$SRCROOT/Tools/test-fixtures.sh&quot; stop &quot;$TARGET_DEVICE_IDENTIFIER&quot; &gt; &quot;$SRCROOT/.work/test-fixtures/post-action.log&quot; 2&gt;&amp;1&#10;">
+               scriptText = "&quot;$SRCROOT/Tools/test-fixtures.sh&quot; post-action &quot;$TARGET_DEVICE_IDENTIFIER&quot;&#10;">
                <EnvironmentBuildable>
                   <BuildableReference
                      BuildableIdentifier = "primary"
@@ -103,13 +103,6 @@
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>
-      <EnvironmentVariables>
-         <EnvironmentVariable
-            key = "PLAYBACK_VIDEO_FIXTURE_URL"
-            value = "http://127.0.0.1:59421"
-            isEnabled = "YES">
-         </EnvironmentVariable>
-      </EnvironmentVariables>
    </TestAction>
    <LaunchAction
       buildConfiguration = "Debug"

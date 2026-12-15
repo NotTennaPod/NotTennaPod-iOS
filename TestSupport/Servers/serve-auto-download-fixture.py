@@ -1,4 +1,5 @@
 """Session-isolated refresh with one included and one excluded downloadable episode."""
+from fixture_ports import PORTS
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlsplit, parse_qs
 from threading import Lock
@@ -35,4 +36,4 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
 
 # own port: 18770 is the authenticated feed
-ThreadingHTTPServer(('127.0.0.1', 18775), Handler).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', PORTS["auto-download"]), Handler).serve_forever()

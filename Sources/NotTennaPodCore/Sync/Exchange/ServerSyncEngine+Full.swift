@@ -33,7 +33,7 @@ extension ServerSyncEngine {
     public func forceFullSynchronization() async -> ServerExchangeReport {
         // One exchange at a time: a running one finishes first.
         if let running { _ = await running.value }
-        let task = Task(priority: .utility) { await LibraryChangeOrigin.$current.withValue(.sync) { await self.performFull() } }
+        let task = Task(priority: .utility) { await LibraryChangeOrigin.$current.withValue(.sync) { await self.performFull(reconnected: false) } }
         running = task
         let report = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         running = nil
@@ -44,15 +44,22 @@ extension ServerSyncEngine {
     /// resumable: units are atomic, and the next exchange continues from the live cursor.
     public func cancelExchange() { running?.cancel() }
 
-    private func performFull() async -> ServerExchangeReport {
+    /// `reconnected`: a reconnection this request met (`410 history_expired`) has just run.
+    private func performFull(reconnected: Bool) async -> ServerExchangeReport {
         pushRefusedThisExchange = false
         // A snapshot the server refused waits for an explicit retry or an update; the request stays owed, and the
         // exchange goes on as usual meanwhile.
         if let state = try? await store.serverExchangeState(), !state.permits(.snapshot) { return await performExchange() }
-        // A download this network may not carry (mobile data or Low Data Mode while the mobile-data preference does not
-        // allow sync) waits: the ordinary exchange runs meanwhile, so other changes keep arriving. A complete download
-        // needs no network.
-        if let wait = await transport.bulkWaitReason(), ServerSnapshotSpool.manifest(in: fullSpool)?.complete != true {
+        // A reconnection in progress (PROTOCOL §17.9) runs first: the repair's requests are checked, so they wait for its
+        // fresh stamp. The request stays owed; the repair follows once the reconnection ended.
+        if (try? archive.reconnection()) != nil {
+            let reconnecting = await performExchange()
+            if (try? archive.reconnection()) != nil { return reconnecting }
+        }
+        // The download's gate (`snapshotWait`). A network it may not use waits: the ordinary exchange runs meanwhile, so other
+        // changes keep arriving.
+        let gate = try? await snapshotWait(in: fullSpool, identity: nil, .baseSwitch(delta: false))
+        if case .network(let wait) = gate {
             try? await store.requestServerFullSynchronization()
             var report = await performExchange()
             report.fullSynchronizationWaitsForNetwork = wait
@@ -66,6 +73,7 @@ extension ServerSyncEngine {
         }
         var report = ServerExchangeReport()
         do {
+            try await negotiateProtocol()
             log("full", "started")
             // Owed until a repair is published, across relaunches: its download is kept, and holds later commits, only
             // while it is owed.
@@ -75,15 +83,11 @@ extension ServerSyncEngine {
             try await applyPending(&report)
             try await push(&report)
             // While audio plays, a library too large to stage then waits before anything is downloaded.
-            var playingLarge = false
-            if await isPlaying() {
-                // A kept download's size counts when it is larger than this library (what staging would write).
-                let incoming = ServerSnapshotSpool.manifest(in: fullSpool)?.records ?? 0
-                playingLarge = max(try await store.serverRecordCount(), incoming) > fullStagingWhilePlaying
-            }
-            if report.waiting || playingLarge {
-                if playingLarge { report.waitingForPause = true }
+            if report.waiting || gate == .pause {
+                if gate == .pause { report.waitingForPause = true }
                 log("full", report.waitingForBackground ? "waits until NotTennaPod is in the background" : "waits for playback to pause")
+            } else if gate == .processingTime {
+                log("full", "the download waits for a processing background task or the app")
             } else if report.pause.map(\.pullsContinue) ?? true {
                 try await reproject(&report)
                 if !report.waiting, report.retryAfter == nil {
@@ -99,6 +103,10 @@ extension ServerSyncEngine {
             if report.retryAfter == nil, !report.waitingForDependencies { failures = 0 }
             // Published: nothing is held any more.
             if report.reprojected { report.fullSynchronizationHolds = false }
+        } catch ServerExchangeError.historyExpired(let expired) where !reconnected {
+            // Away longer than the server's window: it reconnects as any exchange does, then the repair goes on.
+            do { try beginReconnection(expired) } catch { log("error", ServerLogValue.failure(error)) }
+            return await performFull(reconnected: true)
         } catch let error as ServerExchangeError {
             await handle(error, &report)
         } catch let refused as ServerRequestRefused {
@@ -158,28 +166,27 @@ extension ServerSyncEngine {
         let folder = fullSpool
         _ = try await fullSyncFence()
         let identity = ServerSnapshotIdentity(mode: "upgrade", installID: state.installID, logID: cursor.logID, epoch: cursor.epoch)
-        let existing = ServerSnapshotSpool.manifest(in: folder).flatMap { $0.identity == identity ? $0 : nil }
-        if existing?.complete != true, !snapshotsAllowed {
-            log("full", "the download waits for a processing background task or the app")
-            return
-        }
         guard bulkSpaceReturned(&report) else { return }
-        let transport = transport, disk = disk, limit = snapshotPageLimit
-        let estimate = await snapshotEstimate()
-        var spool = ServerSnapshotSpool(folder: folder, identity: identity, fetch: { page in
-            var body: ContractObject = ["mode": "upgrade", "cursor": .string(cursor.encoded), "install_id": .string(state.installID),
-                                        "acked_install_seq": .integer(state.acked)]
+        let transport = transport, limit = snapshotPageLimit
+        var request: ContractObject = ["mode": "upgrade", "cursor": .string(cursor.encoded), "install_id": .string(state.installID),
+                                       "acked_install_seq": .integer(state.acked)]
+        try stampMember(&request)
+        let spool = await snapshotSpool(folder, identity: identity, .baseSwitch(delta: false), crashPoint: "full.page") { [request] page in
+            var body = request
             if let page { body["page"] = .string(page) } else if let limit { body["limit"] = .integer(Int64(limit)) }
             return try await ServerRequestRefused.mapping(.snapshot) { try await transport.snapshot(.object(body)) }
-        }, restarts: { error, resumed in
-            let code = (error as? ServerExchangeError)?.code
-            return code == "view_expired" || (resumed && code == "invalid_request")
-        })
-        spool.clock = clock
-        disk.guarding(&spool, estimate: estimate)
-        let hook = stepCrashPoint
-        spool.beforeRequest = { try hook?("full.page") }
-        let snapshot = try await spool.run()
+        }
+        let snapshot: ServerAttachSnapshot
+        do { snapshot = try await spool.run() } catch let wait as ServerSnapshotWait {
+            // The gate held a later page (the download is kept): the request stays owed, and the report says what it waits for.
+            switch wait {
+            case .network(let network): report.fullSynchronizationWaitsForNetwork = network
+            case .pause: report.waitingForPause = true
+            case .processingTime: break
+            }
+            log("full", "the download waits: \(wait)")
+            return
+        }
         ServerSnapshotEstimate.record(snapshot, in: staging)
         try crash("full.spooled")
         let head = try SyncCursor(encoded: snapshot.head)
@@ -256,11 +263,13 @@ extension ServerSyncEngine {
     /// the next exchange or the pause, never built again while that cursor is live) and the report says what it waits
     /// for.
     func publishReprojection(_ snapshot: ServerAttachSnapshot, head: SyncCursor, replacing: SyncCursor?, recoveryID: String? = nil,
-                             _ report: inout ServerExchangeReport) async throws -> Bool {
+                             state: ServerStateSwitch? = nil, _ report: inout ServerExchangeReport) async throws -> Bool {
+        var state = state
         // The local-change log's end before anything of the library is read (the registrations below included): what
         // changes after it, the switch re-projects or defers for.
         let touches = try await store.serverTouchWatermark()
-        // Secrets first (PROTOCOL §6.8), and the archive completed with the snapshot's entries and decisions.
+        // Secrets first (PROTOCOL §6.8), and the archive completed with the snapshot's entries and decisions, and a `state`
+        // snapshot's cut answers (PROTOCOL §17.12), as a pull archives them; its statistics resets go to its switch.
         var secrets = Set<String>()
         var entries: [ServerAcceptedEntry] = [], decisions: [ServerDecision] = []
         let now = now()
@@ -269,7 +278,12 @@ extension ServerSyncEngine {
         let pending = try await store.pendingServerRegistrations()
         var resolutions: [ServerDecision] = []
         try snapshot.forEachItem { item in
-            if let accepted = item["accepted"] { entries.append(try ServerAcceptedEntry(accepted)) }
+            if let accepted = item["accepted"] {
+                let entry = try ServerAcceptedEntry(accepted)
+                entries.append(entry)
+                if entry.type == "statistics.reset", entry.isCausalNode { state?.resets.append(entry) }
+            }
+            else if let answer = item["cut_coverage"] { try archive.recordCutCoverage(answer) }
             else if let decision = item["decision"] {
                 let decoded = try ServerDecision(decision)
                 decisions.append(decoded)
@@ -291,7 +305,8 @@ extension ServerSyncEngine {
         removeFullStagingFiles()
         var keep = false
         defer { if !keep { Self.removeStagingFile(file) } }
-        let staged = try ServerFullReprojection.stageBase(snapshot, into: file, budget: disk.budget(at: staging))
+        let staged = try ServerFullReprojection.stageBase(snapshot, into: file, over: state?.delta == true ? databaseURL : nil,
+                                                          budget: disk.budget(at: staging))
         // The registrations the snapshot resolves: their podcasts are their own feeds (as a unit's resolution gives
         // them), and their drafts' materialization is the publication's work too.
         var resolvedFeeds: [String: Int64] = [:]
@@ -302,7 +317,7 @@ extension ServerSyncEngine {
         try crash("full.staged")
         // Projecting a large library takes seconds of processor time the player shares (PROTOCOL §6.8): while audio plays, only
         // a small one is projected; a larger one waits for a pause or stop, as an over-budget publication does.
-        if await isPlaying(), staged.records > fullStagingWhilePlaying {
+        if try await fullSwitchWaitsForPause(incoming: staged.records) {
             report.waitingForPause = true
             log("full", "\(staged.records) records wait for playback to pause")
             return false
@@ -317,6 +332,7 @@ extension ServerSyncEngine {
                 build = try ServerFullReprojection.build(database: databaseURL, file: file, history: history, now: now,
                                                          feedIDs: reserved.feeds, episodeIDs: reserved.episodes, touches: touches,
                                                          target: head, admissionsSeen: replacing == nil, resolvedFeeds: resolvedFeeds,
+                                                         retiring: state?.retiring ?? [], resets: state?.resets.map(\.opID) ?? [],
                                                          budget: disk.budget(at: staging))
             } catch ServerApplyError.needsLocalIDs {
                 extra = max(1_024, extra * 4)
@@ -333,7 +349,7 @@ extension ServerSyncEngine {
                 return false
             }
             keptFull = ServerKeptFull(head: head, build: build, records: staged.records, now: now, replacing: replacing,
-                                      resolutions: resolutions, recoveryID: recoveryID)
+                                      resolutions: resolutions, recoveryID: recoveryID, state: state)
             keep = true
             if try await publishFull(keptFull!, &report) { return true }
             if keptFull != nil { return false } // kept for a later exchange or the pause
@@ -349,7 +365,7 @@ extension ServerSyncEngine {
     /// local changes made since it was built (PROTOCOL §6.8). Returns whether it was published; otherwise it is kept
     /// (still `keptFull`) for a later exchange or the pause, or dropped to be built again (what it was built on moved).
     @discardableResult
-    private func publishFull(_ kept: ServerKeptFull, _ report: inout ServerExchangeReport) async throws -> Bool {
+    func publishFull(_ kept: ServerKeptFull, _ report: inout ServerExchangeReport) async throws -> Bool {
         let build = kept.build
         let kind = kept.replacing == nil ? "Force full synchronization" : "The recovery's base switch"
         let what = "\(kind): \(build.work) row writes"
@@ -367,7 +383,7 @@ extension ServerSyncEngine {
             do {
                 let result = try await store.publishFullReprojection(build, head: kept.head, now: kept.now, crash: stepCrashPoint, ticket: ticket,
                                                                      workLimit: ticket == nil && busy ? publishWorkLimit : nil, history: history,
-                                                                     resolutions: kept.resolutions, budget: disk.budget(at: staging))
+                                                                     resolutions: kept.resolutions, state: kept.state, budget: disk.budget(at: staging))
                 try await dropKeptFull()
                 report.publishedUnits += 1
                 report.reprojected = true
@@ -441,4 +457,84 @@ struct ServerKeptFull: Sendable {
     var resolutions: [ServerDecision] = []
     /// The recovery whose base switch it is: published only by that recovery (or a repair while its cursor is live).
     var recoveryID: String? = nil
+    /// A `state` snapshot's switch: what it changes besides the base, in its publication.
+    var state: ServerStateSwitch? = nil
+}
+
+/// How a snapshot download activates, for its gate (`ServerSyncEngine.snapshotWait`).
+enum ServerSnapshotActivation: Sendable {
+    /// A base switch (Force full synchronization's, a recovery's), staged over this library when `delta`.
+    case baseSwitch(delta: Bool)
+    /// A reconnection's `state` snapshot: a base switch once its first page says it is full; a delta applies as a unit, paced.
+    case asItsFirstPageSays
+}
+
+/// Why a snapshot download waits now (`ServerSyncEngine.snapshotWait`).
+enum ServerSnapshotWait: Error, Equatable, Sendable {
+    /// For a network a whole-library download may use (mobile data, or Low Data Mode, while the mobile-data preference
+    /// does not allow sync).
+    case network(ServerNetworkWait)
+    /// For a processing background task or the app: a background app refresh task's seconds would cut it off.
+    case processingTime
+    /// For playback to pause: its base switch is too large to stage while audio plays.
+    case pause
+}
+
+extension ServerSyncEngine {
+    /// The one gate every snapshot download passes (a Force full synchronization's, a recovery's, a reconnection's `state`
+    /// snapshot), before it starts or continues and before each later page (PROTOCOL §6.14, §17.11, §17.14, §17.20): a
+    /// download not complete yet (`kept`: its spool's manifest) waits for a network it may use and for time that can finish
+    /// it; and one that activates as a base switch (`switches`) waits while a large library plays (`fullSwitchWaitsForPause`,
+    /// `delta`: staged over this library), so nothing more of it is downloaded, verified or staged meanwhile. Nil: it may run.
+    func snapshotWait(_ kept: ServerSnapshotManifest?, switches: Bool = true, delta: Bool = false) async throws -> ServerSnapshotWait? {
+        if kept?.complete != true {
+            if let wait = await transport.bulkWaitReason() { return .network(wait) }
+            if !snapshotsAllowed { return .processingTime }
+        }
+        if switches, try await fullSwitchWaitsForPause(incoming: kept?.records, delta: delta) { return .pause }
+        return nil
+    }
+
+    /// The gate for the download kept in `folder` (its manifest when it is of `identity`; nil: whichever is kept).
+    func snapshotWait(in folder: URL, identity: ServerSnapshotIdentity?, _ activation: ServerSnapshotActivation) async throws -> ServerSnapshotWait? {
+        let kept = ServerSnapshotSpool.manifest(in: folder).flatMap { identity == nil || $0.identity == identity ? $0 : nil }
+        switch activation {
+        case .baseSwitch(let delta): return try await snapshotWait(kept, delta: delta)
+        case .asItsFirstPageSays:
+            let full = try kept?.pages.first.map { try !Self.isDelta(page: folder.appendingPathComponent($0.file)) } ?? false
+            return try await snapshotWait(kept, switches: full)
+        }
+    }
+
+    /// A snapshot download into `folder` (PROTOCOL §6.14, §17.11, §17.14), the one way each is set up: resumed from its kept
+    /// pages, started again when the server no longer holds its view, its room checked, `crashPoint` named before each
+    /// request, and the gate (`snapshotWait`) passed before each page: a page it holds is not fetched, the pages kept and the
+    /// wait thrown (`ServerSnapshotWait`).
+    func snapshotSpool(_ folder: URL, identity: ServerSnapshotIdentity, _ activation: ServerSnapshotActivation, crashPoint: String,
+                       fetch: @escaping @Sendable (String?) async throws -> ContractJSON) async -> ServerSnapshotSpool {
+        var spool = ServerSnapshotSpool(folder: folder, identity: identity, fetch: fetch, restarts: { error, resumed in
+            let code = (error as? ServerExchangeError)?.code
+            return code == "view_expired" || (resumed && code == "invalid_request")
+        })
+        spool.clock = clock
+        let hook = stepCrashPoint
+        spool.beforeRequest = { [self] in
+            try hook?(crashPoint)
+            if let wait = try await snapshotWait(in: folder, identity: identity, activation) { throw wait }
+        }
+        disk.guarding(&spool, estimate: await snapshotEstimate())
+        return spool
+    }
+
+    /// The one rule for a full base switch while audio plays (PROTOCOL §17.20): projecting a library of more than
+    /// `fullStagingWhilePlaying` records takes seconds of processor time the player shares, so the switch waits for a pause or
+    /// the episode's end, and nothing of it is downloaded, verified or staged again meanwhile. What staging writes counts: the
+    /// larger of this library and the incoming one (`incoming`: a kept download's or a staged base's records), or for a
+    /// recovery's delta from its fork (`delta`), which is staged over this library, both. Force full synchronization, a
+    /// recovery and a full `state` snapshot ask it before each step that would stage.
+    func fullSwitchWaitsForPause(incoming: Int?, delta: Bool = false) async throws -> Bool {
+        guard await isPlaying() else { return false }
+        let live = try await store.serverRecordCount()
+        return (delta ? live + (incoming ?? 0) : max(live, incoming ?? 0)) > fullStagingWhilePlaying
+    }
 }

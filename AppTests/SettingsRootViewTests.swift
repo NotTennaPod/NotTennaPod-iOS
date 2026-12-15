@@ -203,11 +203,11 @@ struct SettingsRootViewTests {
             }
             controller.traitOverrides.remove(UITraitLayoutDirection.self)
             let page = try #require(all(controller.view, AboutSettingsView.self).first)
-            let previous = UIPasteboard.general.items
-            defer { UIPasteboard.general.items = previous }  // leave the clipboard as it was
-            UIPasteboard.general.string = ""
+            try #require(page.onCopyVersion != nil)
+            var copied: String?
+            page.onCopyVersion = { copied = $0 }
             try #require(find("about_version", page, as: UIControl.self)).sendActions(for: .touchUpInside)
-            #expect(UIPasteboard.general.string == AboutSettingsView.versionSummary)
+            #expect(copied == AboutSettingsView.versionSummary)
             try #require(find("about_licenses", page, as: UIControl.self)).sendActions(for: .touchUpInside)
             controller.view.layoutIfNeeded()
             #expect(find("screenTitle", controller.view, as: UILabel.self)?.text == "Licenses")

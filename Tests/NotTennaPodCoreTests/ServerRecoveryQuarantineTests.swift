@@ -67,7 +67,8 @@ import Testing
             }
             let recovery = try #require(try await Recovery.recovery(b))
             #expect(recovery.finished && recovery.complete == false && !recovery.waiting, "\(recovery)")
-            #expect(try await b.engine.exchange().recovery == .incomplete, "the page says some changes could not be restored")
+            let noted = await b.engine.exchange()
+            #expect(noted.recovery == nil && noted.unrecoveredChanges > 0, "the status line notes the changes that couldn't be recovered")
             #expect(try b.rows("SELECT main_author != '\(author)' FROM ntp_library") == [["1"]], "a fresh author continues")
             #expect(try b.rows("SELECT count(*) FROM ntp_overlays") == [["0"]])
             #expect(try await b.log().contains { $0.kind == "recovery" && $0.detail.contains("can never be restored") })

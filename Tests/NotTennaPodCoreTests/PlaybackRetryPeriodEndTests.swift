@@ -42,13 +42,13 @@ import Testing
         func stopMonitoring() {}
         func close() { playing = false; closed = true }
         /// Presents what is written, at once or at `pace` times real time, as a renderer that keeps up does.
-        func consumeAvailable() {
+        func consumeAvailable(keepingLastFrame: Bool = false) {
             guard playing else { return }
-            var frame = endFrame
+            var frame = keepingLastFrame ? max(0, endFrame - 1) : endFrame
             if pace.isFinite, let from = playingFrom {
                 let elapsed = from.wall.duration(to: .now)
                 let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-                frame = min(endFrame, from.frame + Int64(seconds * pace * Double(rate)))
+                frame = min(frame, from.frame + Int64(seconds * pace * Double(rate)))
             }
             currentTime = CMTime(value: frame, timescale: rate); onTimeChanged?()
         }
@@ -201,7 +201,7 @@ import Testing
             defer { server?.stop() }
             let retry: PCMSourceRetry
             let decoder: any PCMDecoding
-            let waiting: () -> Bool, exited: () -> Bool, ownFailure: () -> (any Error)?
+            let exited: () -> Bool, ownFailure: () -> (any Error)?
             let failLater: () -> Void
             // Makes the error outstanding while the reader waits: four failed attempts, or the relay's fourth failure.
             let makeOutstanding: () async throws -> Void
@@ -215,7 +215,6 @@ import Testing
                 makeOutstanding = { for _ in 0..<4 { _ = try retry.plan(for: URLError(.networkConnectionLost), lengthKnown: true) } }
                 let producer = NativeAudioPacketProducer(input: input, timeline: .init(durationMicroseconds: 8_000_000, seekable: true), format: .wav)
                 decoder = try await NativeBufferedAudioDecoder.open(producer: producer)
-                waiting = { input.gate.waitingReaders > 0 && producer.snapshot().waitingConsumer }
                 exited = { producer.snapshot().exited }; ownFailure = { producer.sourceFailure.error }
                 failLater = { input.gate.open(.error(URLError(.badServerResponse))) }
             case .mp3:
@@ -238,7 +237,6 @@ import Testing
                 let source = NativeMP3PlaybackSource(url: started.url, proxy: PodcastProxy(), retry: retry)
                 let mp3 = try await PlaybackTestWaits.with(idleSeconds: 2) { try await source.makeDecoder(start: .zero, prepareSourceTimeline: true) }
                 decoder = mp3
-                waiting = { mp3.producerSnapshot.waitingConsumer }
                 exited = { mp3.producerSnapshot.exited }; ownFailure = { mp3.sourceFailure?.error }
                 failLater = { fatal.withLock { $0 = true } }
             case .ffmpeg:
@@ -248,7 +246,6 @@ import Testing
                 makeOutstanding = { for _ in 0..<4 { _ = try retry.plan(for: URLError(.networkConnectionLost), lengthKnown: true) } }
                 let ffmpeg = try await FFmpegPCMDecoder.openBuffered(input: input, prepareSourceTimeline: true)
                 decoder = ffmpeg
-                waiting = { input.gate.waitingReaders > 0 }
                 exited = { input.gate.waitingReaders == 0 }; ownFailure = { ffmpeg.sourceFailure?.error }
                 failLater = { input.gate.open(.error(URLError(.badServerResponse))) }
             }
@@ -257,10 +254,16 @@ import Testing
                 transport: transport)
             defer { session.close() }
             try await session.prepare(); try session.play()
-            // Present everything until the reader waits for the source.
-            try await drive(session, transport, seconds: 15) {
-                waiting() && session.presentedFrames == session.writtenFrames && session.writtenFrames > 0 && session.state != .playing
+            // The accelerated renderer must not outrun a busy decoder and enter rebuffering before
+            // the source actually stalls. Keep one frame until the decoder is waiting on the source.
+            let buffer = try #require(decoder.bufferState)
+            let drained = await playbackEventually(seconds: 15) {
+                let snapshot = buffer.snapshot
+                let stalled = snapshot.isWaitingForSamples && snapshot.isWaitingForSource
+                transport.consumeAvailable(keepingLastFrame: !stalled)
+                return stalled && session.presentedFrames == session.writtenFrames && session.writtenFrames > 0 && session.state == .buffering
             }
+            try #require(drained, "the renderer did not drain at the source stall")
             // Nothing more can be written until the error is committed: the reader waits for the source.
             #expect(retry.currentError == nil, "the error was outstanding before the test made it so")
             let atCommit = session.writtenFrames

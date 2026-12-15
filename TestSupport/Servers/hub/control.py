@@ -6,6 +6,8 @@ fixture launcher sees the port while the candidate still builds; `GET /ready` wa
   POST /accounts {password, username?, import?}   a fresh account; `import` names an Android database or OPML file
                                        in the repository, imported through the web client's import first
   POST /accounts/<id>/password {password}         the administrator resets an account's password (tokens revoked)
+  POST /accounts/replace {username, password, import, backup}   Replace library through the web client: the account's
+                                       library replaced by `import`; the pre-replace backup is named `backup` (restore undoes it)
 
   GET  /events?after=&wait=&count=&<member>=<value>...   the event log; `wait` (seconds) long-polls for `count`
   POST /events/wait {after, filters, count, timeout}      the same, as JSON (404 with `last` when it runs out)
@@ -14,6 +16,7 @@ fixture launcher sees the port while the candidate still builds; `GET /ready` wa
   POST /server/start {clock_offset?} | /server/stop | /server/crash {restart?} | /server/hang | /server/resume
   POST /server/restart {clock_offset?} | /server/clock {offset}
   POST /server/backup {name} | /server/restore {name} | /server/wipe {setup?} | /server/witness
+  GET  /server/service                 the server's service page, read as its administrator (each account's compaction)
 
   GET  /proxy | POST /proxy/state {state} | POST /proxy/dead-events {dead}
   POST /proxy/rules {mode, method?, path?, fact_type?, skip?, count?, ...} | /proxy/rules/<id>/disarm
@@ -409,6 +412,11 @@ def _handler(hub: Hub):
                         raise ValueError("the import must be in the repository")
                     result["import"] = hub.server.import_library(result["username"], body["password"], path)
                 return 201, result
+            if parts == ["replace"]:
+                path = (ROOT / body["import"]).resolve()
+                if ROOT not in path.parents:
+                    raise ValueError("the import must be in the repository")
+                return 200, hub.server.import_library(body["username"], body["password"], path, replace=body["backup"])
             if len(parts) == 2 and parts[1] == "password":
                 hub.server.set_password(parts[0], body["password"])
                 return 200, {}
@@ -418,6 +426,8 @@ def _handler(hub: Hub):
             server = hub.server
             if method == "GET" and not parts:
                 return 200, server.describe()
+            if method == "GET" and parts == ["service"]:
+                return 200, server.send("GET", "/v1/admin/service", None)
             if method != "POST" or len(parts) != 1:
                 raise KeyError("no such server route")
             action = parts[0]

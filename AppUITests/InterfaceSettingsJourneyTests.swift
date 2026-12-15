@@ -29,7 +29,7 @@ final class InterfaceSettingsJourneyTests: XCTestCase {
                         <item><guid>cover-episode-\(index)</guid><title>Cover episode \(index)</title>
                         <pubDate>Mon, 2\(index) Sep 2026 08:00:00 GMT</pubDate>
                         <itunes:image href="\(base)/episode.png"/>
-                        <enclosure url="http://127.0.0.1:18765/30sec.mp3?cover=\(index)" type="audio/mpeg" length="120017"/>
+                        <enclosure url="\(fixtureURL("listening"))/30sec.mp3?cover=\(index)" type="audio/mpeg" length="120017"/>
                         <itunes:duration>00:30</itunes:duration></item>
                         """ }.joined()
                     let feed = """

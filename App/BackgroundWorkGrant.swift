@@ -60,7 +60,10 @@ extension AppDelegate {
             // A download parked until saved state can be read holds no background time.
             .init(hasWork: { [weak self] in self?.downloads?.hasProcessWork == true },
                   park: { [weak self] in self?.downloadRouter?.pauseForegroundTransfers() },
-                  changed: { [weak self] background in if !background { self?.downloadRouter?.resumeForegroundTransfers() } }),
+                  changed: { [weak self] background in
+                      self?.downloads?.setForeground(!background)
+                      if !background { self?.downloadRouter?.resumeForegroundTransfers() }
+                  }),
             .manualRefresh { [weak self] in self?.manualRefresh },
         ])
     }

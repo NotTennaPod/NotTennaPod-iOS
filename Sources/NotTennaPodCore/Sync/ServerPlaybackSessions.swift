@@ -207,13 +207,14 @@ struct ServerSyncSession: Codable, Equatable, Sendable {
         return max(cut, localCut ?? 0)
     }
 
-    /// An accepted statistics reset's cut of this session: the greatest of its exports in the reset's causal past (the
-    /// server's coverage walk, PROTOCOL §8). Ordinals are monotone along the author's chain, so the first found from the end is
-    /// the greatest. Returns whether the accepted cut moved.
+    /// An accepted statistics reset's cut of this session: the greatest of its exports the reset covers (the server's coverage
+    /// walk, PROTOCOL §8, and its answer for exports the library pruned, §17.18). An export the server has not accepted
+    /// (`ServerUnsent`, in the library `db`) is never covered. Ordinals are monotone along the author's chain, so the first found from the end
+    /// is the greatest. Returns whether the accepted cut moved.
     @discardableResult
-    mutating func noteAcceptedCut(by reset: String, _ history: ServerHistoryOracle) throws -> Bool {
+    mutating func noteAcceptedCut(by reset: String, _ history: ServerHistoryOracle, unsentIn db: LibrarySQLite) throws -> Bool {
         for export in exports.reversed() where export.void != true {
-            guard try history.isInPast(export.op, of: reset) else { continue }
+            guard try !ServerUnsent.contains(export.op, db), try history.covers(reset, export.op) else { continue }
             guard export.ordinal > cutAccepted?.ordinal ?? 0 else { return false }
             cutAccepted = Cut(op: reset, ordinal: export.ordinal, contribution: export.contribution)
             return true
@@ -319,6 +320,8 @@ struct ServerTransitionFact: Codable, Equatable, Sendable {
 /// pause's export comes before the resume that follows it whatever the clocks say.
 struct ServerTransitionState: Codable, Equatable, Sendable {
     var current: ServerPendingTransition?
+    /// The latest account listen settled on this device. Clearing the player keeps it.
+    var followed: ServerListening?
     var due: [ServerTransitionFact] = []
     var sequence: Int64 = 0
 
@@ -466,7 +469,7 @@ extension FeedLibraryStore {
     /// The pending `leave` of a newly loaded episode (PROTOCOL §8.4), with the claim its position is displayed under and the
     /// baseline the loaded position was decided against: settled when the position came from the record, not when
     /// this device's own pending intent supplied it.
-    private func loadedTransition(_ episodeID: Int64) throws -> ServerPendingTransition {
+    func loadedTransition(_ episodeID: Int64) throws -> ServerPendingTransition {
         let shown = try displayedPosition(episodeID)
         var observed = try positionVersion(episodeID)
         // Settled only when the loaded position is this version's: not under pending own intent (the local position was
@@ -669,9 +672,9 @@ extension FeedLibraryStore {
         activeCapture?.playbackDue = true
     }
 
-    /// `resetPlaybackPosition` (PROTOCOL §8): the episode's sessions export their unexported save and close locally; the
-    /// pending transition is cleared.
-    func journalPositionReset(episodeID: Int64, now: Int64) throws {
+    /// A position reset or a passive selection closes playback locally at its last save.
+    /// The pending transition is cleared without finishing the episode.
+    func closePlaybackLocally(episodeID: Int64, now: Int64) throws {
         guard isServerLibrary else { return }
         try database.execute("DELETE FROM ntp_sessions WHERE state = 'pending' AND episode_id = ?", [.integer(episodeID)])
         var transitions = try transitionState()
@@ -1164,14 +1167,12 @@ extension FeedLibraryStore {
         for var session in try syncSessions("state != 'pending'") {
             let before = session
             for index in session.exports.indices where voided.contains(session.exports[index].op) { session.exports[index].void = true }
+            let db = database
             if session.exports.contains(where: { retiredPlayback.contains($0.op) }) {
-                try session.noteRetiredExports { op in
-                    try database.scalar("SELECT (SELECT count(*) FROM ntp_outbox WHERE op_id = ?) + (SELECT count(*) FROM ntp_drafts WHERE op_id = ?)",
-                                        [.text(op), .text(op)]) > 0
-                }
+                try session.noteRetiredExports { try ServerUnsent.isPendingLocal($0, db) }
             }
             if let history {
-                for reset in resets { try session.noteAcceptedCut(by: reset, history) }
+                for reset in resets { try session.noteAcceptedCut(by: reset, history, unsentIn: db) }
             } else if let pending = session.cutPending, retiredResets.contains(pending.op), pending.ordinal > session.cutAccepted?.ordinal ?? 0 {
                 session.cutAccepted = .init(op: pending.op, ordinal: pending.ordinal, contribution: pending.contribution)
             }

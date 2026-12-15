@@ -1,4 +1,5 @@
 """Loopback-only deterministic chapter UI fixture; unchanged30s MP3 bytes."""
+from fixture_ports import PORTS
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
@@ -27,13 +28,13 @@ class Handler(BaseHTTPRequestHandler):
             rich = path == "/rich-feed.xml"
             chapter_file = "failed-link-chapters.json" if path == "/failed-link-feed.xml" else ("rich-chapters.json" if rich else "chapters.json")
             if path == "/text-feed.xml": chapter_file = "text-chapters.json"
-            feed_art = '<image><url>http://127.0.0.1:18807/feed-art.png</url></image>' if rich else ""
+            feed_art = f'<image><url>http://127.0.0.1:{self.server.server_port}/feed-art.png</url></image>' if rich else ""
             content_type = "application/rss+xml"
             data = (f'<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel>'
                     f'<title>Chapter parity</title><description>Chapter controls fixture</description>{feed_art}<item>'
                     f'<guid>chapters-one</guid><title>Chapter episode</title><description>Chapter playback fixture</description>'
-                    f'<enclosure url="http://127.0.0.1:18807/media.mp3" type="audio/mpeg" length="{len(media)}"/>'
-                    f'<podcast:chapters url="http://127.0.0.1:18807/{chapter_file}" type="application/json+chapters"/>'
+                    f'<enclosure url="http://127.0.0.1:{self.server.server_port}/media.mp3" type="audio/mpeg" length="{len(media)}"/>'
+                    f'<podcast:chapters url="http://127.0.0.1:{self.server.server_port}/{chapter_file}" type="application/json+chapters"/>'
                     f'</item></channel></rss>').encode()
         elif path == "/chapters.json":
             content_type = "application/json"
@@ -54,10 +55,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/rich-chapters.json":
             content_type = "application/json"
             data = json.dumps({"version":"1.2.0", "chapters":[
-                {"startTime":0,"title":"Opening with a long chapter title that wraps onto a second line","img":"http://127.0.0.1:18807/chapter-wide.png","url":"http://127.0.0.1:18807/chapter-page?one=1#part"},
-                {"startTime":10,"title":"Tall chapter art","img":"http://127.0.0.1:18807/chapter-tall.png"},
+                {"startTime":0,"title":"Opening with a long chapter title that wraps onto a second line","img":f"http://127.0.0.1:{self.server.server_port}/chapter-wide.png","url":f"http://127.0.0.1:{self.server.server_port}/chapter-page?one=1#part"},
+                {"startTime":10,"title":"Tall chapter art","img":f"http://127.0.0.1:{self.server.server_port}/chapter-tall.png"},
                 {"startTime":20,"title":"Ordinary cover fallback"},
-                {"startTime":25,"title":"Unavailable artwork","img":"http://127.0.0.1:18807/missing.png"}]}).encode()
+                {"startTime":25,"title":"Unavailable artwork","img":f"http://127.0.0.1:{self.server.server_port}/missing.png"}]}).encode()
         elif path in ["/chapter-wide.png","/chapter-tall.png","/feed-art.png"]:
             content_type = "image/png"
             data = {"/chapter-wide.png":lambda:solid_png(120,60,(224,32,48)),
@@ -80,4 +81,4 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-ThreadingHTTPServer(("127.0.0.1", 18807), Handler).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", PORTS["player-chapters"]), Handler).serve_forever()

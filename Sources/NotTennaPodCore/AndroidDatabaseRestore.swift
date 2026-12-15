@@ -131,7 +131,7 @@ public enum AndroidDatabaseRestore {
             metadata.imageURL = row.string("image_url"); metadata.funding = funding(row.string("payment_link"))
             metadata.isPaged = row.int("is_paged") > 0; metadata.nextPageURL = row.string("next_page_link")
             var feed = LibraryFeed(id: id, source: row.string("download_url") ?? "", metadata: metadata, episodes: [])
-            if !["rss", "atom"].contains(row.string("type") ?? "") { feed.markImportedPlaceholder() }
+            if !["rss", "atom"].contains(row.string("type") ?? "") { feed.markTypeUnknown() }
             feed.customTitle = row.string("custom_title")
             let attempt = row.long("downloaded")
             feed.lastRefreshAttempt = attempt == 0 ? nil : Date(timeIntervalSince1970: Double(attempt) / 1000)

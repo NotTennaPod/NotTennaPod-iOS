@@ -30,8 +30,10 @@ import Testing
         var pauseSync: @MainActor (ServerPauseReason) async -> Void = { _ in }
         var address: ServerAddress { ServerAddress(entered: server.base.absoluteString)! }
 
+        /// `http`: the account client's transport (nil: the system's).
         init(server: ExchangeServer, admin: AdminSession, applier: (any ServerAttachSnapshotApplier)? = nil,
-             bulkNetwork: (any ServerSyncNetworkGate)? = nil, disk: ServerBulkDiskPolicy? = nil) throws {
+             bulkNetwork: (any ServerSyncNetworkGate)? = nil, disk: ServerBulkDiskPolicy? = nil,
+             http: (any SynchronizationHTTPTransport)? = nil) throws {
             self.server = server; self.admin = admin
             root = FileManager.default.temporaryDirectory.appendingPathComponent("ServerAccounts-\(UUID())")
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -47,10 +49,8 @@ import Testing
             let vault = feedVault
             var dependencies = ServerAccounts.Dependencies(root: root, openLibrary: { [unowned self] in open },
                 requestSwitch: { [unowned self] target, reason, scene in
-                    switchScenes.append(scene)
-                    try await switcher.request(target, reason: reason)
-                    switchesDone += 1
-                }, secrets: secrets, makeClient: { ServerClient(address: $0) },
+                    try await requestSwitch(target, reason: reason, scene: scene)
+                }, secrets: secrets, makeClient: { address in http.map { ServerClient(address: address, transport: $0) } ?? ServerClient(address: address) },
                 provisioning: StoreServerLibraryProvisioning(feedVault: { vault }),
                 applier: applier ?? ServerExchangeAttachApplier(vault: { vault }),
                 device: ServerDevice(name: "NotTennaPod on iPhone", appVersion: "4a-test"))
@@ -59,7 +59,16 @@ import Testing
             dependencies.gate = LibraryGate()
             dependencies.bulkNetwork = bulkNetwork
             if let disk { dependencies.disk = disk }
+            accountDependencies = dependencies
             accounts = ServerAccounts(dependencies)
+            accounts.onFailure = { Issue.record("the attachment failed: \($0)") }
+        }
+
+        private var accountDependencies: ServerAccounts.Dependencies!
+
+        /// The app launched again: a new account service over the same files, nothing read yet.
+        func relaunchAccounts() {
+            accounts = ServerAccounts(accountDependencies)
             accounts.onFailure = { Issue.record("the attachment failed: \($0)") }
         }
 
@@ -67,9 +76,17 @@ import Testing
         var registry: LibraryRegistry { (try? LibraryRegistryFile(root: root).read()) ?? LibraryRegistry() }
         func cleanUp() { try? FileManager.default.removeItem(at: root) }
 
+        private func requestSwitch(_ target: LibraryReference, reason: LibraryRegistry.SwitchReason, scene: String?) async throws {
+            switchScenes.append(scene)
+            defer { switchesDone += 1 }
+            try await switcher.request(target, reason: reason)
+        }
+
         func waitFor(_ what: String, _ condition: @MainActor () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(30)
-            while !condition() {
+            // Restart publishes `open` inside the switcher's task. Let the account service's
+            // request return before the test continues or tears down this world.
+            while switchesDone != switchScenes.count || !condition() {
                 guard ContinuousClock.now < deadline else { Issue.record("timed out waiting for \(what)"); throw CancellationError() }
                 try await Task.sleep(for: .milliseconds(20))
             }
@@ -105,10 +122,16 @@ import Testing
         /// library import needs one).
         init(user username: String, password: String, server: ExchangeServer) async throws {
             base = server.base
+            try await logIn(username, password: password)
+        }
+        private func logIn(_ username: String, password: String) async throws {
+            cookie = nil
             _ = try await send("POST", "v1/auth/web", ["username": .string(username), "password": .string(password)])
             _ = try await send("POST", "v1/installations", ["install_id": .string(ContractIdentity.randomUUID()),
                 "instance_nonce": .string(ContractIdentity.randomUUID()), "name": "Firefox", "app_version": "1.0", "capabilities": ["queue"]])
+            credentials = (username, password)
         }
+        private var credentials: (username: String, password: String)?
         /// The session cookie is carried by hand: the server marks it Secure, which a cookie store keeps off plain HTTP.
         @discardableResult func send(_ method: String, _ path: String, _ body: ContractJSON?) async throws -> ContractJSON {
             try ContractJSON.decode(try await data(method, path, body))
@@ -131,19 +154,30 @@ import Testing
             return data
         }
         /// The library import (PROTOCOL §11.5) of an Android database file into this session's empty account, followed
-        /// until it is published.
-        func importLibrary(_ file: Data) async throws {
+        /// until it is published. `replace`: Replace library (PROTOCOL §17.16) of an account with a library, confirmed with
+        /// this username. Returns the published import.
+        @discardableResult func importLibrary(_ file: Data, replace username: String? = nil) async throws -> [String: Any] {
             let fingerprint = SHA256.hash(data: file).map { String(format: "%02x", $0) }.joined()
-            let reserved = try await send("POST", "v1/import", ["kind": "android_db", "fingerprint": .string(fingerprint),
-                                                                 "size": .integer(Int64(file.count)), "file_name": "AntennaPodBackup.db"])
+            var reservation: ContractObject = ["kind": "android_db", "fingerprint": .string(fingerprint),
+                                               "size": .integer(Int64(file.count)), "file_name": "AntennaPodBackup.db"]
+            if username != nil { reservation["replace"] = true }
+            let reserved = try await send("POST", "v1/import", .object(reservation))
             guard let id = reserved["import_id"]?.stringValue else { throw HarnessError.server("no import: \(reserved)") }
             _ = try await data("PUT", "v1/import/\(id)/chunks/0", ["data": .string(file.base64EncodedString())])
-            _ = try await data("POST", "v1/import/\(id)/finish", .object([:]))
-            let deadline = ContinuousClock.now + .seconds(30)
+            _ = try await data("POST", "v1/import/\(id)/finish", username.map { ["confirm": .string($0)] } ?? .object([:]))
+            let deadline = ContinuousClock.now + .seconds(60)
             while true {
-                let state = try JSONSerialization.jsonObject(with: try await data("GET", "v1/import/\(id)", nil)) as? [String: Any]
+                let answer: Data
+                do { answer = try await data("GET", "v1/import/\(id)", nil) }
+                catch HarnessError.http(401, _) where username != nil {
+                    // A Replace's publication signs this browser out with every other device (PROTOCOL §17.16): it logs in again.
+                    guard let credentials else { throw HarnessError.server("signed out by the Replace") }
+                    try await logIn(credentials.username, password: credentials.password)
+                    continue
+                }
+                let state = try JSONSerialization.jsonObject(with: answer) as? [String: Any]
                 switch state?["status"] as? String {
-                case "published": return
+                case "published": return state ?? [:]
                 case "failed": throw HarnessError.server("the import failed: \(String(describing: state))")
                 default:
                     guard ContinuousClock.now < deadline else { throw HarnessError.server("the import is still \(String(describing: state))") }
@@ -328,7 +362,7 @@ import Testing
         try await world { world in
             _ = try await world.admin.account("erin", password: "erin-password-1")
             let info = try await world.accounts.info(world.address)
-            #expect(info.protocolVersion == 1)
+            #expect(info.protocolVersion == 2, "the server and this app both speak protocol 2")
             var outcomes: [ServerClientError] = []
             for _ in 0..<20 {
                 do { _ = try await world.accounts.signIn(world.address, info: info, username: "erin", password: "wrong-password") }

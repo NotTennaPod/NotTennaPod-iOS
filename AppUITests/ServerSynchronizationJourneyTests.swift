@@ -6,16 +6,18 @@ import XCTest
 /// was changed elsewhere; an account with a library attaches and shows its podcasts; logging out shows this device's
 /// own library and logging in again brings the server library back with its changes; an attachment made while an
 /// episode plays waits for the pause; the exchange runs from the app (changes sent and received, the page's status,
-/// "Synchronize now" and "Paused"); after a server restore the app recovers what the restored server lost; when the
-/// server no longer has the library's history it pauses and explains, and "Start over with the server's library"
-/// attaches to the server's new library, keeping this one; listening on the phone (subscribe, play, pause, complete)
+/// "Synchronize now" and "Paused"); after a server restore the app recovers what the restored server lost; after Replace
+/// library it pauses and says when, "Start over with the server's library" attaches to the server's new library, keeping
+/// this one, which is listed and exported, and undoing the Replace brings it back without signing in; listening on the phone (subscribe, play, pause, complete)
 /// reaches another installation, and a position another installation took is adopted by the paused player; the
-/// synchronization log is shared and found by settings search.
+/// synchronization log is shared and found by settings search; after the server comes back weeks later with the account
+/// compacted, a waiting change is merged by itself, a late one too, and a phone with nothing to send reconnects silently;
+/// "Use the server's library", chosen deliberately, discards the change it lists.
 @MainActor final class ServerSynchronizationJourneyTests: XCTestCase {
     private let app = XCUIApplication()
     private let library = UUID().uuidString
-    private let server = "http://127.0.0.1:18830"
-    private let control = URL(string: "http://127.0.0.1:18831")!
+    private var server: String { fixtureURL("server") }
+    private var control: URL { URL(string: fixtureURL("ntp-server"))! }
 
     override func setUp() {
         continueAfterFailure = false
@@ -407,7 +409,7 @@ import XCTest
         // A half-hour episode (the app playback fixture), downloaded, then played.
         moreMenu("Add podcast").tapWhenSettled()
         tap("addRSS")
-        fill("rssAddress", "http://127.0.0.1:18803/feed.xml?mode=download&run=\(library)")
+        fill("rssAddress", fixtureURL("app-playback") + "/feed.xml?mode=download&run=\(library)")
         let confirm = app.buttons["Confirm"]
         XCTAssertTrue(waitHittable(confirm))
         confirm.tapWhenSettled()
@@ -761,12 +763,15 @@ import XCTest
         XCTAssertTrue(episodeRow("Episode 14").exists)
     }
 
-    /// The server is replaced by an empty one and the account made again (scenario 21 PROTOCOL §16, §6.11 `lineage_unknown`):
-    /// signing in again finds the server without this library's history, so synchronization pauses and the page says
-    /// why, keeping this library. "Start over with the server's library" signs in to the account's new library (an
-    /// import of a database on the server's web page) and uses it on this device; the old library stays on the device
-    /// with its changes.
-    func test09StartOverWithTheServersLibraryAfterTheServerLostThisLibrarysHistory() async throws {
+    /// JourneyReplaceWithUnsentChanges and JourneyUndoReplace (PROTOCOL §17.16): the account's library is replaced on the
+    /// server's web page while this phone holds a change it has not sent. Signing in again, the page says the server's library
+    /// was replaced, and when; "Start over with the server's library" attaches the new library and keeps this one, listed
+    /// under "Server libraries on this device" with its change, and exported as an Android backup; nothing of it is sent to
+    /// the new library. The Replace is then undone by restoring its pre-replace backup: the next synchronization brings the
+    /// earlier library back with nobody signing in, its change reaches the server, and the replaced library, now the one
+    /// listed, is removed.
+    func test09ReplaceLibraryKeepsTheEarlierLibraryAndUndoingItBringsItBack() async throws {
+        keepLocalFilesSeeded(removing: [LocalFilesStorage.databaseExport])
         let password = "journey-password-1"
         let account = try await account(password: password, library: "TestSupport/Data/subscriptions-screen/databases/mixed.db")
         launch()
@@ -775,13 +780,10 @@ import XCTest
         tap("serverAttachConfirm")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
         waitStatus("Successful (")
-        queueFromZebra("Episode 12")
-        openSynchronization()
-        // The server is replaced by an empty one; the account is made again under its name, with a library imported.
-        _ = try await call("POST", "server/wipe", ["setup": true])
-        _ = try await call("POST", "accounts", ["password": password, "username": account.username,
-                                                "import": "TestSupport/Data/subscriptions-screen/databases/mixed.db"])
-        // A change made now cannot reach the server: the library keeps it.
+        // Replace library on the server's web page; its pre-replace backup is kept to undo it.
+        _ = try await call("POST", "accounts/replace", ["username": account.username, "password": password, "backup": "pre-replace",
+                                                       "import": "TestSupport/Data/subscriptions-screen/databases/nulltitle.db"])
+        // A change made now cannot reach the replaced library: this library keeps it.
         queueFromZebra("Episode 13")
         openSynchronization()
         tap("pref_synchronization_sync")
@@ -793,10 +795,11 @@ import XCTest
         waitStatus("Paused", timeout: 90)
         let status = element("ntp_server_status")
         XCTAssertEqual(status.label, "Synchronization paused")
-        XCTAssertEqual(status.value as? String, "The server no longer has this library's history. This library and its changes are kept on this device.")
-        let startOver = element("ntp_server_start_over")
-        XCTAssertEqual(startOver.label, "Start over with the server's library")
-        screenshot("lineage-unknown")
+        let explanation = status.value as? String ?? ""
+        XCTAssertTrue(explanation.hasPrefix("The library on the server was replaced on ")
+                      && explanation.hasSuffix(". This library and its changes are kept on this device."), explanation)
+        XCTAssertEqual(element("ntp_server_start_over").label, "Start over with the server's library")
+        screenshot("library-replaced")
         tap("ntp_server_start_over")
         XCTAssertEqual(app.textFields["serverUsername"].value as? String, account.username)
         fill("serverPassword", password, secure: true)
@@ -806,16 +809,58 @@ import XCTest
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
         waitStatus("Successful (", timeout: 90)
         XCTAssertFalse(app.buttons["ntp_server_start_over"].exists)
-        screenshot("started-over")
-        // The new library is the account's: its queue does not have what the old library queued.
-        leaveSettings()
-        destination("QueueFragment", title: "Queue")
-        XCTAssertFalse(episodeRow("Episode 13").waitForExistence(timeout: 5), "nothing of the old lineage is replayed")
-        // The old library is kept on the device, with its change.
-        openSynchronization()
-        logOut(.goBack)
-        waitValue("ntp_server_libraries", contains: "2 libraries", timeout: 60)
+        // The earlier library is listed with its change.
+        waitValue("ntp_server_libraries", contains: "1 library")
         waitValue("ntp_server_libraries", contains: "1 change not yet synchronized")
+        screenshot("earlier-library-listed")
+        leaveSettings()
+        subscriptionsShow("Beta", notShown: "Zebra", "the replacing file's library")
+        destination("QueueFragment", title: "Queue")
+        XCTAssertFalse(episodeRow("Episode 13").waitForExistence(timeout: 5), "nothing of the earlier library is sent to it")
+
+        // Export: the earlier library as an Android backup, through the real Save picker.
+        openSynchronization()
+        tap("ntp_server_libraries")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'keptLibraryLogin-'")).firstMatch.exists,
+                       "signed in, an earlier library is not logged into from here")
+        let export = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'keptLibraryExport-'")).firstMatch
+        XCTAssertTrue(waitHittable(export), app.debugDescription)
+        screenshot("earlier-library-dialog")
+        export.tapWhenSettled()
+        tap("previousLibraryExport-database")
+        let confirm = app.buttons["DOCPicker.actionButton"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 20), app.debugDescription)
+        app.openLocalFilesRoot()
+        confirm.tap()
+        XCTAssertTrue(app.staticTexts["Export successful"].waitUntilExists(timeout: 150), app.debugDescription)
+        let done = app.buttons.matching(NSPredicate(format: "label IN %@", ["OK", "Close"])).firstMatch
+        if done.exists { done.tapWhenSettled() }
+        let saved = try XCTUnwrap(LocalFilesStorage.items(prefix: "NotTennaPodBackup-", suffix: ".db").last)
+        let summary = try LocalFilesStorage.backupSummary(saved)
+        XCTAssertEqual(summary.integrity, ["ok"])
+        XCTAssertTrue(summary.feeds.contains { $0.contains("Zebra") } && !summary.feeds.contains("Beta"), "the earlier library: \(summary.feeds)")
+
+        // Undo: the pre-replace backup is restored on the server. The next synchronization brings the earlier library back,
+        // nobody signing in; the switch rebuilds the screens.
+        _ = try await call("POST", "server/restore", ["name": "pre-replace"])
+        tap("pref_synchronization_sync")
+        XCTAssertTrue(waitHittable(app.buttons["navigationMore"], timeout: 90), "the earlier library opens")
+        subscriptionsShow("Zebra", notShown: "Beta", "the earlier library is back")
+        openSynchronization()
+        waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 60)
+        waitStatus("Successful (", timeout: 120)
+        _ = try await r("login", ["username": account.username, "password": password], client: "-undone")
+        let sent = try await serverHas("Episode 13", queued: true, client: "-undone")
+        XCTAssertTrue(sent, "the change the Replace caught reached the restored library")
+        // The replaced library is the one listed now; Remove library, confirmed, removes it.
+        waitValue("ntp_server_libraries", contains: "1 library")
+        tap("ntp_server_libraries")
+        let remove = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'keptLibraryRemove-'")).firstMatch
+        XCTAssertTrue(waitHittable(remove), app.debugDescription)
+        remove.tapWhenSettled()
+        tap("keptLibraryRemoveConfirm")
+        XCTAssertTrue(app.buttons["ntp_server_libraries"].waitForNonExistence(timeout: 30), "removed")
+        screenshot("undone")
     }
 
     // MARK: - Playback sessions
@@ -826,7 +871,7 @@ import XCTest
         leaveSettings()
         moreMenu("Add podcast").tapWhenSettled()
         tap("addRSS")
-        fill("rssAddress", "http://127.0.0.1:18803/feed.xml?mode=download&run=\(library)")
+        fill("rssAddress", fixtureURL("app-playback") + "/feed.xml?mode=download&run=\(library)")
         let confirm = app.buttons["Confirm"]
         XCTAssertTrue(waitHittable(confirm))
         confirm.tapWhenSettled()
@@ -909,6 +954,34 @@ import XCTest
         screenshot("completed-on-the-phone")
     }
 
+    /// While the phone shows the podcast, a listen elsewhere fills its empty player.
+    func test09BLastListenAppearsOutsideSettingsAndResumesOnlyOnPlay() async throws {
+        let password = "journey-password-1"
+        let account = try await account(password: password)
+        launch()
+        openSynchronization()
+        signIn(account, password: password)
+        attachEmpty(account)
+        _ = subscribeAndDownloadTheLab()
+        _ = try await r("login", ["username": account.username, "password": password])
+        _ = try await serverEpisode("download episode") { _ in true }
+        XCTAssertFalse(app.buttons["miniPlayerOpen"].exists)
+        let listening = try await r("play", ["title": "download episode", "position_ms": 600_000])
+        let session = try XCTUnwrap(listening["session"] as? String)
+        _ = try await r("checkpoint", ["session": session, "position_ms": 900_000])
+        let mini = app.buttons["miniPlayerOpen"]
+        XCTAssertTrue(mini.waitForExistence(timeout: 120))
+        mini.tapWhenSettled()
+        waitPlayerPosition("shows the other installation’s pause", timeout: 90) { $0 == 900 }
+        let play = app.buttons["playerPlay"]
+        XCTAssertEqual(play.label, "Play")
+        screenshot("last-listen-paused")
+        play.tapWhenSettled()
+        waitPlayerPosition("resumes the other installation’s episode") { $0 >= 903 && $0 < 960 }
+        play.tapWhenSettled()
+        _ = try await serverEpisode("download episode") { ($0["position"] as? Int ?? 0) >= 903_000 }
+    }
+
     /// A position another installation took is adopted by this phone's paused player (PROTOCOL §8.6): it shows there, and the
     /// person's resume goes on from it, which the server then has.
     func test10ARemotePositionIsAdoptedByAPausedPlayer() async throws {
@@ -949,5 +1022,239 @@ import XCTest
         play.tapWhenSettled()
         let resumed = try await serverEpisode("download episode") { ($0["position"] as? Int ?? 0) >= 903_000 }
         XCTAssertLessThan(resumed?["position"] as? Int ?? .max, 960_000)
+    }
+
+    /// JourneyRestoreWithoutSignIn (PROTOCOL §17.14, §17.15): the server is restored from a backup made before this phone's
+    /// latest listening while the episode plays on. Synchronizing recovers by itself while the audio plays, its position
+    /// advancing: nobody is asked for the password, the restored server has the listening again, and the Synchronization log
+    /// has the restore's report, naming the backup's date.
+    func test11ARestoredServerRecoversWhileAudioPlaysAndNobodySignsIn() async throws {
+        let password = "journey-password-1"
+        let account = try await account(password: password)
+        launch()
+        openSynchronization()
+        signIn(account, password: password)
+        attachEmpty(account)
+        let action = subscribeAndDownloadTheLab()
+        openSynchronization()
+        tap("pref_synchronization_sync")
+        waitStatus("Successful (", timeout: 90)
+        let backup = "journey-\(library)"
+        _ = try await call("POST", "server/backup", ["name": backup])
+
+        // After the backup: the episode plays, and its listening reaches the server at a pause; then it plays on.
+        leaveSettings()
+        action.tapWhenSettled()
+        tap("miniPlayerOpen")
+        waitPlayerPosition("it plays") { $0 >= 3 }
+        let play = app.buttons["playerPlay"]
+        play.tapWhenSettled()
+        _ = try await r("login", ["username": account.username, "password": password])
+        let listened = try await serverEpisode("download episode") { ($0["position"] as? Int ?? 0) >= 3_000 }
+        XCTAssertNotNil(listened, "the listening reached the server")
+        play.tapWhenSettled()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Pause"), object: play)],
+                                      timeout: 10), .completed, "playing again")
+        app.buttons["playerCollapse"].tapWhenSettled()
+
+        // The server is restored meanwhile; this phone synchronizes while the episode plays.
+        _ = try await call("POST", "server/restore", ["name": backup])
+        openSynchronization()
+        tap("pref_synchronization_sync")
+        waitStatus("Successful (", timeout: 120)
+        XCTAssertFalse(app.secureTextFields["feedPassword"].exists, "nobody was asked for the password")
+        _ = try await r("login", ["username": account.username, "password": password], client: "-after")
+        var restored = false
+        let deadline = Date().addingTimeInterval(90)
+        while !restored, Date() < deadline {
+            let episodes = try await r("pull", client: "-after")["episodes"] as? [[String: Any]] ?? []
+            restored = episodes.contains { $0["title"] as? String == "download episode" && ($0["position"] as? Int ?? 0) >= 3_000 }
+            if !restored { try await Task.sleep(for: .milliseconds(500)) }
+        }
+        XCTAssertTrue(restored, "the restored server has the listening again")
+        tap("ntp_server_log")
+        let report = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == %@ AND value BEGINSWITH %@", "serverSyncLogRow", "The server was restored from a backup of ")).firstMatch
+        XCTAssertTrue(report.waitForExistence(timeout: 30), app.debugDescription)
+        screenshot("restored-while-playing")
+        tap("toolbarBack")
+        leaveSettings()
+        XCTAssertEqual(app.buttons["miniPlayerPlay"].label, "Pause", "the audio played on")
+        tap("miniPlayerOpen")
+        let first = playerSeconds()
+        waitPlayerPosition("the position advances") { $0 > first }
+    }
+
+    // MARK: - Absence on the server's own compaction (PROTOCOL §17.9, §17.22 P2 and P3)
+
+    /// The hub's events after `after` matching `filters`, once `count` of them arrived within `timeout`; nil when they did not.
+    private func events(after: Int, _ filters: [String: Any], count: Int = 1, timeout: TimeInterval = 120) async throws -> [[String: Any]]? {
+        var request = URLRequest(url: control.appendingPathComponent("events/wait"), timeoutInterval: timeout + 30)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["after": after, "filters": filters, "count": count, "timeout": timeout])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["events"] as? [[String: Any]]
+    }
+
+    /// A mark in the hub's event log; later waits read only what follows it.
+    private func mark(_ label: String) async throws -> Int {
+        let event = try await call("POST", "mark", ["label": label])
+        return try XCTUnwrap(event["seq"] as? Int)
+    }
+
+    /// The server comes back `days` days later by its clock, stopped meanwhile (an outage): the hub starts it again with its
+    /// clock moved on, and its daily job, overdue, takes the daily backup and compacts the account (PROTOCOL §17.4, §17.17),
+    /// which this waits for on the service page. The clock only moves forward, so a later move is overdue again.
+    private func serverComesBack(after days: Int, compacting account: Account) async throws {
+        let offset = (try await call("GET", "server")["clock_offset"] as? String).flatMap { Int($0.dropLast()) } ?? 0
+        _ = try await call("POST", "server/clock", ["offset": "\(offset + days * 24)h"])
+        let deadline = Date().addingTimeInterval(240)
+        while Date() < deadline {
+            let accounts = (try await call("GET", "server/service")["compaction"] as? [String: Any])?["accounts"] as? [[String: Any]] ?? []
+            if accounts.contains(where: { $0["account_id"] as? String == account.id && ($0["last_at"] as? Int ?? 0) > 0 }) { return }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        XCTFail("the daily job compacted the account")
+    }
+
+    /// The Synchronization log's row whose text begins with `text`, from the Synchronization page.
+    private func logRow(_ text: String) -> XCUIElement {
+        tap("ntp_server_log")
+        let row = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == %@ AND value BEGINSWITH %@", "serverSyncLogRow", text)).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 30), "\(text)\n\(app.debugDescription)")
+        return row
+    }
+
+    /// Nothing waits to be sent and nothing needs the person: the status is successful, with nothing to explain or ask.
+    private func synchronizedWithoutAsking() {
+        waitStatus("Successful (", timeout: 120)
+        let sync = element("pref_synchronization_sync")
+        let sent = XCTNSPredicateExpectation(predicate: NSPredicate(format: "NOT (value CONTAINS %@)", "not yet synchronized"), object: sync)
+        XCTAssertEqual(XCTWaiter.wait(for: [sent], timeout: 60), .completed, "sent: \(String(describing: sync.value))")
+        XCTAssertFalse(app.alerts.firstMatch.exists, "nothing is asked")
+        XCTAssertFalse(app.buttons["ntp_server_status"].exists, "nothing to explain")
+    }
+
+    /// JourneyAway31MergesItself and JourneyStuckLateChange (P2, P3): a change made here while the server can't be reached
+    /// waits; the app goes to the background, and the server comes back 31 days later by its clock, stopped meanwhile, with the
+    /// account compacted. Opened again, the app merges the change by itself: its checked push is answered `history_expired`
+    /// and the change pushed again, merged. Nothing is asked, the status is successful and the log says what happened in the
+    /// server's terms. A change made then, older than the server's horizon by this phone's clock, is answered `late` and
+    /// merged by itself, with its line: sync never stops.
+    func test12AChangeMadeWhileTheServerWasAwayIsMergedByItself() async throws {
+        let password = "journey-password-1"
+        let account = try await account(password: password, library: "TestSupport/Data/subscriptions-screen/databases/mixed.db")
+        launch()
+        openSynchronization()
+        signIn(account, password: password)
+        tap("serverAttachConfirm")
+        waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
+        waitStatus("Successful (")
+        addTeardownBlock { [control] in Self.restoreProxy(control) }
+        _ = try await call("POST", "proxy/state", ["state": "refuse"])
+        queueFromZebra("Episode 12")
+        openSynchronization()
+        waitValue("pref_synchronization_sync", contains: "1 change not yet synchronized", timeout: 60)
+        XCUIDevice.shared.press(.home)
+        _ = app.wait(for: .runningBackgroundSuspended, timeout: 10)
+        XCTAssertNotEqual(app.state, .runningForeground, "in the background")
+        try await serverComesBack(after: 31, compacting: account)
+        let back = try await mark("the app opened again")
+        Self.restoreProxy(control)
+        app.activate()
+        let absence = try await events(after: back, ["source": "proxy", "kind": "request", "path": "/v1/push", "status": 410])
+        XCTAssertNotNil(absence, "the checked push meets the absence")
+        let merged = try await events(after: absence?.first?["seq"] as? Int ?? back, ["source": "proxy", "kind": "request", "path": "/v1/push", "status": 200])
+        XCTAssertNotNil(merged, "the change is pushed again, merged")
+        synchronizedWithoutAsking()
+        _ = logRow("The server was unavailable for 31 of the 31 days since this iPhone last synchronized; its 1 change was merged.")
+        screenshot("merged-after-the-absence")
+        tap("toolbarBack")
+
+        // A change made now is older than the server's horizon by this phone's clock: answered `late`, it is merged by itself.
+        queueFromZebra("Episode 13")
+        openSynchronization()
+        synchronizedWithoutAsking()
+        _ = logRow("1 change older than 30 days was merged.")
+        tap("toolbarBack")
+        leaveSettings()
+        destination("QueueFragment", title: "Queue")
+        XCTAssertTrue(episodeRow("Episode 12").waitUntilExists(timeout: 20))
+        XCTAssertTrue(episodeRow("Episode 13").exists)
+    }
+
+    /// JourneyAway31NothingToSendSilent and JourneyQuietAccountCursorAtHead (P3, D1): a phone with nothing to send, on a quiet
+    /// account, away from a server stopped for 45 days that compacted the account when it came back, reconnects silently
+    /// when the app is opened again: its checked pull is answered `history_expired`, and a reconnect pull from its cursor,
+    /// still served, brings the stamp. No snapshot is asked, nothing is asked of the person, the status is successful and
+    /// the log has the line.
+    func test13APhoneWithNothingToSendReconnectsSilently() async throws {
+        let password = "journey-password-1"
+        let account = try await account(password: password)
+        launch()
+        openSynchronization()
+        signIn(account, password: password)
+        attachEmpty(account)
+        addTeardownBlock { [control] in Self.restoreProxy(control) }
+        _ = try await call("POST", "proxy/state", ["state": "refuse"])
+        XCUIDevice.shared.press(.home)
+        _ = app.wait(for: .runningBackgroundSuspended, timeout: 10)
+        XCTAssertNotEqual(app.state, .runningForeground, "in the background")
+        try await serverComesBack(after: 45, compacting: account)
+        let back = try await mark("the app opened again")
+        Self.restoreProxy(control)
+        app.activate()
+        let absence = try await events(after: back, ["source": "proxy", "kind": "request", "path": "/v1/pull", "status": 410])
+        XCTAssertNotNil(absence, "the checked pull meets the absence")
+        let reconnected = try await events(after: absence?.first?["seq"] as? Int ?? back, ["source": "proxy", "kind": "request", "path": "/v1/pull", "status": 200])
+        XCTAssertNotNil(reconnected, "a reconnect pull from its cursor")
+        synchronizedWithoutAsking()
+        _ = logRow("The server was unavailable for 45 of the 45 days since this iPhone last synchronized; nothing was waiting to be sent.")
+        screenshot("reconnected-silently")
+        let snapshot = try await events(after: back, ["source": "proxy", "kind": "request", "path": "/v1/snapshot"], timeout: 1)
+        XCTAssertNil(snapshot, "the cursor is still served: no snapshot")
+        let pushed = try await events(after: back, ["source": "proxy", "kind": "request", "path": "/v1/push"], timeout: 1)
+        XCTAssertNil(pushed, "nothing to send")
+    }
+
+    /// JourneyUseServerLibraryFromSettings (P2, PROTOCOL §17.9): a change this phone could not send, then Settings →
+    /// Synchronization → "Use the server's library", chosen deliberately: the confirmation lists the change, Discard discards
+    /// it once the server can be reached, the phone shows the server's library without it, the row is disabled with nothing
+    /// waiting, and the log keeps the list and what differs.
+    func test14UseTheServersLibraryDiscardsTheListedChange() async throws {
+        let password = "journey-password-1"
+        let account = try await account(password: password, library: "TestSupport/Data/subscriptions-screen/databases/mixed.db")
+        launch()
+        openSynchronization()
+        signIn(account, password: password)
+        tap("serverAttachConfirm")
+        waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
+        waitStatus("Successful (")
+        addTeardownBlock { [control] in Self.restoreProxy(control) }
+        _ = try await call("POST", "proxy/state", ["state": "refuse"])
+        queueFromZebra("Episode 12")
+        openSynchronization()
+        waitValue("pref_synchronization_sync", contains: "1 change not yet synchronized", timeout: 60)
+        tap("ntp_server_use_server_library")
+        XCTAssertEqual(element("sourceMessageTitle").label, "Discard 1 change?")
+        let message = element("sourceMessage").label
+        XCTAssertTrue(message.hasPrefix("These changes on this iPhone haven't reached the server. They'll be discarded and this iPhone will show the server's library."), message)
+        XCTAssertTrue(message.contains("Queue: 1 added"), message)
+        screenshot("use-the-servers-library")
+        tap("useServerLibraryConfirm")
+        Self.restoreProxy(control)
+        tap("pref_synchronization_sync")
+        synchronizedWithoutAsking()
+        let use = element("ntp_server_use_server_library")
+        XCTAssertFalse(use.isEnabled, "nothing waits to be sent")
+        XCTAssertTrue((use.value as? String ?? use.label).contains("Nothing waiting to be sent"), "\(use.label) \(String(describing: use.value))")
+        _ = logRow("1 change made on this iPhone was discarded. After switching, 1 episode and 0 subscriptions differ from what this iPhone showed.")
+        screenshot("discarded")
+        tap("toolbarBack")
+        leaveSettings()
+        destination("QueueFragment", title: "Queue")
+        XCTAssertFalse(episodeRow("Episode 12").waitForExistence(timeout: 10), "the server's library, without the discarded change")
     }
 }

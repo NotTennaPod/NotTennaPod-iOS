@@ -453,6 +453,17 @@ struct ServerRecordingMappingTests {
 
     // MARK: Downloads, history, statistics, account policies
 
+    @Test func cancellingAnEnqueuedDownloadRecordsNoQueueRemoval() async throws {
+        try await withFixture { fixture in
+            let registered = try await fixture.subscribeRegistered()
+            let id = try episode(registered.feed, "guid-1").id
+            let before = try fixture.outboxCount()
+            let job = try #require(try await fixture.store.requestDownload(episodeID: id, directory: fixture.directory))
+            #expect(try await fixture.store.cancelDownload(id: job.id))
+            #expect(try fixture.newFacts(after: before).map(\.type) == ["queue.add"])
+        }
+    }
+
     @Test func downloadCompletionDismissesANewEpisode() async throws {
         try await withFixture { fixture in
             let store = fixture.store

@@ -150,11 +150,11 @@ import XCTest
         let field = app.textFields["rssAddress"]
         XCTAssertTrue(field.exists)
         focused(field)
-        field.typeTextSettled(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 9) + "http://127.0.0.1:18820/pages/website-many-links.html")
+        field.typeTextSettled(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 9) + fixtureURL("discovery") + "/pages/website-many-links.html")
         app.buttons["Confirm"].tapWhenSettled()
         XCTAssertTrue(app.otherElements["feedChooser"].waitUntilExists(timeout: 15), app.debugDescription)
         XCTAssertEqual(app.staticTexts["feedChooserTitle"].label, "Subscriptions")
-        let labels = ["MP3 Feed (renamed)", "Comments", "AAC Feed", "http://127.0.0.1:18820/feeds/atom.xml"]
+        let labels = ["MP3 Feed (renamed)", "Comments", "AAC Feed", fixtureURL("discovery") + "/feeds/atom.xml"]
         for (index, label) in labels.enumerated() { XCTAssertEqual(app.buttons["feedChooserRow-\(index)"].label, label) }
         XCTAssertFalse(app.buttons["feedChooserRow-4"].exists)
         app.buttons["feedChooserRow-2"].tapWhenSettled()
@@ -164,19 +164,19 @@ import XCTest
         app.otherElements["feedPreviewCard"].buttons["toolbarBack"].firstMatch.tapWhenSettled()
         XCTAssertTrue(app.otherElements["feedPreviewCard"].waitForNonExistence(timeout: 5))
 
-        addByAddress("http://127.0.0.1:18820/pages/website-no-links.html")
+        addByAddress(fixtureURL("discovery") + "/pages/website-no-links.html")
         let ok = app.buttons["feedPreviewErrorConfirm"]
         XCTAssertTrue(ok.waitUntilExists(timeout: 15), app.debugDescription)
         XCTAssertEqual(app.staticTexts["sourceMessageTitle"].label, "Error")
         let message = app.staticTexts["sourceMessage"].label
         XCTAssertTrue(message.hasPrefix("The address you entered is a website address, not a podcast RSS address."), message)
         XCTAssertTrue(message.contains("Technical reason: \nWebsite title: \"Example\n Podcast   Site\""), message)
-        XCTAssertTrue(message.hasSuffix("File URL:\nhttp://127.0.0.1:18820/pages/website-no-links.html"), message)
+        XCTAssertTrue(message.hasSuffix("File URL:\n\(fixtureURL("discovery"))/pages/website-no-links.html"), message)
         XCTAssertFalse(app.buttons["Retry"].exists)
         app.buttons["feedErrorEditURL"].tapWhenSettled()
         let edit = app.textFields["editFeedURLField"]
         XCTAssertTrue(edit.waitUntilExists(timeout: 5))
-        XCTAssertEqual(edit.value as? String, "http://127.0.0.1:18820/pages/website-no-links.html")
+        XCTAssertEqual(edit.value as? String, fixtureURL("discovery") + "/pages/website-no-links.html")
         // The field is focused with the caret after the address (a tap would move the caret).
         focused(edit)
         edit.typeTextSettled(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "no-links.html".count) + "one-link.html")

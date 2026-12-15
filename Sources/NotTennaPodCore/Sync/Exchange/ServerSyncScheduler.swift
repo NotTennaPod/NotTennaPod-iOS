@@ -29,6 +29,10 @@ public protocol ServerExchangeDriving: AnyObject, Sendable {
     func requestServerRefresh(feedID: Int64?) async
     /// An explicit retry of changes the server refused or found too large (PROTOCOL §6.13).
     func retryRefusedChanges() async
+    /// What Use the server's library would discard now (PROTOCOL §17.9); nil when nothing is unsent.
+    func discardSummary() async -> ServerDiscardSummary?
+    /// Use the server's library, confirmed: the changes `summary` listed are discarded and the server's library shown.
+    func useServerLibrary(_ summary: ServerDiscardSummary) async
 }
 
 extension ServerSyncEngine: ServerExchangeDriving {}
@@ -40,6 +44,8 @@ extension ServerExchangeDriving {
     public func planNewInstallation() async -> ServerSignInInstallation? { nil }
     public func requestServerRefresh(feedID: Int64?) async {}
     public func retryRefusedChanges() async {}
+    public func discardSummary() async -> ServerDiscardSummary? { nil }
+    public func useServerLibrary(_ summary: ServerDiscardSummary) async {}
 }
 
 /// Why no exchange can run now (PROTOCOL §15.5): no network, or only mobile data that sync may not use.
@@ -266,7 +272,8 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
     /// A full recovery's download waits for a network it may use (`ServerExchangeReport.recoveryWaitsForNetwork`): only the
     /// network's change, the person and the app's own starts try it again, not every hint, poll or local change.
     private var recoveryNetworkWait: ServerNetworkWait?
-    /// A pull view was cut off before its last page: its pages are kept, and processing time is asked for to finish it.
+    /// The catch-up is unfinished (a pull view cut off before its last page, a reconnection's `state` snapshot not activated
+    /// yet): processing time is asked for to finish it.
     private var pullUnfinished = false
     /// The background time ended while an exchange ran (a pull, a recovery or a publication part-way): processing time is
     /// asked for to finish what it left, whatever its report says once it has stopped.
@@ -403,6 +410,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
             resetReconnection()
             startHints()
             callbacks.releasesArrived()
+            callbacks.positionKnowledge(LibraryPositionKnowledge(all: true))
             trigger(.activation)
         } else {
             stopHints()
@@ -504,6 +512,18 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
         if lastReport?.pause == .versionUnsupported { await resumeEngine() }
         // What the server refused or found too large is tried once more (PROTOCOL §6.13).
         await engine.retryRefusedChanges()
+        return await runRequested()
+    }
+
+    /// What Use the server's library would discard now (PROTOCOL §17.9); nil when nothing is unsent.
+    public func discardSummary() async -> ServerDiscardSummary? { await engine.discardSummary() }
+
+    /// "Use the server's library", confirmed (PROTOCOL §17.9): the discard of what the confirmation listed is recorded, then
+    /// sent by an exchange.
+    @discardableResult
+    public func useServerLibrary(_ summary: ServerDiscardSummary) async -> ServerExchangeReport? {
+        await engine.note("requested", "use the server's library")
+        await engine.useServerLibrary(summary)
         return await runRequested()
     }
 
@@ -617,8 +637,9 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
     var pendingTriggers: Set<Trigger> { pending }
 
     /// Heavy work a processing background task should finish: a publication or Force full synchronization
-    /// waiting for a pause, or for the app to leave the foreground, a recovery running (PROTOCOL §6.11), a pull view
-    /// cut off before its last page, and whatever an exchange the end of background time cut off left. None while sync
+    /// waiting for a pause, or for the app to leave the foreground, a recovery running (PROTOCOL §6.11), an unfinished
+    /// catch-up (a pull view cut off before its last page, a reconnection's `state` snapshot), and whatever an exchange the
+    /// end of background time cut off left. None while sync
     /// is paused: only the person (or an update) ends the pause.
     public var needsProcessingTime: Bool {
         guard pause == nil else { return false }
@@ -729,7 +750,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
         if report.fullSynchronizationWaitsForNetwork != nil { waitingForNetwork = true }
         if full {
             if report.reprojected { fullRequested = false; fullWaiting = false }
-            else if report.waitingForPause || report.waitingForBackground { fullWaiting = true }
+            else if !report.cancelled { fullWaiting = report.waiting }
         }
         // What a pull left on disk, whatever stopped it.
         pullUnfinished = report.pullUnfinished

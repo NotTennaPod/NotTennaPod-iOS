@@ -7,7 +7,7 @@ final class FeedPaginationTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18766/paged.xml")
+        app.subscribe(to: fixtureURL("paged-feed") + "/paged.xml")
         let next = app.buttons["feedNextPage"]
         XCTAssertTrue(next.waitForExistence(timeout: 10))
         next.tap()

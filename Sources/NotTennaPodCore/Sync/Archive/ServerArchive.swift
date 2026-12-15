@@ -54,10 +54,15 @@ final class ServerArchive {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         database = try SyncSQLite(url: url)
         try database.transaction {
-            for statement in Self.schema { try database.execute(statement) }
+            for statement in Self.schema + Self.protocol2Schema { try database.execute(statement) }
             // An archive made before commit bodies came in parts.
-            if try !database.rows("PRAGMA table_info(pending_commits)").contains(where: { $0[1].text == "parts" }) {
+            let pendingColumns = try database.rows("PRAGMA table_info(pending_commits)").compactMap { $0[1].text }
+            if !pendingColumns.contains("parts") {
                 try database.execute("ALTER TABLE pending_commits ADD COLUMN parts INTEGER NOT NULL DEFAULT 0")
+            }
+            // The commit a pending unit applies over, when it is not the one before it: a delta snapshot's `since`.
+            if !pendingColumns.contains("predecessor") {
+                try database.execute("ALTER TABLE pending_commits ADD COLUMN predecessor INTEGER")
             }
             // An archive made before safeguards were found by their own id: each copy's id from its record.
             if try !database.rows("PRAGMA table_info(queue_safeguards)").contains(where: { $0[1].text == "safeguard_id" }) {
@@ -153,7 +158,8 @@ final class ServerArchive {
     /// Archives verified commits in bounded transactions (a pull, PROTOCOL §6.6): each commit's entries and decisions in
     /// batches, a large body in parts, and last the small transaction that makes the commit pending. Every step is
     /// idempotent, so a pull stopped in between archives again what it had not finished; commits are made pending in
-    /// order, so the pending ones are always a run from the live cursor.
+    /// order, so the pending ones are always a run from the live cursor. A delta snapshot's changes are archived the same way,
+    /// as one commit at the snapshot's head over its `since` (`ServerCommit.predecessor`).
     func archiveBounded(_ commit: ServerCommit, body: ContractJSON, cursor: SyncCursor, now: Int64) throws {
         for start in stride(from: 0, to: commit.accepted.count, by: Self.transactionEntries) {
             let batch = Array(commit.accepted[start..<min(commit.accepted.count, start + Self.transactionEntries)])
@@ -178,9 +184,10 @@ final class ServerArchive {
         }
         try database.transaction {
             if parts == 0 { try database.execute("DELETE FROM pending_commit_parts WHERE seq = ?", [.integer(commit.seq)]) }
-            try database.execute("INSERT OR REPLACE INTO pending_commits(seq, epoch, log_id, digest, body, parts) VALUES (?, ?, ?, ?, ?, ?)",
-                                 [.integer(commit.seq), .integer(commit.epoch), .text(cursor.logID), .text(cursor.digest),
-                                  .blob(parts == 0 ? compressed : Data()), .integer(Int64(parts))])
+            try database.execute("INSERT OR REPLACE INTO pending_commits(seq, epoch, log_id, digest, body, parts, predecessor) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                 [.integer(commit.seq), .integer(cursor.epoch), .text(cursor.logID), .text(cursor.digest),
+                                  .blob(parts == 0 ? compressed : Data()), .integer(Int64(parts)),
+                                  commit.predecessor == commit.seq - 1 ? .null : .integer(commit.predecessor)])
         }
     }
 
@@ -202,11 +209,13 @@ final class ServerArchive {
 
     /// The first verified commit after `seq`, if the archive holds it.
     func nextPendingCommit(after seq: Int64) throws -> (commit: ServerCommit, cursor: SyncCursor)? {
-        guard let row = try database.rows("SELECT seq, epoch, log_id, digest, body, parts FROM pending_commits WHERE seq > ? ORDER BY seq LIMIT 1", [.integer(seq)]).first,
+        guard let row = try database.rows("SELECT seq, epoch, log_id, digest, body, parts, predecessor FROM pending_commits WHERE seq > ? ORDER BY seq LIMIT 1", [.integer(seq)]).first,
               let seq = row[0].integer, let epoch = row[1].integer, let log = row[2].text, let digest = row[3].text else { return nil }
         let body = try pendingBody(seq: seq, row: row[4].data, parts: row[5].integer ?? 0)
         let json = try ContractJSON.decode(try Self.decompress(body))
-        return (try ServerCommit(json), try SyncCursor(logID: log, epoch: epoch, seq: seq, digest: digest))
+        var commit = try ServerCommit(json)
+        if let predecessor = row[6].integer { commit.predecessor = predecessor }
+        return (commit, try SyncCursor(logID: log, epoch: epoch, seq: seq, digest: digest))
     }
 
     /// The archived entries and decisions (a snapshot's items besides its records, for a download's estimate).

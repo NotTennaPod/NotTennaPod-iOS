@@ -14,13 +14,13 @@ final class ListInboxActionTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18777/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("list-inbox") + "/feed.xml?session=\(session)")
         XCTAssertTrue(episode(0, app).waitForExistence(timeout: 10))
         // End the manual refresh cooldown before introducing two fresh rows.
         app.terminate(); app.launch()
         destination("SubscriptionFragment", title: "Subscriptions", app: app)
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 10)); app.buttons["subscriptionFeed-1"].tap()
-        let (_, response) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18777/advance?session=\(session)&stage=1")!)
+        let (_, response) = try await URLSession.shared.data(from: URL(string: fixtureURL("list-inbox") + "/advance?session=\(session)&stage=1")!)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
         XCTAssertTrue(episode(2, app).waitForExistence(timeout: 20)); XCTAssertTrue(episode(1, app).exists)

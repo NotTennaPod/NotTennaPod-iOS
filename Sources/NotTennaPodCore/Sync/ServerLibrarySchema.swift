@@ -73,7 +73,8 @@ enum ServerLibrarySchema {
             PRIMARY KEY(entity, id, field_group))
         """,
         // Every known fact and decision. `frontier` marks the known nodes nothing known depends on;
-        // `kind` is `local`, `draft` or `pulled` (drafts are never in the main author's frontier).
+        // `kind` is `local`, `draft` or `pulled` (drafts are never in the main author's frontier). `publication_seq` is the
+        // commit that published the node, until pruning passed it (PROTOCOL §17.18; NULL then, and before it is published).
         """
         CREATE TABLE IF NOT EXISTS ntp_nodes (
             node_id TEXT PRIMARY KEY, knowledge_clock INTEGER NOT NULL, publication_seq INTEGER,

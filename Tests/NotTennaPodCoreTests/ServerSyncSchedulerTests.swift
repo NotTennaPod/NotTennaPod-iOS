@@ -548,20 +548,19 @@ import Testing
         let scheduler = scheduler(hints: hints, timing: Self.backoff)
         scheduler.start()
         scheduler.setForeground(true)
-        var ends: [ContinuousClock.Instant] = []
-        for round in 1...5 {
-            try await waitUntil { hints.connections == round && scheduler.hintsConnected }
+        try await waitUntil { hints.connections == 1 && scheduler.hintsConnected }
+        for (index, delay) in [40, 80, 160, 320, 320].enumerated() {
             let before = scheduler.hintReconnectionNotBefore
+            let cut = ContinuousClock.now
             network.permittedNow = false
             try await waitUntil { scheduler.networkWait == .offline && scheduler.hintReconnectionNotBefore != before }
-            ends.append(.now)
+            // By the time the test observes the disconnect, part or all of the delay may have elapsed.
+            let deadline = try #require(scheduler.hintReconnectionNotBefore)
+            #expect(deadline >= cut + .milliseconds(delay))
             network.permittedNow = true
-            try await waitUntil { scheduler.networkWait == nil }
-        }
-        try await waitUntil { hints.connections == 6 }
-        let times = hints.connectionTimes
-        for (index, expected) in [40, 80, 160, 320, 320].map({ Duration.milliseconds($0) }).enumerated() {
-            #expect(ends[index].duration(to: times[index + 1]) >= expected - .milliseconds(20), "\(Self.gaps(times))")
+            try await waitUntil { scheduler.networkWait == nil && hints.connections == index + 2 && scheduler.hintsConnected }
+            let opened = try #require(hints.connectionTimes.last)
+            #expect(opened >= deadline, "reconnected before the \(delay) ms backoff expired")
         }
         await scheduler.stop()
     }
@@ -898,7 +897,8 @@ import Testing
     /// A repair waiting for the app to leave the foreground is not built again at every pause of playback: it runs
     /// when the app leaves the foreground.
     @Test func aRepairWaitingForTheBackgroundRunsWhenTheAppLeavesTheForeground() async throws {
-        let scheduler = scheduler()
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
         scheduler.start()
         try await waitUntil { scheduler.history.count == 1 }
         try await settled(scheduler)
@@ -910,10 +910,14 @@ import Testing
         engine.queue(waiting)
         let first = await scheduler.forceFullSynchronization()
         #expect(first?.reprojected == false && scheduler.needsProcessingTime)
-        scheduler.playbackChanged(playing: true)
-        scheduler.playbackChanged(playing: false)
+        for _ in 0..<2 {
+            scheduler.playbackChanged(playing: true)
+            scheduler.playbackChanged(playing: false)
+            try await settled(scheduler)
+        }
         scheduler.localChange()
-        try await waitUntil { engine.log.count == 4 }
+        // Only the local change is due. A foreground poll would add an unrelated exchange.
+        try await advance(clock, by: Self.fast.debounce)
         try await settled(scheduler)
         #expect(engine.log == ["exchange", "exchange", "full", "exchange"], "no repair at the pause: \(engine.log)")
         scheduler.setForeground(false)
@@ -1009,6 +1013,33 @@ import Testing
         scheduler.localChange()
         try await waitUntil { engine.log.count == 4 }
         #expect(engine.log == ["exchange", "full", "full", "exchange"], "done: later exchanges are ordinary")
+        await scheduler.stop()
+    }
+
+    /// Once a repair can run, a temporary failure must retry the repair even if it previously had to wait.
+    @Test(arguments: [false, true]) func aRepairThatWaitedThenFailedIsRetriedAsARepair(forBackground: Bool) async throws {
+        let clock = TestClock()
+        let scheduler = scheduler(clock: clock)
+        scheduler.start()
+        try await waitUntil { !engine.log.isEmpty }
+        try await settled(scheduler)
+        scheduler.setForeground(true)
+        try await settled(scheduler)
+        scheduler.playbackChanged(playing: true)
+        var waiting = ServerExchangeReport()
+        waiting.waitingForBackground = forBackground
+        waiting.waitingForPause = !forBackground
+        engine.queue(waiting)
+        _ = await scheduler.forceFullSynchronization()
+        var failed = ServerExchangeReport()
+        failed.retryAfter = 1
+        engine.queue(failed)
+        if forBackground { scheduler.setForeground(false) }
+        else { scheduler.playbackChanged(playing: false) }
+        try await settled(scheduler)
+        #expect(scheduler.lastReport?.retryAfter == 1 && engine.requestedFull)
+        try await advance(clock, by: .seconds(1), until: { !engine.requestedFull }, scheduler)
+        #expect(!scheduler.needsProcessingTime)
         await scheduler.stop()
     }
 

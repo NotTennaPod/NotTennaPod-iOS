@@ -7,8 +7,10 @@ protocol ServerHistoryOracle: AnyObject {
     func items(_ episode: String) throws -> [ServerArchive.HistoryItem]
     /// The account's history clears.
     func clears() throws -> [ServerArchive.HistoryItem]
-    /// Whether `node` is in the causal past of `cut`.
-    func isInPast(_ node: String, of cut: String) throws -> Bool
+    /// Whether `cut` covers `node` (PROTOCOL §8 coverage; §17.18 once the server answers for the cut).
+    func covers(_ cut: String, _ node: String) throws -> Bool
+    /// A removal's covered list as the server answered it (nil without an answer: every removal of a protocol-1 server).
+    func removalCovered(_ removal: String) throws -> [(node: String, time: Int64)]?
 }
 
 /// A read-only connection to a library's archive for the live unit's history derivation. Its own connection, used
@@ -23,11 +25,9 @@ final class ServerArchiveReader: ServerHistoryOracle, @unchecked Sendable {
         try lock.withLock { try archive.historyItems(episodes: [episode])[episode] ?? [] }
     }
     func clears() throws -> [ServerArchive.HistoryItem] { try lock.withLock { try archive.historyItems(episodes: [])["*"] ?? [] } }
-    func isInPast(_ node: String, of cut: String) throws -> Bool {
-        try lock.withLock {
-            guard let position = try archive.position(of: node) else { return false }
-            return try archive.isInPast(node, of: cut, notBefore: position)
-        }
+    func covers(_ cut: String, _ node: String) throws -> Bool { try lock.withLock { try archive.covers(cut, node) } }
+    func removalCovered(_ removal: String) throws -> [(node: String, time: Int64)]? {
+        try lock.withLock { try archive.removalCovered(removal) }
     }
     func close() { lock.withLock { try? archive.close() } }
 }
@@ -649,6 +649,8 @@ final class ServerProjector {
         let source = identity?["refresh_url"]?.stringValue ?? identity?["aliases"]?.arrayValue?.first?["url"]?.stringValue ?? ""
         let id = try allocate("feed")
         var feed = LibraryFeed(id: id, source: source, metadata: ParsedFeed(format: .rss), episodes: [])
+        // Its type is its `metadata` record's until this device parses the feed itself.
+        feed.markTypeUnknown()
         // A podcast created here is new to this device: a not-subscribed one (a preview another device registered) is
         // kept as a local preview would be, from now (PROTOCOL §7.2: preview clean-up stays local).
         feed.lastRefreshAttempt = Date(timeIntervalSince1970: Double(now) / 1_000)
@@ -1048,11 +1050,20 @@ final class ServerProjector {
             let pending = local.filter { $0.kind == "history_mark" || $0.kind == "activity" }.compactMap { $0.value?.integerValue }
             return pending.max().map { max(base ?? $0, $0) } ?? base
         }
+        return try Self.derivedHistory(base: base, items: try history.items(episode), local: local, accountCuts: accountCuts,
+                                       history: history, clock: clock(of:))
+    }
+
+    /// The history derived per entry (PROTOCOL §6.8, §17.18) from the base, the episode's archived entries and cuts, its
+    /// pending local facts (`local`) and the account's pending clears. `clock` gives the knowledge clock at which the library
+    /// learned a node (nil for one not applied yet).
+    static func derivedHistory(base: Int64?, items: [ServerArchive.HistoryItem], local: [ServerOverlayRow],
+                               accountCuts: [ServerOverlayRow], history: ServerHistoryOracle,
+                               clock: (String) throws -> Int64?) throws -> Int64? {
         // Pending cuts, minus those a pending restore cancels.
         let pendingRestores = Set(local.filter { $0.kind == "history_restore" }.compactMap { $0.value?.stringValue })
         let pendingCuts = (local.filter { $0.kind == "history_cut" } + accountCuts).filter { !pendingRestores.contains($0.opID) }
         // Accepted cuts that apply to this episode, minus those an accepted or pending restore cancels.
-        let items = try history.items(episode)
         let acceptedRestores = Set(items.filter { $0.kind == "restore" }.compactMap(\.removal))
         let acceptedCuts = (items.filter { $0.kind == "remove" } + (try history.clears())).filter {
             !acceptedRestores.contains($0.node) && !pendingRestores.contains($0.node)
@@ -1060,22 +1071,34 @@ final class ServerProjector {
         guard !pendingCuts.isEmpty || !pendingRestores.isEmpty || local.contains(where: { $0.kind == "history_mark" || $0.kind == "activity" }) else {
             return base
         }
-        var entries: [(node: String, time: Int64, clock: Int64?)] = []
+        // `accepted`: an entry the server holds, which an accepted cut can cover. The base (its cuts already applied) and this
+        // library's own unsent entries (which no cut the server accepted can have seen) are never tested against them.
+        var entries: [(node: String, time: Int64, clock: Int64?, accepted: Bool)] = []
+        // The base stands for the entries the library pruned (PROTOCOL §17.18): learned before every pending fact, so any
+        // pending cut covers them. Below every entry it holds, it changes nothing while nothing is pruned.
+        if let base { entries.append(("", base, 0, false)) }
         for item in items where item.kind == "activity" || item.kind == "mark" {
-            guard let clock = try clock(of: item.node) else { continue }
-            entries.append((item.node, item.time, clock))
+            guard let known = try clock(item.node) else { continue }
+            entries.append((item.node, item.time, known, true))
+        }
+        // A pending restore brings back its removal's covered entries, the pruned ones from the server's list with their times.
+        let held = Set(items.map(\.node))
+        for removal in pendingRestores {
+            for covered in try history.removalCovered(removal) ?? [] where !held.contains(covered.node) {
+                entries.append((covered.node, covered.time, try clock(covered.node) ?? 0, true))
+            }
         }
         for overlay in local where overlay.kind == "history_mark" || overlay.kind == "activity" {
-            if let time = overlay.value?.integerValue { entries.append((overlay.opID, time, overlay.clock)) }
+            if let time = overlay.value?.integerValue { entries.append((overlay.opID, time, overlay.clock, false)) }
         }
         entries.sort { $0.time != $1.time ? $0.time > $1.time : $0.node.utf8.lexicographicallyPrecedes($1.node.utf8) }
         for entry in entries {
             // A pending cut covers what was known before it (PROTOCOL §6.8 coverage).
-            if let clock = entry.clock, pendingCuts.contains(where: { clock < $0.clock }) { continue }
+            if let known = entry.clock, pendingCuts.contains(where: { known < $0.clock }) { continue }
             var suppressed = false
-            for cut in acceptedCuts {
-                guard let cutClock = try self.clock(of: cut.node), let clock = entry.clock, cutClock >= clock else { continue }
-                if try history.isInPast(entry.node, of: cut.node) { suppressed = true; break }
+            for cut in acceptedCuts where entry.accepted {
+                guard let cutClock = try clock(cut.node), let known = entry.clock, cutClock >= known else { continue }
+                if try history.covers(cut.node, entry.node) { suppressed = true; break }
             }
             if !suppressed { return entry.time }
         }
@@ -1203,7 +1226,13 @@ final class ServerProjector {
             if key == nil, let old = stored[id], !old.deviceOnly { key = ServerQueueKeyRow(key: old.key, positionID: old.positionID, deviceOnly: false) }
             if let key { synced.append((id, key)) } else { deviceOnly.append(id) }
         }
-        synced.sort { $0.key.key != $1.key.key ? $0.key.key < $1.key.key : $0.key.positionID.utf8.lexicographicallyPrecedes($1.key.positionID.utf8) }
+        // The read API's order (PROTOCOL §12): by key, then episode ID. Distinct position IDs never give equal keys.
+        synced.sort { a, b in
+            if a.key.key != b.key.key { return a.key.key < b.key.key }
+            let wireA = members.wire[a.id] ?? "", wireB = members.wire[b.id] ?? ""
+            if wireA != wireB { return wireA.utf8.lexicographicallyPrecedes(wireB.utf8) }
+            return a.key.positionID.utf8.lexicographicallyPrecedes(b.key.positionID.utf8)
+        }
         var order = synced.map(\.id)
         // Device-only runs: before their surviving next anchor, else after their previous one, else at the tail, in the
         // current order.

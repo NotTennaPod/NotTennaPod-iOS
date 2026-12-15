@@ -202,7 +202,7 @@ import Testing
 
     /// A favorite pushed but not pulled (its receipt only in `ntp_outbox`) whose receipt is damaged there: after the
     /// restore it is retained with that receipt, the server answers `invalid_receipt`, and it is quarantined. A crash
-    /// right after the quarantine must not turn the outcome into complete success.
+    /// right after the quarantine must not turn the outcome into complete success, and the status line counts it once.
     @Test(arguments: [nil, "recovery.quarantined"])
     func quarantiningAnUnarchivedReceiptCannotBecomeCompleteAfterCrash(crash point: String?) async throws {
         try await ExchangeWorld.run { world in
@@ -228,7 +228,8 @@ import Testing
             let recovery = try #require(try await Recovery.recovery(a))
             #expect(recovery.finished && recovery.complete == false && recovery.problems > 0 && recovery.quarantined > 0, "\(recovery)")
             #expect(try a.rows("SELECT count(*) FROM ntp_retained WHERE CAST(lineage AS TEXT) LIKE '%unrestored%'") == [["1"]])
-            #expect(await a.engine.exchange().recovery == .incomplete, "the page says some changes could not be restored")
+            let noted = await a.engine.exchange()
+            #expect(noted.recovery == nil && noted.unrecoveredChanges == 1, "the status line notes the change that couldn't be recovered, once")
         }
     }
 

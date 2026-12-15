@@ -3,16 +3,17 @@ import Foundation
 /// OPML is a subscription list, not a backup of playback state or folder access.
 public enum OPMLExportWriter {
     public enum Failure: Error, Equatable, Sendable {
-        case missingTitle
         case missingSource
         case invalidXMLCharacter(UInt32)
         case invalidDate
     }
 
     /// Call with FeedLibraryStore.feeds(), whose original-title SQL order is the
-    /// Android export order. Custom names affect output text, never its order.
-    public static func data(for feeds: [LibraryFeed], createdAt: Date, timeZone: TimeZone) throws -> Data {
-        try data(for: feeds.map(Outline.init), createdAt: createdAt, timeZone: timeZone)
+    /// Android export order. Custom names affect output text, never its order. A server library's podcast has the feed
+    /// type its `metadata` record holds once that exists (PROTOCOL §11.7).
+    public static func data(for feeds: [LibraryFeed], createdAt: Date, timeZone: TimeZone,
+                            server: ServerLibraryExportFacts? = nil) throws -> Data {
+        try data(for: feeds.map { Outline($0, server: server) }, createdAt: createdAt, timeZone: timeZone)
     }
 
     /// Separate from import records: export preserves absent versus empty fields
@@ -28,12 +29,12 @@ public enum OPMLExportWriter {
             self.title = title; self.source = source; self.type = type; self.link = link; self.state = state
         }
 
-        init(_ feed: LibraryFeed) {
+        init(_ feed: LibraryFeed, server: ServerLibraryExportFacts?) {
             title = feed.title
             source = feed.source
-            // Stored source type: absent for local folders and for OPML-imported
-            // placeholders until a successful parsed refresh supplies rss/atom.
-            type = feed.sourceFeedType
+            // The stored source type (absent for local folders and import placeholders until a successful parsed refresh
+            // supplies rss/atom), or a server podcast's recorded one.
+            type = ServerLibraryExportFacts.feedValues(feed, server).type
             link = feed.metadata.link
             state = feed.subscriptionState
         }
@@ -50,10 +51,16 @@ public enum OPMLExportWriter {
         guard !date.isEmpty else { throw Failure.invalidDate }
         var document = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n"
         document += "<opml version=\"2.0\">\n  <head>\n    <title>NotTennaPod Subscriptions</title>\n"
-        document += "    <dateCreated>\(date)</dateCreated>\n  </head>\n  <body>\n"
-        for outline in outlines where outline.state == .subscribed {
-            guard let title = outline.title else { throw Failure.missingTitle }
+        document += "    <dateCreated>\(date)</dateCreated>\n  </head>\n"
+        let subscribed = outlines.filter { $0.state == .subscribed }
+        // Android's serializer closes an element without children as an empty-element tag.
+        guard !subscribed.isEmpty else { return Data((document + "  <body />\n</opml>").utf8) }
+        document += "  <body>\n"
+        for outline in subscribed {
             guard let source = outline.source else { throw Failure.missingSource }
+            // Android's `getHumanReadableIdentifier`: a podcast without a title yet (subscribed on another device, its feed
+            // never fetched) is written with its feed's address, never failing the export (PROTOCOL §11.7).
+            let title = outline.title.flatMap { $0.isEmpty ? nil : $0 } ?? source
             let escapedTitle = try attribute(title)
             document += "    <outline text=\"\(escapedTitle)\" title=\"\(escapedTitle)\""
             if let type = outline.type { document += " type=\"\(try attribute(type))\"" }

@@ -931,6 +931,7 @@
 "ntp_server_status_update_sum" = "Your changes are kept until then.";
 "ntp_server_status_paused_title" = "Synchronization paused";
 "ntp_server_status_lineage_sum" = "The server no longer has this library's history. This library and its changes are kept on this device.";
+"ntp_server_status_replaced_sum" = "The library on the server was replaced on %1$@. This library and its changes are kept on this device.";
 "ntp_server_status_restored_backup_sum" = "The server was restored from a backup. This library and its changes are kept on this device.";
 "ntp_server_status_shared_login_sum" = "Another copy of this library uses the same login. This library and its changes are kept on this device.";
 "ntp_server_status_lost_changes_sum" = "The server no longer has some changes this library sent. This library and its changes are kept on this device.";
@@ -952,6 +953,10 @@
 "ntp_server_status_full_wifi_sum" = "Waiting for Wi-Fi: it downloads your whole library, and synchronization over mobile data is off in Settings → Downloads → Mobile updates (Low Data Mode counts as mobile data). Other changes keep synchronizing.";
 "ntp_server_full_confirm_estimate" = "This downloads your whole library from the server again (estimated %1$@). Continue?";
 "ntp_server_full_confirm" = "This downloads your whole library from the server again. Continue?";
+"ntp_server_use_server_library_title" = "Use the server's library";
+"ntp_server_nothing_unsent" = "Nothing waiting to be sent";
+"ntp_server_discard_confirm" = "Discard";
+"ntp_server_status_unrecovered_sum" = "See the synchronization log";
 "ntp_refresh_last_title" = "Last refresh";
 "ntp_refresh_by_server" = "The server: %1$@";
 "ntp_refresh_by_device" = "This device: %1$@";
@@ -1026,6 +1031,9 @@
 "ntp_server_log_kind_owed" = "Recorded later";
 "ntp_server_log_kind_unmapped" = "Not recorded";
 "ntp_server_log_kind_recovery" = "Restoring";
+"ntp_server_log_kind_restored" = "Restored";
+"ntp_server_log_kind_discard" = "Discarded";
+"ntp_server_log_kind_prune" = "Older history removed";
 "ntp_server_log_kind_transition" = "New installation";
 "ntp_server_log_kind_copy" = "Copy of this library";
 "ntp_server_log_share_server" = "Server: %1$@";

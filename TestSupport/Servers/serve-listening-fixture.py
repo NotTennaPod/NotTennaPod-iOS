@@ -6,13 +6,14 @@ Combines the former separate 18765 servers, whose routes never overlap:
 - everything else: the static listening fixture files.
 Run from the repository root (Tools/test-fixtures.sh does).
 """
+from fixture_ports import PORTS
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 import json
 import sys
 
-PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 18765
+PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else PORTS["listening"]
 LISTENING = "TestSupport/Media/listening"
 
 

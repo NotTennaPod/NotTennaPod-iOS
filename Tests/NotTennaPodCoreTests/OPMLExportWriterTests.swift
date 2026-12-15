@@ -98,21 +98,34 @@ struct OPMLExportWriterTests {
         #expect(outlines.allSatisfy { $0.children.isEmpty })
     }
 
-    @Test func missingRequiredFieldsFailBeforeReturningAnyDocument() throws {
-        let title = OPMLExportWriter.Outline(title: nil, source: "url", type: nil, link: nil, state: .subscribed)
+    /// Android's `getHumanReadableIdentifier` (PROTOCOL §11.7): a subscription without a title yet (a server podcast whose feed
+    /// was never fetched) is written with its feed's address; only a missing address fails the export.
+    @Test func aSubscriptionWithoutATitleIsWrittenWithItsAddressAndOnlyAMissingAddressFails() throws {
+        let untitled = OPMLExportWriter.Outline(title: nil, source: "https://example.test/untitled.xml", type: nil, link: nil, state: .subscribed)
+        let empty = OPMLExportWriter.Outline(title: "", source: "https://example.test/empty.xml", type: "rss", link: nil, state: .subscribed)
+        let outlines = try parse(OPMLExportWriter.data(for: [untitled, empty], createdAt: Date(), timeZone: .gmt)).children[1].children
+        #expect(outlines.map(\.attributes) == [
+            ["text": "https://example.test/untitled.xml", "title": "https://example.test/untitled.xml", "xmlUrl": "https://example.test/untitled.xml"],
+            ["text": "https://example.test/empty.xml", "title": "https://example.test/empty.xml", "type": "rss", "xmlUrl": "https://example.test/empty.xml"],
+        ])
+        var feed = LibraryFeed(id: 1, source: "https://example.test/feed.xml", metadata: ParsedFeed(format: .rss), episodes: [])
+        #expect(try parse(OPMLExportWriter.data(for: [feed], createdAt: Date(), timeZone: .gmt)).children[1].children.map { $0.attributes["title"] }
+                == ["https://example.test/feed.xml"])
         let url = OPMLExportWriter.Outline(title: "Title", source: nil, type: nil, link: nil, state: .subscribed)
-        #expect(throws: OPMLExportWriter.Failure.missingTitle) {
-            try OPMLExportWriter.data(for: [title], createdAt: Date(), timeZone: .gmt)
-        }
         #expect(throws: OPMLExportWriter.Failure.missingSource) {
-            try OPMLExportWriter.data(for: [url], createdAt: Date(), timeZone: .gmt)
-        }
-        var feed = LibraryFeed(id: 1, source: "", metadata: ParsedFeed(format: .rss), episodes: [])
-        #expect(throws: OPMLExportWriter.Failure.missingTitle) {
-            try OPMLExportWriter.data(for: [feed], createdAt: Date(), timeZone: .gmt)
+            try OPMLExportWriter.data(for: [untitled, url], createdAt: Date(), timeZone: .gmt)
         }
         feed.customTitle = ""; feed.subscriptionState = .notSubscribed
         #expect(try parse(OPMLExportWriter.data(for: [feed], createdAt: Date(), timeZone: .gmt)).children[1].children.isEmpty)
+    }
+
+    /// No subscribed podcast: Android's serializer writes the body as an empty-element tag (PROTOCOL §11.7's document).
+    @Test func noSubscriptionWritesAnEmptyBodyElement() throws {
+        let archived = OPMLExportWriter.Outline(title: "Old", source: "https://example.test/old.xml", type: "rss", link: nil, state: .archived)
+        let document = String(decoding: try OPMLExportWriter.data(for: [archived], createdAt: Date(timeIntervalSince1970: 0), timeZone: .gmt), as: UTF8.self)
+        #expect(document == "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n<opml version=\"2.0\">\n  <head>\n"
+                + "    <title>NotTennaPod Subscriptions</title>\n    <dateCreated>01 Jan 70 00:00:00 +0000</dateCreated>\n  </head>\n"
+                + "  <body />\n</opml>")
     }
 
     @Test(arguments: [UInt32(0), 1, 0xB, 0xC, 0xFFFE, 0xFFFF])

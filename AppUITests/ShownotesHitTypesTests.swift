@@ -94,7 +94,7 @@ final class ShownotesHitTypesTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/shownotes-hit-types.xml")
+        app.subscribe(to: fixtureURL("listening") + "/shownotes-hit-types.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         return app
     }

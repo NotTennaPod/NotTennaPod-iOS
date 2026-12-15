@@ -296,6 +296,8 @@ import Synchronization
             func json(_ status: Int, _ object: Any) throws -> SynchronizationHTTPResponse {
                 .init(status: status, body: try JSONSerialization.data(withJSONObject: object))
             }
+            // The version both speak is asked first (PROTOCOL §17.1).
+            if request.url?.path.hasSuffix("/v1/info") == true { return try json(200, ["server_id": "s", "protocol": ["min": 1, "max": 2]]) }
             guard request.url?.path.hasSuffix("/v1/push") == true else {
                 return try json(200, ["head": head, "has_more": false, "items": [], "install_watermark": 0])
             }

@@ -1,62 +1,56 @@
 #!/bin/zsh
-# The test runs made on request (docs/TESTING.md, "Test tiers"): SHORT, MEDIUM and FULL, and the integration
-# acceptance A (PROTOCOL §16), which FULL includes. Runs one phase's rows in order and writes
-# .work/acceptance/<run>/summary.md with the iOS commit, each row's command, duration, load averages and result; with
-# acceptance A's rows also the server and web commits, the candidate, the seed, the clock offsets the hub recorded and
-# the PROTOCOL §16 scenario rows still pending.
-#
-#   Tools/acceptance.sh short|medium|full|A [--run <name>] [--only <row>[,<row>…]] [--seed <n>] [--keep-going] [--keep] [--list]
-#   NTP_ACCEPTANCE_IPHONE, NTP_ACCEPTANCE_IPAD and NTP_ACCEPTANCE_DUO (default "iPhone 18 Pro", "iPad Pro 13-inch (M5)"
-#   and "iPhone Duo") name the Simulators.
-#
-# The tiers' area filters, view-target suite lists and journey batches are docs/TESTING.md's shell blocks, read from
-# there so there is one copy. Before anything runs, it refuses an empty or unknown --only name, a missing or empty
-# selection, and journey selections that do not match the journey classes either way; a row that runs no test fails.
-# FULL and acceptance A clear the short seeds and size overrides, so they run every seed and size.
-# Tools/tests/test_acceptance.py checks these refusals.
-#
-# Rows of phase A: the candidate; the hub's own tests; the server's `make check build cross-build` on the candidate's
-# source, with the long race run (LONG_RACE=1), whose race run is the media acceptance (ffmpeg required), then the
-# importer's queue budget at full size (make check runs it only under race, smaller); the web client's `npm run check`
-# and its journeys, player and layout suites on the candidate (NTP_SERVER_BINARY); the iOS host suites of the attachment
-# and the exchange against the candidate; the attach journeys and the hub smoke on the iPhone (UI: one Simulator,
-# nothing else heavy); the server witness on the journeys' data. Each row's output is in <row>.log; the
-# journeys' hub keeps its folder (server data, event log, witness copies) in hub/. A failed run keeps everything; a
-# passing run drops the server's data copies. NTP_ACCEPTANCE=<seed> is exported to every row (the sweeps read it).
+# Change, release and optional wider checks, and the candidate, hub tests and witness shared with acceptance A.
+# Each row has a wall limit in seconds. On a shared Mac, NTP_RUNNER names the resource runner
+# (run.py). It grants each row its own resources so a quiet row never waits on its own parent.
 set -u
 root=${0:A:h:h}
 cd $root
 phase=${1:-}
-[[ $phase == (short|medium|full|A) ]] || { print -u2 "usage: $0 short|medium|full|A [--run <name>] [--only <rows>] [--seed <n>] [--keep-going] [--keep] [--list]"; exit 2 }
+[[ $phase == (change|release|medium|full|A) ]] || { print -u2 "usage: $0 release --since <ref>|medium|full|A [--run <name>] [--only <rows or Suite/method>] [--seed <n>] [--layout] [--playback] [--journey <class>] [--keep] [--list]"; exit 2 }
 shift
 run_name=$(date -u +%Y%m%dT%H%M%SZ)-$phase
-only_given=0 only_list="" seed=$(( (RANDOM << 15) | RANDOM )) keep_going=0 keep=0 list=0
+since="" only_given=0 only_list="" seed=$(( (RANDOM << 15) | RANDOM )) layout=0 playback_changed=0 keep=0 list=0
+extra_journeys=()
 while (( $# )); do
   case $1 in
+    --since) (( $# >= 2 )) || { print -u2 "acceptance: --since needs a ref"; exit 2 }; since=$2; shift;;
+    --shards) NTP_SHARDS=$2; shift;;
     --run) run_name=$2; shift;;
-    --only) only_given=1 only_list=${2-}; shift;;
+    --only) (( $# >= 2 )) || { print -u2 "acceptance: --only names no row"; exit 2 }; only_given=1 only_list=$2; shift;;
     --seed) seed=$2; shift;;
-    --keep-going) keep_going=1;;
+    --layout) layout=1;;
+    --playback) playback_changed=1;;
+    --journey) extra_journeys+=("$2"); shift;;
     --keep) keep=1;;
     --list) list=1;;
     *) print -u2 "unknown option $1"; exit 2;;
   esac
   shift
 done
+if [[ $phase == (change|release) ]]; then
+  [[ -n $since || $only_given == 1 ]] || { print -u2 "acceptance: $phase needs --since <ref> or --only"; exit 2 }
+elif [[ -n $since ]]; then
+  print -u2 "acceptance: --since is for the change or release check"; exit 2
+fi
 export NTP_ACCEPTANCE=$seed
 # The Simulators, by name: the UI journeys and the iPhone's view tests run on the first.
-iphone=${NTP_ACCEPTANCE_IPHONE:-iPhone 18 Pro}
-ipad=${NTP_ACCEPTANCE_IPAD:-iPad Pro 13-inch (M5)}
-duo=${NTP_ACCEPTANCE_DUO:-iPhone Duo}
+iphone=${NTP_ACCEPTANCE_IPHONE:-NTP iPhone 1}
+ipad=${NTP_ACCEPTANCE_IPAD:-NTP iPad}
+duo=${NTP_ACCEPTANCE_DUO:-NTP Duo}
 
-# The tiers' filters and lists (docs/TESTING.md): SHORT's and MEDIUM's selections, the area filters, the host suites
-# compiled into the view target by class, and the journey batches. Each must be there and not empty.
-eval "$(grep -E '^(core|short|short_views|short_journey|medium_journeys|library|sync_server|playback|engine_only|media|network|foundation|device|journeys[1-8])=' docs/TESTING.md)"
-for v in core short short_views short_journey medium_journeys library sync_server playback engine_only media network foundation device journeys{1..8}; do
-  [[ -n ${(P)v} ]] || { print -u2 "acceptance: docs/TESTING.md defines no $v"; exit 2 }
+# The selections in docs/TESTING.md are the ones the runner executes.
+eval "$(grep -E '^(medium_journeys|quiet|sync_server|engine_only|media|network|foundation|device|ios_boundary_host)=' docs/TESTING.md)"
+for v in medium_journeys quiet sync_server engine_only media network foundation device ios_boundary_host; do
+  [[ -n ${(P)v-} ]] || { print -u2 "acceptance: docs/TESTING.md defines no $v"; exit 2 }
 done
-view_host=($engine_only $media $network $foundation)
-batched=($journeys1 $journeys2 $journeys3 $journeys4 $journeys5 $journeys6 $journeys7 $journeys8)
+medium_journeys+=($extra_journeys)
+medium_journeys=(${(u)medium_journeys})
+view_host=($engine_only $media $network $foundation $device)
+host_filters=() planned=() planned_views=() planned_journeys=() areas=() edges=() unmapped=()
+all_views=0 exact_test=() exact_filter=() exact_row=()
+selection=$(python3 Tools/check_selection.py "$phase" "$since") || exit 2
+eval "$selection"
+timed=($(awk '{print $1}' Tools/journey-seconds.txt))
 # The journey classes and their test methods: every XCTestCase subclass in AppUITests, directly or through another
 # class, with the test methods its body and its extensions declare, one class a line ("Class testA testB"). Comments
 # and string literals are read past; a class header it cannot read, or a class declared twice, fails.
@@ -179,12 +173,25 @@ PY
 ) || exit 2
 classes=(${${(f)journey_index}%% *})
 (( ${#classes} )) || { print -u2 "acceptance: no journey class found in AppUITests"; exit 2 }
-missing=(${classes:|batched}) unknown=(${batched:|classes}) unique=(${(u)batched})
-(( ${#missing} == 0 )) || { print -u2 "acceptance: no journey batch in docs/TESTING.md names ${missing[*]}"; exit 2 }
-(( ${#unknown} == 0 )) || { print -u2 "acceptance: the journey batches in docs/TESTING.md name ${unknown[*]}, which is no journey class"; exit 2 }
-(( ${#unique} == ${#batched} )) || { print -u2 "acceptance: a journey class is in two batches in docs/TESTING.md"; exit 2 }
-# SHORT's and MEDIUM's journeys: a class, or a class and one of its own test methods, each named literally.
-for journey in $short_journey $medium_journeys; do
+missing=(${classes:|timed}) unknown=(${timed:|classes}) unique=(${(u)timed})
+(( ${#missing} == 0 )) || { print -u2 "acceptance: no duration in Tools/journey-seconds.txt for ${missing[*]}"; exit 2 }
+(( ${#unknown} == 0 )) || { print -u2 "acceptance: Tools/journey-seconds.txt names ${unknown[*]}, which is no journey class"; exit 2 }
+(( ${#unique} == ${#timed} )) || { print -u2 "acceptance: duplicate class in Tools/journey-seconds.txt"; exit 2 }
+if [[ -z $since ]]; then planned_journeys=($classes); fi
+if (( only_given )) && [[ $only_list == *Tests(|/*) && $only_list != *,* ]]; then
+  selection=$(python3 Tools/check_selection.py only "$only_list") || exit 2
+  eval "$selection"
+  only_list=$exact_row[1]
+  case $only_list in
+    journeys) planned_journeys=($exact_test); medium_journeys=($exact_test);;
+    views|iphone-views|ipad-views|duo-views) planned_views=($exact_test); all_views=0; layout=0;;
+    iphone-host) ios_boundary_host=($exact_test);;
+    host|playback|corpus|audio|parser|starvation|scale-*) ;;
+    *) print -u2 "acceptance: invalid test row $only_list"; exit 2;;
+  esac
+  if [[ $phase == release && $only_list == (iphone|ipad|duo)-views ]]; then only_list=views; fi
+fi
+for journey in $medium_journeys $planned_journeys; do
   class=${journey%%/*} method=${journey#*/}
   [[ $journey == */* ]] || method=""
   [[ $class =~ '^[A-Za-z_][A-Za-z0-9_]*$' && ( -z $method || $method =~ '^[A-Za-z_][A-Za-z0-9_]*$' ) ]] ||
@@ -195,103 +202,148 @@ for journey in $short_journey $medium_journeys; do
     print -u2 "acceptance: docs/TESTING.md selects the journey $journey, but $class has no test $method"; exit 2
   fi
 done
-# The view tests on one Simulator, and journey classes on the iPhone, with a result bundle per row.
+# Only the shared runner needs to know about machine-wide slots and devices.
+bounded() {
+  if [[ -n ${NTP_RUNNER:-} ]]; then
+    python3 "$NTP_RUNNER" "$run_name-$name" --limit "$limit" "${resources[@]}" -- "$@"
+  else
+    /usr/bin/timeout -k 30s "$limit" "$@"
+  fi
+}
+
+# Reserve all destinations for one build. Keep the retained hub on lane one.
 views() {
-  local device=$1; shift
-  xcodebuild test -project NotTennaPod.xcodeproj -scheme NotTennaPodViewTests -destination "platform=iOS Simulator,name=$device" \
-    -parallel-testing-enabled NO -derivedDataPath .work/view -resultBundlePath $run/$name.xcresult "$@"
+  local -a options destinations
+  if [[ $row == iphone-host ]]; then
+    TEST_RUNNER_NTP_SEEDS=short Tools/test-simulators.sh views "$run/$name.xcresult" "$iphone" -- ${ios_boundary_host/#/-only-testing:NotTennaPodViewTests/}
+    return
+  fi
+  destinations=("$iphone")
+  local delimiter=--
+  case $row in
+    ipad-views) destinations=("$ipad");;
+    duo-views) destinations=("$duo");;
+    views)
+      if [[ $exact_row == ipad-views ]]; then destinations=("$ipad")
+      elif [[ $exact_row == duo-views ]]; then destinations=("$duo")
+      elif (( layout )) || [[ $phase == full && -z $exact_test ]]; then
+        destinations+=("$ipad" "$duo")
+        [[ $phase == release ]] && delimiter=--layout
+      fi;;
+  esac
+  if (( all_views || ! ${#planned_views} )); then
+    options=(${view_host/#/-skip-testing:NotTennaPodViewTests/})
+  else
+    options=(${planned_views/#/-only-testing:NotTennaPodViewTests/})
+  fi
+  Tools/test-simulators.sh views "$run/$name.xcresult" "$destinations[@]" "$delimiter" "$options[@]"
 }
-# Each journey invocation names its own run, which the scheme's pre-action and the UI test bundle's fixture check
-# require (AppUITests/FixtureRunGate.swift). Its hub starts in a fresh folder: only acceptance A's journeys keep theirs
-# (NTP_HUB_RUN_DIR) for the witness, and a kept folder that already holds a batch's evidence refuses the next batch.
 journeys() {
-  env -u NTP_HUB_RUN_DIR TEST_RUNNER_NTP_FIXTURE_RUN=$(uuidgen) xcodebuild test -project NotTennaPod.xcodeproj -scheme NotTennaPod -destination "platform=iOS Simulator,name=$iphone" \
-    -parallel-testing-enabled NO -derivedDataPath .work/journeys -resultBundlePath $run/$name.xcresult "${@/#/-only-testing:NotTennaPodUITests/}"
+  unset NTP_HUB_RUN_DIR
+  local lanes=1
+  if [[ $phase == (release|full) ]]; then
+    lanes=${NTP_JOURNEY_LANES:-4}
+    export NTP_HUB_RUN_DIR=$run/hub
+  fi
+  Tools/test-simulators.sh journeys "$run/$name" "$iphone" "$lanes" "$@"
 }
 
-# The change-set oracle reads the whole visible model inside every write transaction, and the work meter counts those
-# reads, so the suites that measure a transaction's work (its steps, rows and pages against the library's size) cannot
-# hold under it; the oracle rows skip them, and they run, unchanged, in the host rows.
-oracle_skip='\.(ServerChangeSetBudgetTests|ServerDirectUnitCostTests|ServerSaveWorkTests)/|ServerBoundedCutoverTests/(aStagedCatalogsTransactionsDoNotGrowWithTheCatalog|aCatalogRevealIsFlatInTheExistingLibrary)'
-
-# name|what|command (run in the repository root; $run, $name, $binary, $web, $go, $iphone, $ipad and $duo are set).
-# One invocation each; batches stay within 45 minutes.
-rows_short=(
-  "host|Host: the core (data never lost, exact Android interchange), the contract vectors, the frozen references, and the short read-model, change-capture and exchange-crash sequences|NTP_SEEDS=short Tools/test-host.sh --filter \"\$core\" --filter \"\$short\""
-  "audio|Real-time audio: the renderer never starves at 1x, 1.75x and 3x with the main thread blocked and every core loaded (alone; a quiet Mac)|Tools/test-host.sh --filter '\\.PCMRealTimeStarvationTests/'"
-  "iphone|iPhone views: OPML, statistics text and feed links on the device's parsers and formatters, lists patched in place equal a fresh open, the shell through resizing, the player and the rows' VoiceOver labels|views \"\$iphone\" \${short_views/#/-only-testing:NotTennaPodViewTests/}"
-  "journey|A journey on the iPhone: a downloaded MP3 plays with processing, seeks and keeps its place across a relaunch|journeys \$short_journey"
-)
-# Host batches: every suite once, at the given seeds.
-host_rows() {
-  local seeds=$1 what=$2
-  print -r -- "host-1|Host, $what: the exchange, recovery and change-set suites|$seeds Tools/test-host.sh --filter '\\.Server(Exchange|Recovery|ChangeSet)'"
-  print -r -- "host-2|Host, $what: the rest of server sync|$seeds Tools/test-host.sh --filter \"\$sync_server\" --skip '\\.Server(Exchange|Recovery|ChangeSet)'"
-  print -r -- "host-3|Host, $what: the library|$seeds Tools/test-host.sh --filter \"\$library\""
-  print -r -- "host-4|Host, $what: playback|$seeds Tools/test-host.sh --filter \"\$playback\" --skip \"\$library\""
-  print -r -- "host-5|Host, $what: every other suite|$seeds Tools/test-host.sh --skip \"\$sync_server\" --skip \"\$library\" --skip \"\$playback\""
+host() {
+  local -a config filters args
+  case $row in
+    host) filters=($host_filters); config=(--oracle-for "$sync_server" --skip "$quiet");;
+    scale-3) filters=($scale_filters);;
+    scale-optimized) config=(-c release); filters=($optimized_filters);;
+    scale-screens) filters=($scale_screens_filter);;
+    scale-long) config=(-c release); filters=($scale_long_filter);;
+    *) config=(--skip-build)
+       filters=("$(python3 Tools/host-shards.py --quiet-filter "$row")") || return 2;;
+  esac
+  (( ${#exact_filter} )) && filters=($exact_filter)
+  if [[ $row != host ]] && (( ! ${#filters} )); then
+    print -u2 "acceptance: no $row tests in this diff. Omit --since to select the entire row."
+    return 2
+  fi
+  local filter
+  for filter in $filters; do args+=(--filter "$filter"); done
+  bounded Tools/test-host.sh $config --shards "$workers" -j "$workers" "$args[@]"
 }
-rows_medium=(
-  ${(f)"$(host_rows NTP_SEEDS=short 'short seeds')"}
-  "iphone-host|The host suites compiled into the view target, on the iPhone, short seeds|TEST_RUNNER_NTP_SEEDS=short views \"\$iphone\" \${view_host/#/-only-testing:NotTennaPodViewTests/}"
-  "iphone-views|The view suites on the iPhone|TEST_RUNNER_NTP_SEEDS=short views \"\$iphone\" \${view_host/#/-skip-testing:NotTennaPodViewTests/}"
-  "journeys|Journeys on the iPhone: playback, the Android backup and OPML files, lists, and switching libraries|journeys \$medium_journeys"
-)
-rows_full=(
-  ${(f)"$(host_rows '' 'every seed and case')"}
-  "iphone-host|The host suites compiled into the view target, on the iPhone|views \"\$iphone\" \${view_host/#/-only-testing:NotTennaPodViewTests/}"
-  "iphone-views|The view suites on the iPhone|views \"\$iphone\" \${view_host/#/-skip-testing:NotTennaPodViewTests/}"
-  "ipad-views|The view suites and the device-dependent host suites on the iPad|views \"\$ipad\" \${view_host/#/-skip-testing:NotTennaPodViewTests/}"
-  "duo-views|The view suites and the device-dependent host suites on the Duo|views \"\$duo\" \${view_host/#/-skip-testing:NotTennaPodViewTests/}"
-  "journeys-1|Journeys on the iPhone, batch 1|journeys \$journeys1"
-  "journeys-2|Journeys on the iPhone, batch 2|journeys \$journeys2"
-  "journeys-3|Journeys on the iPhone, batch 3|journeys \$journeys3"
-  "journeys-4|Journeys on the iPhone, batch 4|journeys \$journeys4"
-  "journeys-5|Journeys on the iPhone, batch 5|journeys \$journeys5"
-  "journeys-6|Journeys on the iPhone, batch 6|journeys \$journeys6"
-  "journeys-7|Journeys on the iPhone, batch 7|journeys \$journeys7"
-  "journeys-8|Journeys on the iPhone, batch 8|journeys \$journeys8"
-  "scale-1|Power-user libraries on a release build: the episode lists' sequences|NTP_SCALE=1 Tools/test-host.sh -c release --filter '\\.LibraryScreenModelEquivalenceTests/'"
-  "scale-2|Power-user libraries on a release build: the other screens' sequences|NTP_SCALE=1 Tools/test-host.sh -c release --filter '\\.LibraryScreenOtherScreensTests/'"
-  "scale-3|Power-user libraries on a release build: derived data, keyed reads, the budgets, change sets and refresh|NTP_SCALE=1 Tools/test-host.sh -c release --filter '\\.(DerivedScale|DerivedSequence|KeyedReads|LibraryMemoryBudget|LibraryScreenBudget|ProjectedTextChange|RefreshWorkerCold|ServerChangeSetBudget|ServerChangeSetScale)Tests/'"
-  "starvation|No starvation while a 20,000-episode sync applies (a quiet Mac)|NTP_SYNC_STARVATION=20000 Tools/test-host.sh --filter '\\.SyncLoadStarvationTests/'"
-  "change-oracle-1|Every transaction of the exchange, recovery and change-set suites against the change-set oracle|NTP_CHANGE_ORACLE=1 Tools/test-host.sh --filter '\\.Server(Exchange|Recovery|ChangeSet)' --skip \"\$oracle_skip\""
-  "change-oracle-2|Every transaction of the rest of server sync against the change-set oracle|NTP_CHANGE_ORACLE=1 Tools/test-host.sh --filter \"\$sync_server\" --skip '\\.Server(Exchange|Recovery|ChangeSet)' --skip \"\$oracle_skip\""
-  "release|The Release build compiles|xcodebuild build -project NotTennaPod.xcodeproj -scheme NotTennaPod -configuration Release -destination 'generic/platform=iOS' -derivedDataPath .work/release CODE_SIGNING_ALLOWED=NO"
-)
+
+[[ $phase == change ]] && : ${NTP_SHARDS:=4}
+shards=${NTP_SHARDS:-8}
+[[ $shards == <1-> ]] || { print -u2 "acceptance: NTP_SHARDS must be a positive number"; exit 2 }
+# Reserve only the workers the host runner can use.
+capacity=$(( $(sysctl -n hw.ncpu) / 2 ))
+(( capacity < 1 )) && capacity=1
+(( shards > capacity )) && shards=$capacity
+# name | wall limit (seconds, or sim for the Simulator runner’s own limits) | description | command
 rows_A=(
-  "candidate|The release candidate: the pinned server with the pinned web client|zsh Tools/ntp-server.sh --with-web && zsh Tools/ntp-server.sh --web-copy && \$binary --version"
-  "hub|The hub's own tests (proxy modes, publisher, bridge, transplant, lifecycle with the candidate)|python3 -m unittest discover -s TestSupport/Servers/hub/tests -t TestSupport/Servers -v"
-  "server|Server: make check build cross-build on the candidate's source, then the importer's queue budget at full size|rm -rf \$run/server-src && cp -c -R \${binary:h}/src \$run/server-src && make -C \$run/server-src check build cross-build GO=\$go LONG_RACE=1 && GOFLAGS= python3 \$run/server-src/scripts/check_ops.py select --go \$go --tests internal/importer:TestImportQueueAdmissionBudget -- -timeout 0"
-  "web-check|Web: npm run check in the pinned web copy|cd \$web && npm run check"
-  "web-journeys|Web: journeys, player and layout suites on the candidate|cd \$web && export NTP_SERVER=\${binary:h}/src NTP_SERVER_BINARY=\$binary && npm run journeys && npm run player && npm run layout"
-  "ios-parser-latency|iOS parser latency in a quiet host slot, with its existing cancellation and memory assertions|Tools/test-host.sh --build-path .work/acceptance-build --filter ParityLatencyTests"
-  "ios-pcm-safety|iOS real-time PCM starvation in a quiet host slot, with its existing audio safety assertions|Tools/test-host.sh --build-path .work/acceptance-build --filter PCMRealTimeStarvationTests"
-  "ios-host|iOS host: contract vectors, recording, accounts, exchange (scenarios 1-13, 20-23) and the hub smoke against the candidate|NTP_SERVER_BINARY=\$binary Tools/test-host.sh --build-path .work/acceptance-build --filter 'Contract|ServerRecording|ServerAgreement|ServerAccounts|ServerClient|ServerExchange|HubProxySmoke'"
-  "ios-journeys|iOS UI journeys on the iPhone: attachment, logout, switching and the hub smoke|export NTP_HUB_RUN_DIR=\$run/hub && Tools/test-fixtures.sh start && TEST_RUNNER_NTP_FIXTURE_RUN=\$(uuidgen) xcodebuild test -project NotTennaPod.xcodeproj -scheme NotTennaPod -destination \"platform=iOS Simulator,name=\$iphone\" -derivedDataPath .work/acceptance-build/xcode -parallel-testing-enabled NO -resultBundlePath \$run/ios-journeys.xcresult -only-testing:NotTennaPodUITests/ServerSynchronizationJourneyTests -only-testing:NotTennaPodUITests/LibrarySwitchJourneyTests -only-testing:NotTennaPodUITests/ServerAcceptanceHubSmokeTests"
-  "witness|The server witness on the journeys' data directory|curl -sf -m 3600 -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:18831/server/witness | python3 -c 'import json,sys; e=json.load(sys.stdin); print(e); sys.exit(0 if e.get(\"passed\") else 1)'"
+  'candidate|300|The pinned server with the pinned web client|bounded zsh Tools/ntp-server.sh --with-web'
+  'hub|210|The hub’s proxy, publisher, bridge, transplant and lifecycle tests|bounded python3 -m unittest discover -s TestSupport/Servers/hub/tests -t TestSupport/Servers -v'
+  'witness|180|The server witness on a copy of the stopped journey server|bounded python3 Tools/witness.py "$hub_dir" "$run/$name"'
 )
-
-rows_full+=($rows_A)
+release="release|915|The Release build compiles|bounded xcodebuild build -project NotTennaPod.xcodeproj -scheme NotTennaPod -configuration Release -destination 'generic/platform=iOS' -derivedDataPath .work/release CODE_SIGNING_ALLOWED=NO"
+playback="playback|600|Playback speed, loading and presentation against the real clock|host"
+corpus="corpus|65|Parser limits on hostile and very large feeds|host"
+audio="audio|150|Real-time playback at 1×, 1.75× and 3×|host"
+iphone_host='iphone-host|sim|iOS audio, controls, routing, media, networking, OPML and video presentation|views'
+view_rows=(
+  'iphone-views|sim|The view suites on the iPhone|views'
+  'ipad-views|sim|View tests on the iPad|views'
+  'duo-views|sim|View tests on the Duo|views'
+)
+ordinary='host|2700|Host suites with transaction checks outside work measurements|host'
+timing=("$playback" "$corpus" "$audio" "parser|180|Parser latency, cancellation and memory|host")
+rows_change=("$ordinary" "$timing[@]")
+rows_medium=("$ordinary" "$release")
+(( playback_changed )) && rows_medium+=("$iphone_host")
+rows_medium+=("$view_rows[1]")
+(( layout )) && rows_medium+=("$view_rows[2]" "$view_rows[3]")
+rows_medium+=('journeys|sim|Playback, Android files, lists, switching libraries and selected journeys|journeys $medium_journeys')
+rows_medium+=("$playback" "$corpus")
+(( playback_changed )) && rows_medium+=("$audio")
+rows_release=(
+  "$rows_A[1]" "$rows_A[2]" "$ordinary"
+  'scale-3|1500|Power-user counters and change sets on disk|NTP_SCALE=1 host'
+  'scale-screens|900|Lists, Home, subscriptions, drawer and search at 54,000 episodes|NTP_SCALE=1 host'
+  'scale-optimized|2100|Derived fill CPU and resident heap at scale|NTP_SCALE=1 host'
+  "$release" "$iphone_host"
+  'views|sim|Affected iPhone views and layout checks when presentation changed|views'
+  'journeys|sim|Selected journeys across prepared iPhones|journeys $planned_journeys'
+  "$rows_A[3]" "$timing[@]"
+  'starvation|1100|Playback at 1.75× during a 20,000-episode sync|NTP_SYNC_STARVATION=20000 host'
+)
+rows_full=("$rows_release[@]" 'scale-long|7200|Extended 54k and 100k screen histories|NTP_SCALE=1 host')
 rows=("${(@P)${:-rows_$phase}}")
 names=(${rows%%|*})
-# --only: every name must be one of this phase's rows, and at least one must be given.
 selected=($names)
+reason="unchanged since $since"
+if [[ -n $since ]]; then
+  selected=(${names:*planned})
+fi
 if (( only_given )); then
   wanted=(${(s:,:)only_list})
   (( ${#wanted} )) || { print -u2 "acceptance: --only names no row (the rows of $phase: ${names[*]})"; exit 2 }
   unknown=(${wanted:|names})
   (( ${#unknown} == 0 )) || { print -u2 "acceptance: --only names ${unknown[*]}, which is no row of $phase (its rows: ${names[*]})"; exit 2 }
   selected=(${names:*wanted})
+  reason="not selected (--only)"
 fi
 only=,${(j:,:)selected},
+# When views include video presentation, run it there once with the other devices.
+if [[ $only == *,views,* ]] && (( layout || all_views )) && (( ! ${#exact_test} )) &&
+   (( ${selected[(Ie)iphone-host]} || ${#${planned_views:*device}} )); then
+  ios_boundary_host=(${ios_boundary_host:|device})
+  view_host=(${view_host:|device})
+  if (( ${#planned_views} )); then planned_views+=(${device:|planned_views}); fi
+fi
 # Acceptance A's preparation (the candidate, the hub's summary) only when one of its rows runs.
 with_A=0
 for name in ${rows_A%%|*}; do (( ${selected[(Ie)$name]} )) && with_A=1; done
 # FULL and acceptance A run every seed and size: the short set and the size overrides are cleared.
 cleared=()
-if [[ $phase == (full|A) ]]; then
-  for v in NTP_SEEDS NTP_CHANGESET_SEEDS NTP_CHANGESET_SEED NTP_CHANGESET_STEPS NTP_CHANGESET_EPISODES; do
+if [[ $phase == (release|change|full|A) ]]; then
+  for v in NTP_SEEDS NTP_SCALE NTP_SYNC_STARVATION NTP_CHANGE_ORACLE NTP_CHANGESET_SEEDS NTP_CHANGESET_SEED NTP_CHANGESET_STEPS NTP_CHANGESET_EPISODES; do
     for w in $v TEST_RUNNER_$v; do [[ -n ${(P)w-} ]] && cleared+=($w); unset $w; done
   done
 fi
@@ -305,15 +357,15 @@ matrix=(
   "5|pending|iOS journeys"
   "6|pending|iOS journeys"
   "7|pending|iOS journeys"
-  "8|run|ios-host (ServerExchangeScenarioTests)"
+  "8|run|host (ServerExchangeScenarioTests)"
   "8a|pending|iOS journeys"
   "8b|pending|iOS journeys"
-  "8c|partial|ios-host with stand-ins; the recorder's rerun needs the iOS journeys"
+  "8c|partial|host with stand-ins; the recorder's rerun needs the iOS journeys"
   "8d|pending|iOS journeys"
-  "9|run|ios-host (ServerExchangeScenarioTests)"
+  "9|run|host (ServerExchangeScenarioTests)"
   "10|pending|iOS journeys"
   "11|pending|iOS journeys"
-  "12|run|ios-host (ServerExchangeScenarioTests)"
+  "12|run|host (ServerExchangeScenarioTests)"
   "13|pending|a cross-client journey"
   "14|pending|iOS journeys"
   "15|pending|iOS journeys"
@@ -326,11 +378,11 @@ matrix=(
   "20|pending|iOS journeys"
   "21|pending|iOS journeys"
   "22|pending|iOS journeys"
-  "23|partial|ios-host, ios-journeys (attach journeys); the extension (no media request reaches Pub) is pending"
+  "23|partial|host, journeys (attach journeys); the extension (no media request reaches Pub) is pending"
   "24|pending|a cross-client journey"
   "25|pending|a cross-client journey (R is ready in the hub)"
   "26|pending|iOS journeys"
-  "27|run|ios-host (accounts), web-journeys"
+  "27|run|host (accounts), web release check"
   "28|pending|iOS journeys"
   "29|pending|iOS journeys"
   "30|pending|iOS journeys"
@@ -343,92 +395,171 @@ matrix=(
   "37|pending|iOS journeys"
   "38|pending|iOS journeys"
   "39|pending|a cross-client journey"
-  "40|run|web-journeys (web only)"
+  "40|run|web release check (web only)"
   "41|pending|iOS journeys"
-  "42|partial|ios-host (the exchange's part); a cross-client journey pending"
+  "42|partial|host (the exchange's part); a cross-client journey pending"
   "43|pending|iOS journeys"
   "44|pending|iOS journeys"
   "45|pending|iOS journeys"
   "46|pending|iOS journeys (scenario 46's vectors)"
 )
 
+case $phase in
+  medium|change) export NTP_SEEDS=short TEST_RUNNER_NTP_SEEDS=short;;
+  release) export NTP_SEEDS=release TEST_RUNNER_NTP_SEEDS=release;;
+esac
+describe() {
+  [[ -n $since ]] && print -r -- "Areas: ${areas[*]}; consumers: ${edges[*]}"
+  (( ${#unmapped} )) && print -r -- "Unmapped, selecting everything: ${unmapped[*]}"
+  if (( ${#exact_test} )); then
+    print -r -- "Test: ${exact_test[*]}"
+  elif [[ -n $since ]]; then
+    print -r -- "Host filters: ${host_filters[*]}"
+    print -r -- "Views (layout=$layout, all=$all_views): ${planned_views[*]}"
+    (( ${planned[(Ie)iphone-host]} )) && print -r -- "iPhone host suites: ${ios_boundary_host[*]}"
+    print -r -- "Journeys: ${planned_journeys[*]}"
+  fi
+}
 if (( list )); then
-  for entry in $rows; do print -r -- "${entry%%|*}: $(cut -d'|' -f2 <<< $entry)"; done
+  describe
+  for entry in $rows; do
+    row=${entry%%|*}
+    if [[ $only == *,$row,* ]]; then
+      print -r -- "$row: $(cut -d'|' -f3 <<< $entry)"
+    else
+      print -r -- "$row: skipped ($reason)"
+    fi
+  done
   exit 0
 fi
 
+[[ $run_name == [a-zA-Z0-9_-]* && $run_name != *[^a-zA-Z0-9_.-]* ]] || { print -u2 "acceptance: invalid run name"; exit 2 }
 run=$root/.work/acceptance/$run_name
-mkdir -p $run
+mkdir -p $root/.work/acceptance && mkdir -m 700 "$run" || exit 1
 summary=$run/summary.md
 load() { sysctl -n vm.loadavg | tr -d '{}' | awk '{print $1" "$2" "$3}' }
-binary="" web=""
-if (( with_A )); then
-  binary=$(zsh Tools/ntp-server.sh --with-web 2>$run/candidate-build.log) || { print -u2 "acceptance: the candidate did not build; see $run/candidate-build.log"; exit 1 }
-  web=$(zsh Tools/ntp-server.sh --web-copy 2>>$run/candidate-build.log) || { print -u2 "acceptance: the web copy failed; see $run/candidate-build.log"; exit 1 }
-fi
-go=$(sh Tools/checkouts.sh go)
+hub_dir=$run/hub
+if [[ $only != *,journeys,* ]]; then hub_dir=${NTP_HUB_RUN_DIR:-$hub_dir}; fi
+
 ios=$(git rev-parse HEAD)
 dirty=$([[ -n $(git status --porcelain --untracked-files=no) ]] && print " (with uncommitted changes)")
 grep_pin() { grep -v '^#' TestSupport/Server/$1 | head -1 | tr -d '[:space:]' }
 
 {
-  print "# Run $run_name (${${phase:u}/A/acceptance A})"
+  print "# Run $run_name ($phase)"
   print
   print -r -- "- Started (UTC): $(date -u '+%Y-%m-%d %H:%M:%S'), load average $(load)"
   print -r -- "- iOS: \`$ios\` ($(git rev-parse --abbrev-ref HEAD))$dirty"
   if (( with_A )); then
     print -r -- "- Server: \`$(grep_pin server-version.txt)\`; web: \`$(grep_pin web-version.txt)\`"
-    print -r -- "- Candidate: \`${binary#$root/}\` ($($binary --version 2>/dev/null))"
-    print -r -- "- Seed: NTP_ACCEPTANCE=$seed (rerun with \`Tools/acceptance.sh $phase --seed $seed\`)"
   fi
-  (( ${#cleared} )) && print -r -- "- Cleared for every seed and size: ${cleared[*]}"
+  print -r -- "- Seed: NTP_ACCEPTANCE=$seed (use --seed $seed for a repeat)"
+  describe
+  (( ${#cleared} )) && print -r -- "- Cleared overrides: ${cleared[*]}"
   print
   print "| Row | What | Started (UTC) | Duration | Load (1, 5, 15 min) | Result |"
   print "| --- | --- | --- | --- | --- | --- |"
 } > $summary
 
-failed=0
-for entry in $rows; do
-  name=${entry%%|*} rest=${entry#*|}
-  what=${rest%%|*} command=${rest#*|}
-  if [[ $only != *,$name,* ]]; then
-    print "| $name | $what | | | | not selected (--only) |" >> $summary
-    continue
-  fi
-  if (( failed && !keep_going )); then
-    print "| $name | $what | | | | not run (an earlier row failed) |" >> $summary
-    continue
-  fi
-  [[ $command == *(xcodebuild test|'views "'|'journeys $')* ]] && print "acceptance: $name runs on a Simulator (one at a time; nothing else heavy)"
+# Keep each attempt's log and result bundle. The shared runner's wait is part of wall time.
+run_row() {
+  local entry=$1 workers=1
+  local row=${entry%%|*} rest=${entry#*|}
+  local name=$row limit=${rest%%|*}
+  rest=${rest#*|}
+  local what=${rest%%|*} command=${rest#*|} started before begin code seconds result none=""
+  local -a resources
+  case $row in
+    host|scale-3)
+      workers=$shards
+      resources=(--cpu "$workers")
+      # The row limits assume eight workers. Give smaller allocations the same processor budget.
+      (( shards < 8 )) && limit=$(( limit * 8 / shards ))
+      ;;
+    scale-optimized|scale-long) workers=2; resources=(--cpu "$workers");;
+    scale-*) resources=(--cpu "$workers");;
+    playback|corpus|audio|parser|starvation) resources=(--quiet);;
+    *) resources=(--cpu 3);;
+  esac
   print "acceptance: $name ..."
   started=$(date -u +%H:%M:%S) before=$(load) begin=$SECONDS
   print -r -- "\$ $command" > $run/$name.log
-  ( eval $command ) >> $run/$name.log 2>&1
-  code=$? none=""
+  ( eval "$command" ) </dev/null >> $run/$name.log 2>&1
+  code=$?
   seconds=$(( SECONDS - begin ))
-  # A test row passes only if it ran a test: a filter or class that matches nothing runs none and exits 0.
-  if (( code == 0 )) && [[ $command == *(test-host.sh|xcodebuild test|'views "'|'journeys $')* ]] &&
+  if (( code == 0 )) && [[ $row != (candidate|hub|witness|release|quiet-build) ]] &&
      ! grep -Eq 'Test run with [1-9][0-9]* tests?|Executed [1-9][0-9]* tests?' $run/$name.log; then
     code=3 none=", it ran no test"
   fi
-  result=$([[ $code == 0 ]] && print pass || print "**fail** (exit $code$none, see $name.log)")
-  (( code == 0 )) || failed=1
+  if (( code )); then
+    result="**fail** (exit $code$none, see $name.log)"
+  else
+    result=pass
+  fi
   print "| $name | $what | $started | $(( seconds / 60 ))m $(( seconds % 60 ))s | $before | $result |" >> $summary
   print "acceptance: $name $result"
+  if (( code )); then print -r -- "$row $code" >> $run/failed; fi
+  return $code
+}
+
+failed=0
+: > $run/failed
+skipped() {
+  print -r -- "acceptance: $1 skipped ($2)"
+  print -r -- "| $1 | | | | | $2 |" >> $summary
+}
+for row in $names; do
+  [[ $only == *,$row,* ]] || skipped "$row" "$reason"
 done
-
-# Acceptance A's journeys' hub stops with the fixtures (their run registry is this checkout's).
-if (( with_A )) && [[ $only == *,ios-journeys,* || $only == *,witness,* ]]; then
-  Tools/test-fixtures.sh stop > $run/fixtures-stop.log 2>&1 || failed=1
+run_selected() {
+  local row entry
+  for row in "$@"; do
+    [[ $only == *,$row,* ]] || continue
+    entry=${(M)rows:#$row\|*}
+    run_row "$entry"
+  done
+}
+# The hub launcher tests take the same checkout lock as SwiftPM.
+# Run those rows in sequence while independent builds and views run.
+run_selected release &
+if [[ $only == *,candidate,* ]]; then
+  if run_selected candidate; then
+    export NTP_SERVER_BINARY=$(tail -1 $run/candidate.log)
+    [[ -x $NTP_SERVER_BINARY ]] || failed=1
+  else
+    failed=1
+  fi
 fi
+if (( !failed )); then
+  run_selected hub host scale-3 scale-screens scale-optimized scale-long &
+  run_selected iphone-host iphone-views ipad-views duo-views views
+  wait
+  run_selected journeys
+  run_selected witness
+  if [[ $only == *,(playback|corpus|audio|parser|starvation),* ]]; then
+    if run_row 'quiet-build|900|Build host tests before reserving a quiet machine|bounded Tools/test-host.sh --build-only -j 3'; then
+      run_selected playback corpus audio parser starvation
+    else
+      for row in playback corpus audio parser starvation; do
+        [[ $only == *,$row,* ]] && skipped "$row" "quiet build failed"
+      done
+    fi
+  fi
+else
+  for row in $selected; do
+    [[ $row == (release|candidate) ]] || skipped "$row" "candidate build failed"
+  done
+fi
+wait
+[[ -s $run/failed ]] && failed=1
 
-(( with_A )) && {
+[[ $phase == (A|full) ]] && (( with_A )) && {
   print
   print "## Clock offsets"
   print
   offsets=""
-  [[ -f $run/hub/events.jsonl ]] && offsets=$(python3 TestSupport/Servers/hub/summary.py clock-offsets $run/hub/events.jsonl)
-  print -r -- "${offsets:-- none recorded by the journeys' hub or the server (the hub and ios-host rows start their own servers)}"
+  [[ -f $hub_dir/events.jsonl ]] && offsets=$(python3 TestSupport/Servers/hub/summary.py clock-offsets $hub_dir/events.jsonl)
+  print -r -- "${offsets:-- none recorded by the journeys' hub or the server (the hub and host rows start their own servers)}"
   print
   print "## PROTOCOL §16 scenarios in this phase"
   print
@@ -440,11 +571,13 @@ fi
 } >> $summary
 {
   print
-  print "Finished (UTC) $(date -u '+%Y-%m-%d %H:%M:%S'), load average $(load). Result: $([[ $failed == 0 ]] && print 'every row run passed' || print 'FAILED')."
+  result=passed
+  (( failed )) && result=FAILED
+  print "Finished (UTC) $(date -u '+%Y-%m-%d %H:%M:%S'), load average $(load). Result: $result."
 } >> $summary
 
 if (( failed == 0 && !keep )); then
-  rm -rf $run/server-src $run/hub/server/data $run/hub/witness/*/data(N)
+  rm -rf $run/hub*/server/data(N) $run/hub/witness/*/data(N) $run/witness/data
 fi
 print "acceptance: summary in $summary"
 exit $failed

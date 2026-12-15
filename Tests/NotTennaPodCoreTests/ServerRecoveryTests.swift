@@ -22,11 +22,14 @@ import Testing
         await phone.exchange(sourceLocation: sourceLocation)
     }
 
-    /// A phone whose token the restored server does not hold (one issued after the backup: a device signed in later, a
-    /// successor an earlier recovery took) asks to sign in again at its first exchange; the next one recovers.
+    /// A phone whose token is newer than the restored backup (a device signed in later, a successor an earlier recovery
+    /// took) presents it, and signs in again only when the server refuses it (PROTOCOL §17.15: the server keeps a login
+    /// unless a removal of access could have been rolled back); then it recovers.
     static func recoverSigningIn(_ phone: DevicePhone, sourceLocation: SourceLocation = #_sourceLocation) async throws -> ServerExchangeReport {
         let first = await phone.engine.exchange()
-        #expect(first.pause == .signIn, "\(phone.name): \(String(describing: first.pause)) \(first.error ?? "")", sourceLocation: sourceLocation)
+        #expect(first.error == nil && (first.pause == nil || first.pause == .signIn),
+                "\(phone.name): \(String(describing: first.pause)) \(first.error ?? "")", sourceLocation: sourceLocation)
+        guard first.pause == .signIn else { return first }
         try await phone.signInAgain()
         return await phone.exchange(sourceLocation: sourceLocation)
     }

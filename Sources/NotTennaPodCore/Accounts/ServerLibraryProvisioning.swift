@@ -40,6 +40,11 @@ public protocol ServerLibraryProvisioning: Sendable {
     func signInInstallations(of location: LibraryLocation) throws -> [ServerSignInInstallation]
     /// Changes that have not reached the server: unreceipted outbox entries and drafts.
     func unsentChanges(of location: LibraryLocation) throws -> Int
+    /// The server log the library belongs to (PROTOCOL §6.3, §17.16): its cursor's `log_id`; nil before its first snapshot.
+    func logID(of location: LibraryLocation) throws -> String?
+    /// The library, not open, continues on `installID`, which another library of the account holds (PROTOCOL §17.16, undo by
+    /// restore): it recovers on it before it sends anything, so a successor of that installation carries its outbox.
+    func handOver(_ location: LibraryLocation, installID: String) async throws
     /// Removes the library's feed credentials from the Keychain (`FeedAuthentication.discardAllCredentials` on that
     /// library), before its folder is deleted. The library is not open.
     func discardFeedCredentials(of location: LibraryLocation) async throws
@@ -83,16 +88,26 @@ public struct StoreServerLibraryProvisioning: ServerLibraryProvisioning {
     }
 
     public func unsentChanges(of location: LibraryLocation) throws -> Int {
+        // `ServerUnsent`, over the tables this library's file has.
+        try read(location) { connection in try ServerUnsent.count(connection) { try hasTable($0, connection) } ?? 0 } ?? 0
+    }
+
+    public func logID(of location: LibraryLocation) throws -> String? {
         try read(location) { connection in
-            var count: Int64 = 0
-            if try hasTable("ntp_outbox", connection) { count += try connection.scalar("SELECT count(*) FROM ntp_outbox WHERE receipt IS NULL") }
-            if try hasTable("ntp_drafts", connection) { count += try connection.scalar("SELECT count(*) FROM ntp_drafts") }
-            // Facts parked behind changes another device may restore (PROTOCOL §6.11) are not sent yet either.
-            if try hasTable("ntp_retained", connection) {
-                count += try connection.scalar("SELECT count(*) FROM ntp_retained WHERE CAST(lineage AS TEXT) LIKE '%\"parked\"%'")
-            }
-            return Int(count)
-        } ?? 0
+            guard try hasTable("ntp_library", connection) else { return nil }
+            return try connection.rows("SELECT log_id FROM ntp_library WHERE id = 1").first?.first?.text
+        }
+    }
+
+    public func handOver(_ location: LibraryLocation, installID: String) async throws {
+        let store = try FeedLibraryStore(url: location.database)
+        do {
+            try await store.handOverServerInstallation(installID)
+            try await store.close()
+        } catch {
+            try? await store.close()
+            throw error
+        }
     }
 
     public func discardFeedCredentials(of location: LibraryLocation) async throws {

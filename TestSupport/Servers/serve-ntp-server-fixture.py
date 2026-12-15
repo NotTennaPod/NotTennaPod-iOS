@@ -16,6 +16,7 @@ never printed.
 
 from __future__ import annotations
 
+from fixture_ports import PORTS
 import argparse
 import signal
 import sys
@@ -31,10 +32,10 @@ from hub.control import Hub  # noqa: E402
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=18831, help="the control API")
-    parser.add_argument("--server-port", type=int, default=18830, help="the server's public port: the fault proxy")
+    parser.add_argument("--port", type=int, default=PORTS["ntp-server"], help="the control API")
+    parser.add_argument("--server-port", type=int, default=PORTS["server"], help="the server's public port: the fault proxy")
     parser.add_argument("--private-port", type=int, default=0, help="the server itself (default: a free port)")
-    parser.add_argument("--publisher-port", type=int, default=18834)
+    parser.add_argument("--publisher-port", type=int, default=PORTS["publisher"])
     parser.add_argument("--run-dir", type=Path, default=ROOT / ".work" / "test-fixtures" / "hub")
     parser.add_argument("--keep", action="store_true", help="keep the run's folder, the server's data included")
     arguments = parser.parse_args()

@@ -59,34 +59,28 @@ struct LibraryDownloadTests {
         }
     }
 
-    @Test func cancellationPreservesExistingQueueUnlessDeletionPreferenceApplies() async throws {
-        for prequeued in [false, true] {
-            for fileExists in [false, true] {
-                for deleteRemoves in [false, true] {
-                    try await withStore { store, url in
-                        if prequeued { _ = try await store.enqueue([1]) }
-                        let job = try #require(try await store.requestDownload(episodeID: 1, directory: url.deletingLastPathComponent(), now: now))
-                        if fileExists {
-                            let attempt = try #require(try await store.beginDownloadAttempt(id: job.id, now: now))
-                            try Data("partial".utf8).write(to: job.destination)
-                            #expect(try await store.attachDownloadFile(id: job.id, attempt: attempt.attempts))
-                        }
-                        #expect(try await store.cancelDownload(id: job.id, deleteRemovesFromQueue: deleteRemoves, now: now))
-                        let retained = prequeued && !(fileExists && deleteRemoves)
-                        #expect(try await store.queue().map(\.id) == (retained ? [Int64(1)] : []))
-                        #expect(try await store.episode(id: 1)?.userState.autoDownloadEnabled == false)
-                        #expect(try await store.episode(id: 1)?.userState.localFileURL == nil)
-                        #expect(try await store.downloadJobs().isEmpty)
-                        #expect(try await store.downloadJobs(activeOnly: false).first?.state == .cancelled)
-                        let cleanup = try await store.pendingEffects().filter {
-                            if case .deleteDownloadFile = $0.effect.kind { true } else { false }
-                        }
-                        #expect(cleanup.count == (fileExists ? 1 : 0))
-                        #expect(FileManager.default.fileExists(atPath: job.destination.path) == fileExists)
-                        #expect(try await store.cancelDownload(id: job.id, now: now) == false)
-                    }
-                }
+    @Test(arguments: [false, true], [false, true])
+    func cancellationKeepsTheQueueAndSchedulesPartialFileCleanup(prequeued: Bool, fileExists: Bool) async throws {
+        try await withStore { store, url in
+            if prequeued { _ = try await store.enqueue([1]) }
+            let job = try #require(try await store.requestDownload(episodeID: 1, directory: url.deletingLastPathComponent(), now: now))
+            if fileExists {
+                let attempt = try #require(try await store.beginDownloadAttempt(id: job.id, now: now))
+                try Data("partial".utf8).write(to: job.destination)
+                #expect(try await store.attachDownloadFile(id: job.id, attempt: attempt.attempts))
             }
+            #expect(try await store.cancelDownload(id: job.id, now: now))
+            #expect(try await store.queue().map(\.id) == [1])
+            #expect(try await store.episode(id: 1)?.userState.autoDownloadEnabled == false)
+            #expect(try await store.episode(id: 1)?.userState.localFileURL == nil)
+            #expect(try await store.downloadJobs().isEmpty)
+            #expect(try await store.downloadJobs(activeOnly: false).first?.state == .cancelled)
+            let cleanup = try await store.pendingEffects().filter {
+                if case .deleteDownloadFile = $0.effect.kind { true } else { false }
+            }
+            #expect(cleanup.count == (fileExists ? 1 : 0))
+            #expect(FileManager.default.fileExists(atPath: job.destination.path) == fileExists)
+            #expect(try await store.cancelDownload(id: job.id, now: now) == false)
         }
     }
 

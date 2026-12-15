@@ -21,16 +21,22 @@ public enum AndroidDatabaseBackup {
         /// A server library promises that no unit was played later than its episode: the writer checks
         /// it and refuses a file that breaks it. A standalone library makes no such promise and is never refused.
         public var checksUnitLastPlayed: Bool
+        /// A server library's export facts (PROTOCOL §11.7): its episodes' dates, media and durations as the mapping
+        /// writes them from its records, item IDs that keep the episodes' order whatever units they have, and the
+        /// export table. Nil for a standalone library.
+        public var server: ServerLibraryExportFacts?
         public struct QueueEntry: Sendable, Equatable {
             public var episodeID: Int64, feedID: Int64
             public init(episodeID: Int64, feedID: Int64) { self.episodeID = episodeID; self.feedID = feedID }
         }
         public init(feeds: [LibraryFeed], queue: [QueueEntry], downloadLog: [DownloadLogEntry] = [],
                     credentials: [Int64: FeedCredentials] = [:], speeds: PlaybackSpeedPreferences = .init(),
-                    statisticsUnits: [Int64: [LibraryStatisticsUnit]] = [:], checksUnitLastPlayed: Bool = false) {
+                    statisticsUnits: [Int64: [LibraryStatisticsUnit]] = [:], checksUnitLastPlayed: Bool = false,
+                    server: ServerLibraryExportFacts? = nil) {
             self.feeds = feeds; self.queue = queue; self.downloadLog = downloadLog
             self.credentials = credentials; self.speeds = speeds
             self.statisticsUnits = statisticsUnits; self.checksUnitLastPlayed = checksUnitLastPlayed
+            self.server = server
         }
     }
 
@@ -54,27 +60,35 @@ public enum AndroidDatabaseBackup {
         }
     }
 
-    /// The item IDs of the file (PROTOCOL §11.5): unit rows take item and media IDs above every local episode ID,
-    /// and an episode with units has its own item row above its units', so it stays the state row on reimport (the
-    /// server's import takes the most recently played row, on a tie the higher item ID). Its media row keeps the local episode ID,
-    /// which the download log names. Every reference to the episode's item uses `item[episode]`.
+    /// The item IDs of the file (PROTOCOL §11.5). A standalone library's episodes keep their local IDs; unit rows take
+    /// item and media IDs above every local episode ID, and an episode with units has its own item row above its units',
+    /// so it stays the state row on reimport (the server's import takes the most recently played row, on a tie the higher
+    /// item ID); its media row keeps the local episode ID, which the download log names. A server library's file is
+    /// numbered as the server's export numbers it (PROTOCOL §11.7), in local-ID order: each episode takes the next block of
+    /// IDs, first one per unit in unit order, then its own row, and every media row has its item's ID; so the episodes'
+    /// rows keep the order the phone's lists break ties by, whatever units they have. Every reference to the episode's
+    /// item uses `item[episode]`, and to its media row `media[episode]`.
     struct ItemIDs {
         var item: [Int64: Int64] = [:]
+        var media: [Int64: Int64] = [:]
         /// Per episode, its units with their item (and media) IDs, in unit order.
         var units: [Int64: [(id: Int64, unit: LibraryStatisticsUnit)]] = [:]
 
-        init(feeds: [LibraryFeed], units: [Int64: [LibraryStatisticsUnit]]) {
-            var next = feeds.flatMap(\.episodes).map(\.id).max().map { $0 + 1 } ?? 1
-            for feed in feeds {
-                for episode in feed.episodes {
-                    guard let list = units[episode.id], !list.isEmpty else { item[episode.id] = episode.id; continue }
-                    self.units[episode.id] = list.sorted { $0.unitID < $1.unitID }.map { unit in
-                        defer { next += 1 }
-                        return (next, unit)
-                    }
-                    item[episode.id] = next
-                    next += 1
+        init(feeds: [LibraryFeed], units: [Int64: [LibraryStatisticsUnit]], blocks: Bool = false) {
+            var next = blocks ? 1 : (feeds.flatMap(\.episodes).map(\.id).max().map { $0 + 1 } ?? 1)
+            let episodes = blocks ? feeds.flatMap(\.episodes).map(\.id).sorted() : feeds.flatMap(\.episodes).map(\.id)
+            for episode in episodes {
+                guard let list = units[episode], !list.isEmpty else {
+                    if blocks { item[episode] = next; media[episode] = next; next += 1 } else { item[episode] = episode; media[episode] = episode }
+                    continue
                 }
+                self.units[episode] = list.sorted { $0.unitID < $1.unitID }.map { unit in
+                    defer { next += 1 }
+                    return (next, unit)
+                }
+                item[episode] = next
+                media[episode] = blocks ? next : episode
+                next += 1
             }
         }
     }
@@ -126,23 +140,74 @@ public enum AndroidDatabaseBackup {
         }
     }
 
+    /// The export table (PROTOCOL §11.7, "The export table", format version 1): what a server re-import needs beyond
+    /// Android's rows. Android 3.12.1 keeps a table it does not know and never reads it.
+    static let exportTableSchema = "CREATE TABLE ntp_export (id INTEGER PRIMARY KEY,role TEXT NOT NULL,version INTEGER,episode INTEGER,feed INTEGER,feed_url TEXT,pub_date INTEGER,media_id INTEGER,download_url TEXT,filesize INTEGER,mime_type TEXT,duration INTEGER,e0 INTEGER,k TEXT,v TEXT,guid TEXT,enclosure_url TEXT,title TEXT,publication_time INTEGER,never_dated INTEGER,media INTEGER,media_duration INTEGER,measured_duration INTEGER)"
+    static let exportTableVersion: Int64 = 1
+
+    /// Whether the file carries the export table: a server library's whose every episode and feed the server knows. A
+    /// row it could not describe (a local folder's episode, one this phone added that the server has not answered yet)
+    /// would make every import ignore the table, so then the file has none and an import reads it as Android's.
+    static func writesExportTable(_ source: Source) -> Bool {
+        guard let server = source.server else { return false }
+        return source.feeds.allSatisfy { feed in
+            server.podcasts[feed.id] != nil && feed.episodes.allSatisfy { server.episodes[$0.id] != nil }
+        }
+    }
+
+    /// An episode's `FeedMedia` row (R-media): written when the episode has media or retained listening state (a position,
+    /// played time, last played, history, a measured duration, statistics units). Without media it has no address
+    /// unless the server registered the episode with one, no MIME type and size 0.
+    struct MediaRow {
+        var url: String?
+        var size: Int64
+        var mimeType: String?
+        var duration: Int64
+    }
+
+    static func mediaRow(_ episode: LibraryEpisode, facts: ServerLibraryExportFacts.Episode?, hasUnits: Bool) -> MediaRow? {
+        let state = episode.userState
+        let listened = state.positionMilliseconds > 0 || state.playedDurationMilliseconds > 0 || state.lastPlayedTimeMilliseconds > 0
+            || state.lastPlayedHistoryMilliseconds != nil || hasUnits
+        // A server episode's media as its metadata record holds it; before that record arrives, the phone's own, and only
+        // without either the registered enclosure.
+        if let facts, facts.hasMetadata || episode.details.media == nil {
+            guard facts.media != nil || listened || facts.measuredDuration != nil else { return nil }
+            let enclosure = facts.enclosureURL.flatMap { $0.isEmpty ? nil : $0 }
+            return MediaRow(url: facts.media?.url ?? enclosure, size: facts.media?.size ?? 0, mimeType: facts.media?.mimeType,
+                            duration: clampedInt32(facts.effectiveDuration))
+        }
+        if let media = episode.details.media {
+            let duration = facts?.measuredDuration ?? Int64(media.durationMilliseconds)
+            return MediaRow(url: media.url, size: media.size, mimeType: media.mimeType, duration: clampedInt32(duration))
+        }
+        return listened ? MediaRow(url: nil, size: 0, mimeType: nil, duration: 0) : nil
+    }
+
     private static func insertRows(_ source: Source, into db: BackupSQLite) throws {
-        let ids = ItemIDs(feeds: source.feeds, units: source.statisticsUnits)
+        let server = source.server
+        let ids = ItemIDs(feeds: source.feeds, units: source.statisticsUnits, blocks: server != nil)
         func itemID(_ episode: Int64) -> Int64 { ids.item[episode] ?? episode }
+        let table = writesExportTable(source)
+        if table {
+            try db.execute(exportTableSchema)
+            try db.execute("INSERT INTO ntp_export (id,role,version) VALUES (0,'format',?)", [.integer(exportTableVersion)])
+        }
         for feed in source.feeds {
             let credentials = source.credentials[feed.id]
             let speed = source.speeds.feeds[feed.id].map { Double($0) } ?? -1.0
             let silence = (source.speeds.silence.feeds[feed.id] ?? .global).rawValue
             let tags = feed.tags.isEmpty ? "#root" : feed.tags.joined(separator: "\u{1E}")
             let metadata = feed.metadata
+            let values = ServerLibraryExportFacts.feedValues(feed, server)
             var row: [BackupSQLite.Value] = [.integer(feed.id), .text(metadata.title), .text(feed.customTitle), .null, .text(feed.source)]
             row += [.integer(feed.lastRefreshAttempt.map(milliseconds) ?? 0), .text(metadata.link), .text(metadata.description)]
-            row += [.text(paymentLinks(metadata.funding)), .text(feed.validator), .text(metadata.language), .text(metadata.author)]
-            row += [.text(metadata.imageURL), .text(feed.sourceFeedType), .text(metadata.identifier)]
+            row += [.text(values.paymentLinks), .text(feed.validator), .text(metadata.language), .text(metadata.author)]
+            row += [.text(metadata.imageURL), .text(values.type), .text(metadata.identifier)]
             row += [.integer(Int64(feed.autoDownload.rawValue)), .text(credentials?.username), .text(credentials?.password)]
             row += [.text(feed.automaticDownloadFilter.include), .text(feed.automaticDownloadFilter.exclude)]
             row += [.integer(Int64(feed.automaticDownloadFilter.minimumDurationSeconds)), .integer(feed.keepUpdated ? 1 : 0)]
-            row += [.integer(metadata.isPaged ? 1 : 0), .text(metadata.nextPageURL)]
+            row += [.integer(values.paged ? 1 : 0), .text(values.nextPageURL)]
             row += [.text((feed.episodeFilterValues ?? []).joined(separator: ",")), .text(feed.episodeSortOrderCode.map { String($0) })]
             row += [.integer(feed.lastUpdateFailed ? 1 : 0), .integer(Int64(feed.autoDelete.rawValue)), .real(speed)]
             row += [.integer(Int64(silence)), .integer(Int64(feed.volumeAdaptation.rawValue)), .text(tags)]
@@ -152,38 +217,64 @@ public enum AndroidDatabaseBackup {
             try db.execute("INSERT INTO Feeds (id,title,custom_title,file_url,download_url,downloaded,link,description,payment_link,last_update,language,author,image_url,type,feed_identifier,auto_download,username,password,include_filter,exclude_filter,minimal_duration_filter,keep_updated,is_paged,next_page_link,hide,sort_order,last_update_failed,auto_delete_action,feed_playback_speed,feed_skip_silence,feed_volume_adaption,tags,feed_skip_intro,feed_skip_ending,episode_notification,state,new_episodes_action) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
             for episode in feed.episodes {
                 let details = episode.details, state = episode.userState
-                // The episode's statistics units first, as the rows they were: in this feed, with the
-                // episode's title, publication date, link and GUID, their own played flag (never new), duration,
-                // position, played time, last played and history; not downloaded, in no queue or favorites, no chapters.
-                for (unitID, unit) in ids.units[episode.id] ?? [] {
+                let facts = server?.episodes[episode.id]
+                let units = ids.units[episode.id] ?? []
+                let date = facts.map { $0.exportedDate(shown: details.publicationDate.map(milliseconds)) }
+                    ?? details.publicationDate.map(milliseconds) ?? 0
+                // A server episode's GUID as recorded; its transcript as its metadata record holds it (only with its
+                // address), and before that record arrives the phone's.
+                let guid = facts.map { $0.guid.flatMap { $0.isEmpty ? nil : $0 } } ?? details.identifier
+                var transcript: (type: String?, url: String?) = (details.transcript.map { $0.format.rawValue }, details.transcript?.url)
+                if let facts, facts.hasMetadata {
+                    if let url = facts.transcriptURL, !url.isEmpty { transcript = (facts.transcriptType, url) } else { transcript = (nil, nil) }
+                }
+                let media = mediaRow(episode, facts: facts, hasUnits: !units.isEmpty)
+                // The episode's statistics units first, as the rows they were: in this feed, with the episode's title,
+                // publication date, link and GUID (a server library's also with its show notes, links, picture, transcript
+                // and media, so whichever of its rows an import reads first gives the episode's), their own played flag
+                // (never new), duration, position, played time, last played and history; not downloaded, in no queue or
+                // favorites, no chapters.
+                for (unitID, unit) in units {
                     if source.checksUnitLastPlayed, unit.lastPlayedMilliseconds > state.lastPlayedTimeMilliseconds {
                         throw Failure.unitAfterEpisode(episodeID: episode.id)
                     }
+                    let full = server != nil
                     try db.execute("INSERT INTO FeedItems (id,title,pubDate,read,link,description,payment_link,media,feed,has_simple_chapters,item_identifier,image_url,auto_download,podcastindex_chapter_url,podcastindex_transcript_type,podcastindex_transcript_url,social_interact_url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-                        .integer(unitID), .text(details.title), .integer(details.publicationDate.map(milliseconds) ?? 0),
-                        .integer(unit.played ? 1 : 0), .text(details.link), .null, .null, .null, .integer(feed.id), .integer(0),
-                        .text(details.identifier), .null, .integer(0), .null, .null, .null, .null,
+                        .integer(unitID), .text(details.title), .integer(date),
+                        .integer(unit.played ? 1 : 0), .text(details.link), .text(full ? details.description : nil),
+                        .text(full ? details.paymentLink : nil), .null, .integer(feed.id), .integer(0),
+                        .text(guid), .text(full ? details.imageURL : nil), .integer(0), .text(full ? details.chapterURL : nil),
+                        .text(full ? transcript.type : nil), .text(full ? transcript.url : nil), .text(full ? details.socialInteractionURL : nil),
                     ])
+                    let unitURL = full ? media?.url : details.media?.url
                     try db.execute("INSERT INTO FeedMedia (id,duration,file_url,download_url,downloaded,position,filesize,mime_type,playback_completion_date,feeditem,played_duration,has_embedded_picture,last_played_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-                        .integer(unitID), .integer(clampedInt32(unit.durationMilliseconds)), .null, .text(details.media?.url), .integer(0),
-                        .integer(clampedInt32(unit.positionMilliseconds)), .integer(0), .text(details.media?.mimeType),
+                        .integer(unitID), .integer(clampedInt32(unit.durationMilliseconds)), .null, .text(unitURL), .integer(0),
+                        .integer(clampedInt32(unit.positionMilliseconds)), .integer(full ? media?.size ?? 0 : 0),
+                        .text(full ? media?.mimeType : details.media?.mimeType),
                         .integer(unit.historyMilliseconds ?? 0), .integer(unitID), .integer(clampedInt32(unit.playedMilliseconds)),
                         .integer(0), .integer(unit.lastPlayedMilliseconds),
                     ])
+                    if table {
+                        try db.execute("INSERT INTO ntp_export (id,role,episode,feed,feed_url,pub_date,media_id,download_url,filesize,mime_type,duration) VALUES (?,'unit',?,?,?,?,?,?,?,?,?)", [
+                            .integer(unitID), .integer(itemID(episode.id)), .integer(feed.id), .text(feed.source), .integer(date),
+                            .integer(unitID), .text(media?.url), .integer(media?.size ?? 0), .text(media?.mimeType),
+                            .integer(clampedInt32(unit.durationMilliseconds)),
+                        ])
+                    }
                 }
                 let item: [BackupSQLite.Value] = [
-                    .integer(itemID(episode.id)), .text(details.title), .integer(details.publicationDate.map(milliseconds) ?? 0),
+                    .integer(itemID(episode.id)), .text(details.title), .integer(date),
                     .integer(Int64(state.playState.rawValue)), .text(details.link), .text(details.description),
                     .text(details.paymentLink), .null, .integer(feed.id), .integer(details.chapters != nil ? 1 : 0),
-                    .text(details.identifier), .text(details.imageURL), .integer(state.autoDownloadEnabled ? 1 : 0),
-                    .text(details.chapterURL), .text(details.transcript.map { $0.format.rawValue }),
-                    .text(details.transcript?.url), .text(details.socialInteractionURL),
+                    .text(guid), .text(details.imageURL), .integer(state.autoDownloadEnabled ? 1 : 0),
+                    .text(details.chapterURL), .text(transcript.type), .text(transcript.url), .text(details.socialInteractionURL),
                 ]
                 try db.execute("INSERT INTO FeedItems (id,title,pubDate,read,link,description,payment_link,media,feed,has_simple_chapters,item_identifier,image_url,auto_download,podcastindex_chapter_url,podcastindex_transcript_type,podcastindex_transcript_url,social_interact_url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", item)
-                if let media = details.media {
+                let mediaID = ids.media[episode.id] ?? episode.id
+                if let media {
                     // iOS files never exist on Android; export the repaired "not downloaded" state.
                     let row: [BackupSQLite.Value] = [
-                        .integer(episode.id), .integer(Int64(media.durationMilliseconds)), .null, .text(media.url), .integer(0),
+                        .integer(mediaID), .integer(media.duration), .null, .text(media.url), .integer(0),
                         .integer(Int64(state.positionMilliseconds)), .integer(media.size), .text(media.mimeType),
                         .integer(state.lastPlayedHistoryMilliseconds ?? 0), .integer(itemID(episode.id)),
                         .integer(clampedInt32(state.playedDurationMilliseconds)), .integer(0),
@@ -191,12 +282,25 @@ public enum AndroidDatabaseBackup {
                     ]
                     try db.execute("INSERT INTO FeedMedia (id,duration,file_url,download_url,downloaded,position,filesize,mime_type,playback_completion_date,feeditem,played_duration,has_embedded_picture,last_played_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
                 }
+                if table, let facts {
+                    try db.execute("INSERT INTO ntp_export (id,role,feed,feed_url,pub_date,media_id,download_url,filesize,mime_type,duration,e0,k,v,guid,enclosure_url,title,publication_time,never_dated,media,media_duration,measured_duration) VALUES (?,'episode',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+                        .integer(itemID(episode.id)), .integer(feed.id), .text(feed.source), .integer(date),
+                        media == nil ? .null : .integer(mediaID), .text(media?.url), media.map { .integer($0.size) } ?? .null,
+                        .text(media?.mimeType), media.map { .integer($0.duration) } ?? .null,
+                        .integer(facts.episodeID.hasPrefix("e0:") ? 1 : 0), .text(facts.kind), .text(facts.value), .text(facts.guid),
+                        .text(facts.enclosureURL), .text(facts.title), facts.publicationTime.map { .integer($0) } ?? .null,
+                        .integer(facts.neverDated ? 1 : 0), .integer(facts.media != nil ? 1 : 0),
+                        facts.media?.duration.map { .integer($0) } ?? .null, facts.measuredDuration.map { .integer($0) } ?? .null,
+                    ])
+                }
                 for chapter in details.chapters ?? [] {
                     try db.execute("INSERT INTO SimpleChapters (title,start,feeditem,link,image_url) VALUES (?,?,?,?,?)",
                                    [.text(chapter.title), .integer(chapter.startMilliseconds), .integer(itemID(episode.id)),
                                     .text(chapter.link), .text(chapter.imageURL)])
                 }
             }
+            // By item ID within the feed; a server library's item IDs keep the local IDs' order, a standalone library's
+            // episodes are written by local ID as they always were.
             for episode in feed.episodes.sorted(by: { $0.id < $1.id }) where episode.userState.isFavorite {
                 try db.execute("INSERT INTO Favorites (feeditem,feed) VALUES (?,?)", [.integer(itemID(episode.id)), .integer(feed.id)])
             }
@@ -207,7 +311,7 @@ public enum AndroidDatabaseBackup {
         }
         // Source reads newest first by completion date; insert oldest first so ids ascend with time.
         for entry in source.downloadLog.reversed() {
-            var (feedfile, type): (Int64, Int64) = entry.episodeID.map { ($0, 2) } ?? (entry.feedID, 0)
+            var (feedfile, type): (Int64, Int64) = entry.episodeID.map { (ids.media[$0] ?? $0, 2) } ?? (entry.feedID, 0)
             var completion: BackupSQLite.Value = .integer(milliseconds(entry.date))
             if case .imported(let log) = entry.result {
                 (feedfile, type) = (log.feedfile, Int64(log.type))
@@ -223,9 +327,10 @@ public enum AndroidDatabaseBackup {
     static func milliseconds(_ date: Date) -> Int64 { Int64((date.timeIntervalSince1970 * 1000).rounded()) }
     static func clampedInt32(_ value: Int64) -> Int64 { min(max(value, Int64(Int32.min)), Int64(Int32.max)) }
 
-    /// `FeedFunding.getPaymentLinksAsString`: url U+001F content, joined by U+001E; NULL when absent.
-    static func paymentLinks(_ funding: [FeedFunding]) -> String? {
-        funding.isEmpty ? nil : funding.map { ($0.url ?? "null") + "\u{1F}" + $0.content }.joined(separator: "\u{1E}")
+    /// `FeedFunding.getPaymentLinksAsString`: url U+001F content, joined by U+001E, an absent member as the text `null`;
+    /// NULL when there is none.
+    static func paymentLinks(_ funding: [(url: String?, content: String?)]) -> String? {
+        funding.isEmpty ? nil : funding.map { ($0.url ?? "null") + "\u{1F}" + ($0.content ?? "null") }.joined(separator: "\u{1E}")
     }
 
     private static func detail(_ result: DownloadLogEntry.Result) -> String? {

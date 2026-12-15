@@ -69,7 +69,7 @@ struct SharedDownloadCancellationViewTests {
             }
             #expect(controller.presentedViewController == nil)
             #expect(try await store.downloadJob(id: job.id)?.state == .cancelled)
-            #expect(try await store.queue().map(\.id) == [1])
+            #expect(try await store.queue().map(\.id) == [2, 1])
             #expect(try await store.episode(id: 1)?.userState.autoDownloadEnabled == true)
             #expect(try await store.episode(id: 2)?.userState.autoDownloadEnabled == false)
             if details {

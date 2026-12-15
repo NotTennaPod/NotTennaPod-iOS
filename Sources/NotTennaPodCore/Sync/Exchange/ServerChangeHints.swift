@@ -19,7 +19,8 @@ public protocol ServerChangeHintSource: Sendable {
 
 /// `GET /v1/events` (PROTOCOL §12) with the installation's device token: server-sent events, a `changed` event
 /// with the head at once and after every commit, heartbeats every 25 s, `closed` when the token stops being valid.
-/// Proxy settings apply as for every synchronization request.
+/// Proxy settings apply as for every synchronization request; its `NotTennaPod-Protocol` is the version the exchange's
+/// transport negotiated (`protocolVersion`), as every sync request's.
 public struct ServerEventStream: ServerChangeHintSource {
     let url: URL
     let proxy: PodcastProxy?
@@ -30,16 +31,20 @@ public struct ServerEventStream: ServerChangeHintSource {
 
     /// Whether the stream may use an expensive (mobile) network (the "Synchronization" mobile-data preference).
     let allowsMobile: @Sendable () async -> Bool
+    /// The protocol version both sides speak (`ServerExchangeTransport.protocolVersion`).
+    let protocolVersion: @Sendable () async throws -> Int
 
     public init(base: URL, proxy: PodcastProxy? = nil, userAgent: String = HTTPUserAgent.unversioned, idleTimeout: TimeInterval = 75,
-                allowsMobile: @escaping @Sendable () async -> Bool = { true }, token: @escaping @Sendable () async throws -> String?) {
+                allowsMobile: @escaping @Sendable () async -> Bool = { true }, protocolVersion: @escaping @Sendable () async throws -> Int,
+                token: @escaping @Sendable () async throws -> String?) {
         url = base.appendingPathComponent("v1/events")
         self.proxy = proxy; self.userAgent = userAgent; self.idleTimeout = idleTimeout; self.token = token
-        self.allowsMobile = allowsMobile
+        self.allowsMobile = allowsMobile; self.protocolVersion = protocolVersion
     }
 
     public func hints() -> AsyncThrowingStream<ServerHead, any Error> {
         let url = url, proxy = proxy, userAgent = userAgent, token = token, idle = idleTimeout, allowsMobile = allowsMobile
+        let protocolVersion = protocolVersion
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -57,7 +62,7 @@ public struct ServerEventStream: ServerChangeHintSource {
                     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: idle)
                     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-                    request.setValue("1", forHTTPHeaderField: "NotTennaPod-Protocol")
+                    request.setValue(String(try await protocolVersion()), forHTTPHeaderField: "NotTennaPod-Protocol")
                     request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
                     request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
                     let (bytes, response) = try await session.bytes(for: request)

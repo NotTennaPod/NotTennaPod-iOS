@@ -12,7 +12,7 @@ extension ServerSyncEngine {
     func recoveryProgress() async -> ServerRecoveryProgress? {
         guard let recovery = try? await store.serverRecovery() else { return nil }
         if !recovery.finished { return recovery.waiting ? .waiting : .running }
-        return recovery.complete == false ? .incomplete : nil
+        return recovery.complete == false && !recovery.reported ? .incomplete : nil
     }
 
     /// The requests a recovery needs next (PROTOCOL §6.11): before it caught up, the successor installation, its own requests, the
@@ -62,6 +62,8 @@ extension ServerSyncEngine {
             return true
         }
         report.recovery = recovery.waiting ? .waiting : .running
+        // A base switch an interruption left unfinished after its publication finishes first (its seals, keys and stamp).
+        try await finishStateActivation(in: recoverySpool)
         // A quarantine an interruption left part-way finishes first, before anything is sent: the rest of its closure
         // (with what the person recorded meanwhile), its frontier and writer repairs, then its overlays.
         try await resumeQuarantine(recovery)
@@ -91,18 +93,28 @@ extension ServerSyncEngine {
         try crash("recovery.opened")
         guard let epoch = recovery.epoch else { return false }
         try archive.clearRecoveryProgress(except: recovery.recoveryID)
-        // Steps 5 and 6: inventory, then upload what the server needs.
-        let from = recovery.from.flatMap { try? SyncCursor(encoded: $0) }
-        let scope = recovery.prefix == true && recovery.cause == .lineageMismatch ? from.map { ($0.epoch, $0.seq) } : nil
-        let items = try await recoveryItems(after: scope)
+        // Steps 5 and 6: inventory, then upload what the server needs; in protocol 2 then the seals and superseded receipts
+        // this library holds, the last request carrying `final: true`.
+        let items = try await recoveryItems(after: Self.recoveryScope(recovery))
         try await inventory(items, recovery: recovery, epoch: epoch, bounds: state.bounds)
         try crash("recovery.inventoried")
         var outcome = try await upload(items, recovery: recovery, epoch: epoch, bounds: state.bounds)
         try crash("recovery.uploaded")
+        if speaksProtocol2, !recovery.finalSent {
+            try await uploadEvidence(items, recovery: recovery, bounds: state.bounds)
+            recovery.finalSent = true
+            let noted = recovery
+            try await store.updateServerRecovery { $0 = noted }
+            try crash("recovery.final")
+        }
         // Step 7: a full recovery switches its base to the server's library as it is after the uploads (PROTOCOL §1.3, §6:
         // the union is staged before the switch). The backup's snapshot on its own lacks what the uploads restored, and
         // switching to it would remove those podcasts and episodes from the live library and add them back new, with
-        // their downloads lost. Then it catches up through every later commit.
+        // their downloads lost. Then it catches up through every later commit. In protocol 2 (PROTOCOL §17.14) the server's
+        // library comes as a `state` snapshot once its derivation published (until then the server answers busy and this
+        // library keeps showing its own changes): from a fork, a delta of what changed after it and of the keys this
+        // library's copy changed, which the same switch stages over the live base; otherwise in full.
+        let fork = recovery.fork.flatMap { try? SyncCursor(encoded: $0) }
         if case .full = opened, let live = state.cursor {
             // What waits for another device keeps showing through the switch: its records are
             // held as this library has them (unchanged holds are not written again: a kept switch stays publishable).
@@ -113,6 +125,7 @@ extension ServerSyncEngine {
                 // played, or deferred by local changes since): published as it was built, never built again while the
                 // cursor it replaces is live.
                 guard try await publishKeptRecovery(kept, &report) else { return false }
+                try await finishStateActivation(in: recoverySpool)
             } else {
                 // Anything kept was built on another cursor or for another recovery: it goes, with a shadow kept for a
                 // commit of the base this switch replaces and the staging of its podcasts.
@@ -123,23 +136,10 @@ extension ServerSyncEngine {
                 // keeps it for the pause); a large one does not start while audio plays, nor in a background refresh.
                 let identity = recoveryIdentity(recovery, state: state, epoch: epoch)
                 let existing = ServerSnapshotSpool.manifest(in: recoverySpool).flatMap { $0.identity == identity ? $0 : nil }
-                // A network the download may not use (mobile data, or Low Data Mode, while the mobile-data preference does not
-                // allow sync) waits, and says so, whatever kind of time this exchange has (a refresh task too): what needed
-                // no download (the opening, the inventory, the uploads) is done.
-                if existing?.complete != true, let wait = await transport.bulkWaitReason() {
-                    report.recoveryWaitsForNetwork = wait
-                    logWait("recovery", "the server's library is downloaded on a network sync may use for it")
-                    return false
-                }
-                if existing?.complete != true, !snapshotsAllowed {
-                    log("recovery", "the server's library is downloaded in a processing background task or in the app")
-                    return false
-                }
-                // Neither downloaded nor staged (a kept download is not verified and staged again) while a large library
-                // plays: the live library's size, or the kept download's when it is larger (what staging would write).
-                if await isPlaying(), max(try await store.serverRecordCount(), existing?.records ?? 0) > fullStagingWhilePlaying {
-                    report.waitingForPause = true
-                    log("recovery", "the server's library is downloaded and switched to when playback pauses")
+                // The download's gate (`snapshotWait`), whatever kind of time this exchange has (a refresh task too): what
+                // needed no download (the opening, the inventory, the uploads) is done, and the report says what it waits for.
+                if let wait = try await snapshotWait(in: recoverySpool, identity: identity, .baseSwitch(delta: fork != nil)) {
+                    noteRecoveryWait(wait, &report)
                     return false
                 }
                 guard bulkSpaceReturned(&report) else { return false }
@@ -147,13 +147,21 @@ extension ServerSyncEngine {
                 if existing?.complete != true {
                     try disk.admit(estimate: await snapshotEstimate(), spooled: existing?.bytes ?? 0, at: recoverySpool)
                 }
-                let downloaded: ServerAttachSnapshot?
-                if let existing, !existing.pages.isEmpty {
-                    // Continued from its last page (no new first request: page tokens carry the view), or reused whole.
-                    downloaded = try await recoverySnapshot(identity, request: recoveryRequest(recovery, state: state, full: true), first: nil).run()
-                } else if case .full(let snapshot) = try await openRecovery(&recovery, state: state, spoolingTo: recoverySpool) {
-                    downloaded = snapshot
-                } else { downloaded = nil }
+                var downloaded: ServerAttachSnapshot?
+                do {
+                    if speaksProtocol2 {
+                        downloaded = try await recoveryStateSnapshot(identity, state: state, fork: fork).run()
+                    } else if let existing, !existing.pages.isEmpty {
+                        // Continued from its last page (no new first request: page tokens carry the view), or reused whole.
+                        downloaded = try await recoverySnapshot(identity, request: try recoveryRequest(recovery, state: state, full: true), first: nil).run()
+                    } else if case .full(let snapshot) = try await openRecovery(&recovery, state: state, spoolingTo: recoverySpool) {
+                        downloaded = snapshot
+                    }
+                } catch let wait as ServerSnapshotWait {
+                    // The gate held a later page: the pages are kept for when it may go on.
+                    noteRecoveryWait(wait, &report)
+                    return false
+                }
                 if let snapshot = downloaded {
                     ServerSnapshotEstimate.record(snapshot, in: staging)
                     let head = try SyncCursor(encoded: snapshot.head)
@@ -161,9 +169,19 @@ extension ServerSyncEngine {
                         ServerSnapshotSpool.remove(recoverySpool)
                         return false
                     }
-                    guard try await publishReprojection(snapshot, head: head, replacing: live, recoveryID: recovery.recoveryID, &report) else {
+                    var switched: ServerStateSwitch?
+                    if speaksProtocol2 {
+                        // The known frontier becomes the server's with the switch (PROTOCOL §17.11); a delta (the server may answer in
+                        // full, and says which) changes the live base.
+                        var items = ServerStateItems(changes: false)
+                        try snapshot.forEachItem { try items.take($0) }
+                        switched = ServerStateSwitch(frontier: items.frontier, slots: try await store.serverConsumedSlots(through: snapshot.installWatermark),
+                                                     watermark: snapshot.installWatermark, delta: try Self.isDelta(snapshot))
+                    }
+                    guard try await publishReprojection(snapshot, head: head, replacing: live, recoveryID: recovery.recoveryID, state: switched, &report) else {
                         return false
                     }
+                    try await finishStateActivation(in: recoverySpool)
                     ServerSnapshotSpool.remove(recoverySpool)
                     log("recovery", "the library's base is the restored server's at \(head.seq), with what this library restored")
                 }
@@ -174,10 +192,12 @@ extension ServerSyncEngine {
         guard try await catchUp(&report) else { return false }
         try crash("recovery.caught_up")
         try await retireRecovered(items, recovery: recovery, epoch: epoch, &report)
-        // What the server refused for good can never be restored: quarantined at once, with what depends on it.
+        // What the server refused for good can never be restored: quarantined at once, with what depends on it; then this
+        // library's own changes it can't place are sent again.
         if !outcome.refused.isEmpty {
             outcome = try await quarantine(Set(outcome.refused), items, recovery: &recovery, epoch: epoch, reason: "refused", &report)
         }
+        try await sendAgain(outcome.sentAgain, items, &recovery)
         // What waits for another device keeps its overlays; the outbox facts chained behind it are parked, and what an
         // earlier recovery parked goes back to the outbox once nothing it names waits.
         _ = try await settle(outcome, &recovery, epoch: epoch, &report)
@@ -228,14 +248,14 @@ extension ServerSyncEngine {
     func waitingNodes(_ recovery: ServerRecoveryRecord, epoch: Int64) throws -> Set<String> {
         let progress = try archive.recoveryProgress(recovery: recovery.recoveryID, epoch: epoch)
         var waiting = Set<String>(), named = Set(recovery.missingNodes)
-        for (key, value) in progress where !value.isRecovered && !value.isProblem {
+        for (key, value) in progress where value.isWaiting {
             waiting.insert(String(key.drop { $0 != "/" }.dropFirst()))
             named.formUnion(value.missing ?? [])
         }
         let entries = Set(progress.keys.map { String($0.drop { $0 != "/" }.dropFirst()) })
         for node in named {
             if entries.contains(node) {
-                if progress["fact/\(node)"].map({ !$0.isRecovered && !$0.isProblem }) ?? progress["decision/\(node)"].map({ !$0.isRecovered && !$0.isProblem }) ?? false {
+                if progress["fact/\(node)"].map(\.isWaiting) ?? progress["decision/\(node)"].map(\.isWaiting) ?? false {
                     waiting.insert(node)
                 }
             } else if try !archive.contains(node: node) {
@@ -323,7 +343,7 @@ extension ServerSyncEngine {
     /// bound to another installation (one copied with the library) starts under a new ID.
     private func openRecovery(_ recovery: inout ServerRecoveryRecord, state: ServerExchangeState, spoolingTo folder: URL?) async throws -> Opened {
         for attempt in 0..<2 {
-            let body = recoveryRequest(recovery, state: state, full: folder != nil)
+            let body = try recoveryRequest(recovery, state: state, full: folder != nil)
             let first: ContractJSON
             do { first = try await gated(.recovery) { try await transport.snapshot(.object(body)) } }
             catch let error as ServerExchangeError where error.status == 403 && attempt == 0 {
@@ -333,11 +353,25 @@ extension ServerSyncEngine {
                 continue
             }
             if first["prefix"]?.boolValue == true {
-                guard let reissued = first["cursor"]?.stringValue.flatMap({ try? SyncCursor(encoded: $0) }),
-                      let head = first["head"]?.stringValue.flatMap({ try? SyncCursor(encoded: $0) }) else {
+                guard let head = first["head"]?.stringValue.flatMap({ try? SyncCursor(encoded: $0) }) else {
+                    throw ServerSnapshotError.invalidSnapshot("a prefix answer without its head")
+                }
+                // Protocol 2: the server's chain shares this library's records up to a fork (PROTOCOL §17.14), not to its cursor:
+                // the base switches, by a delta from the fork. Kept once found.
+                let forked = first["fork"].map { $0 != .null } ?? false
+                try await note(&recovery, epoch: head.epoch, prefix: !forked)
+                if recovery.fork == nil, forked, let fork = first["fork"] {
+                    guard let live = state.cursor, let epoch = fork["epoch"]?.integerValue, let seq = fork["seq"]?.integerValue,
+                          let digest = fork["digest"]?.stringValue else { throw ServerSnapshotError.invalidSnapshot("a fork without its commit") }
+                    recovery.fork = try SyncCursor(logID: live.logID, epoch: epoch, seq: seq, digest: digest).encoded
+                    let noted = recovery
+                    try await store.updateServerRecovery { $0 = noted }
+                    log("recovery", "this library's history forks from the server's at \(seq)")
+                }
+                if recovery.fork != nil { return .full(nil) }
+                guard let reissued = first["cursor"]?.stringValue.flatMap({ try? SyncCursor(encoded: $0) }) else {
                     throw ServerSnapshotError.invalidSnapshot("a prefix answer without its cursor")
                 }
-                try await note(&recovery, epoch: head.epoch, prefix: true)
                 if state.cursor != reissued {
                     try await store.setServerRecoveryCursor(reissued)
                     try archive.dropPendingCommits(through: Int64.max, logID: "")
@@ -366,48 +400,78 @@ extension ServerSyncEngine {
     /// still the old epoch's, nothing built is kept) while a large library plays.
     private func recoveryWaitsForPause(_ recovery: ServerRecoveryRecord, state: ServerExchangeState) async throws -> Bool {
         guard let epoch = recovery.epoch, recovery.prefix == false, let live = state.cursor, live.epoch != epoch, keptFull == nil else { return false }
-        guard await isPlaying() else { return false }
         // The incoming library may be larger than this one (a phone behind the server): a kept download's size counts.
-        let incoming = ServerSnapshotSpool.manifest(in: recoverySpool)
-            .flatMap { $0.identity == recoveryIdentity(recovery, state: state, epoch: epoch) ? $0.records : nil } ?? 0
-        return max(try await store.serverRecordCount(), incoming) > fullStagingWhilePlaying
+        return try await fullSwitchWaitsForPause(incoming: ServerSnapshotSpool.manifest(in: recoverySpool)
+            .flatMap { $0.identity == recoveryIdentity(recovery, state: state, epoch: epoch) ? $0.records : nil }, delta: recovery.fork != nil)
     }
 
     /// The recovery's full snapshot download (`staging/recovery/`): kept until its base switch is published.
     var recoverySpool: URL { staging.appendingPathComponent("recovery", isDirectory: true) }
 
+    /// The switch's download: a recovery snapshot's pages, or in protocol 2 a `state` snapshot, from the fork when there is
+    /// one (PROTOCOL §17.14).
     func recoveryIdentity(_ recovery: ServerRecoveryRecord, state: ServerExchangeState, epoch: Int64) -> ServerSnapshotIdentity {
-        ServerSnapshotIdentity(mode: "recovery", installID: state.installID, recoveryID: recovery.recoveryID, logID: state.cursor?.logID, epoch: epoch)
+        ServerSnapshotIdentity(mode: speaksProtocol2 ? "state" : "recovery", installID: state.installID, recoveryID: recovery.recoveryID,
+                               logID: state.cursor?.logID, epoch: epoch, since: speaksProtocol2 ? recovery.fork : nil)
     }
 
     /// `POST /v1/snapshot {mode: recovery, recovery_id, install_id: T', cursor, acked_install_seq}`; one item only when
-    /// the full snapshot is not wanted yet.
-    private func recoveryRequest(_ recovery: ServerRecoveryRecord, state: ServerExchangeState, full: Bool) -> ContractObject {
+    /// the full snapshot is not wanted yet. In protocol 2 the opening also lists the commits this library holds (`chain`,
+    /// PROTOCOL §17.14), so the server can name the fork its records share with the server's chain.
+    private func recoveryRequest(_ recovery: ServerRecoveryRecord, state: ServerExchangeState, full: Bool) throws -> ContractObject {
         var body: ContractObject = ["mode": "recovery", "recovery_id": .string(recovery.recoveryID), "install_id": .string(state.installID),
                                     "acked_install_seq": .integer(state.acked)]
-        if let cursor = state.cursor { body["cursor"] = .string(cursor.encoded) }
+        if let cursor = state.cursor {
+            body["cursor"] = .string(cursor.encoded)
+            let chain = speaksProtocol2 && !full ? try archive.forkChain(cursor: cursor) : []
+            if !chain.isEmpty { body["chain"] = .array(chain.map { ["seq": .integer($0.seq), "digest": .string($0.digest)] }) }
+        }
         if !full { body["limit"] = 1 } else if let limit = snapshotPageLimit { body["limit"] = .integer(Int64(limit)) }
         return body
+    }
+
+    /// Protocol 2's catch-up (PROTOCOL §17.14): `POST /v1/snapshot {mode: state}`, from the fork with the keys this library's
+    /// copy changed after it (`ServerArchive.forkKeys`), spooled to the recovery's folder. More keys than a delta may list
+    /// (`maxSnapshotKeys`), or a request over the server's bound, ask for the full form (PROTOCOL §17.11, §17.14).
+    private func recoveryStateSnapshot(_ identity: ServerSnapshotIdentity, state: ServerExchangeState, fork: SyncCursor?) async throws -> ServerSnapshotSpool {
+        var request: ContractObject = ["mode": "state", "install_id": .string(state.installID), "acked_install_seq": .integer(state.acked)]
+        try stampMember(&request)
+        if let fork, case let keys = try archive.forkKeys(after: fork.seq), keys.count <= ServerProtocol2.maxSnapshotKeys {
+            var delta = request
+            delta["since"] = ["epoch": .integer(fork.epoch), "seq": .integer(fork.seq), "digest": .string(fork.digest)]
+            delta["keys"] = .array(keys.map(\.json))
+            if try ContractJSON.object(delta).canonicalBytes().count <= state.bounds.maxRequestBytes { request = delta }
+        }
+        if fork != nil, request["since"] == nil { log("recovery", "what changed after the fork is too much to list: the server's library comes in full") }
+        return await recoverySnapshot(identity, request: request, first: nil)
     }
 
     /// The recovery's spool: `first` answers the first page when it was just asked (step 4's request); later pages by
     /// their tokens.
     private func recoverySnapshot(_ identity: ServerSnapshotIdentity, request: ContractObject, first: SendableBox<ContractJSON>?) async -> ServerSnapshotSpool {
-        let estimate = await snapshotEstimate()
-        let transport = transport, folder = recoverySpool, hook = stepCrashPoint
-        var spool = ServerSnapshotSpool(folder: folder, identity: identity, fetch: { page in
+        let transport = transport, limit = snapshotPageLimit
+        let delta = request["since"] != nil
+        return await snapshotSpool(recoverySpool, identity: identity, .baseSwitch(delta: delta), crashPoint: "recovery.page") { page in
             if page == nil, let answer = first?.take() { return answer }
             var body = request
-            if let page { body["page"] = .string(page) }
+            if let page { body["page"] = .string(page) } else if body["mode"] == "state", let limit { body["limit"] = .integer(Int64(limit)) }
             return try await ServerRequestRefused.mapping(.recovery) { try await transport.snapshot(.object(body)) }
-        }, restarts: { error, resumed in
-            let code = (error as? ServerExchangeError)?.code
-            return code == "view_expired" || (resumed && code == "invalid_request")
-        })
-        spool.clock = clock
-        spool.beforeRequest = { try hook?("recovery.page") }
-        disk.guarding(&spool, estimate: estimate)
-        return spool
+        }
+    }
+
+    /// What the recovery's download waits for, in the report; what needed no download (the opening, the inventory, the
+    /// uploads) is done.
+    private func noteRecoveryWait(_ wait: ServerSnapshotWait, _ report: inout ServerExchangeReport) {
+        switch wait {
+        case .network(let network):
+            report.recoveryWaitsForNetwork = network
+            logWait("recovery", "the server's library is downloaded on a network sync may use for it")
+        case .processingTime:
+            log("recovery", "the server's library is downloaded in a processing background task or in the app")
+        case .pause:
+            report.waitingForPause = true
+            log("recovery", "the server's library is downloaded and switched to when playback pauses")
+        }
     }
 
     /// The answer's epoch: a new one (the first answer, or the server restored again since) starts the inventory under
@@ -417,6 +481,8 @@ extension ServerSyncEngine {
         guard recovery.epoch != epoch else { return }
         if recovery.epoch != nil { log("recovery", "the server was restored again: the inventory starts again") }
         recovery.epoch = epoch
+        recovery.fork = nil
+        recovery.finalSent = false
         recovery.prefix = (recovery.prefix ?? true) && prefix
         let noted = recovery
         try await store.updateServerRecovery { $0 = noted }
@@ -428,16 +494,23 @@ extension ServerSyncEngine {
     struct RecoveryEntry: Sendable {
         var item: ServerArchive.RecoveryItem
         var retained: FeedLibraryStore.ServerRetainedEntry?
+        /// An archived fact one of this library's authors wrote.
+        var authored = false
         var key: String { "\(item.kind.rawValue)/\(item.id)" }
+        /// This library's own change: retained, or written by one of its authors.
+        var own: Bool { retained != nil || authored }
     }
 
-    /// Every entry the recovery tells the server about, in receipt order: the archive's facts and decisions (those
-    /// received after `after` only, for a prefix recovery), and the retained entries. A quarantined retained entry is
-    /// listed too, never inventoried or uploaded again: its refusal stays in the outcome.
+    /// Every entry the recovery tells the server about, in receipt order: the archive's facts and decisions (with a scope,
+    /// those published after it only: `recoveryScope`), and the retained entries. A quarantined retained entry is listed
+    /// too, never inventoried or uploaded again: its refusal stays in the outcome.
     private func recoveryItems(after: (Int64, Int64)?) async throws -> [RecoveryEntry] {
         var entries: [String: RecoveryEntry] = [:]
-        for item in try archive.recoveryItems(after: after.map { (epoch: $0.0, seq: $0.1) }) {
-            entries["\(item.kind.rawValue)/\(item.id)"] = RecoveryEntry(item: item)
+        let authored = try archive.facts(authoredBy: try await store.serverAuthorIDs())
+        var published: Set<String> = []
+        if let after { published = try await store.serverNodes(publishedAfter: after.1) }
+        for item in try archive.recoveryItems(after: after.map { (epoch: $0.0, seq: $0.1) }, published: published) {
+            entries["\(item.kind.rawValue)/\(item.id)"] = RecoveryEntry(item: item, authored: item.kind == .fact && authored.contains(item.id))
         }
         for retained in try await store.serverRetainedEntries() where !retained.parked {
             guard let position = retained.position else { continue }
@@ -506,7 +579,7 @@ extension ServerSyncEngine {
             let answer: ContractJSON
             do {
                 answer = try await gated(.recovery) {
-                    try await transport.send("POST", "v1/sync/recovery/inventory", body: [
+                    try await transport.recovery("inventory", body: [
                         "recovery_id": .string(recovery.recoveryID), "entries": .array(batch.map(\.item.inventory))])
                 }
             } catch let error as ServerExchangeError where error.status == 413 && count > 1 && inventoryBudget > Self.inventoryFloor {
@@ -540,8 +613,12 @@ extension ServerSyncEngine {
         var recovered = 0, problems = 0, unresolved = 0
         /// What could not be restored, in receipt order.
         var unrestored: [String] = []
-        /// What the server refused for good (`conflict`, `invalid_receipt`, `invalid`): quarantined at once.
+        /// What the server refused for good (`conflict`, `invalid_receipt`, `invalid`, another device's `before_floor`):
+        /// quarantined at once.
         var refused: [String] = []
+        /// This library's own changes the server can't join at their place (`before_floor`), in receipt order: sent again as
+        /// late changes.
+        var sentAgain: [String] = []
         /// Entries this call restored (progress, for the waiting bound's clock).
         var restoredNow = 0
     }
@@ -597,7 +674,7 @@ extension ServerSyncEngine {
                 if !named.isEmpty { body["secrets"] = .array(named.keys.sorted().compactMap { named[$0] }) }
                 let answer: ContractJSON
                 do {
-                    answer = try await gated(.recovery) { try await transport.send("POST", "v1/sync/recovery/upload", body: .object(body)) }
+                    answer = try await gated(.recovery) { try await transport.recovery("upload", body: .object(body)) }
                 } catch let error as ServerExchangeError where error.status == 413 && batch.count > 1 && budget > Self.inventoryFloor {
                     // Too large for this server (or a proxy in front of it): the same entries again now, in smaller requests.
                     uploadBudget = max(Self.inventoryFloor, min(budget, bytes) / 2)
@@ -622,6 +699,50 @@ extension ServerSyncEngine {
         return outcome
     }
 
+    /// What the recovery inventories (`(epoch, seq)`, exclusive; nil: everything this library holds): what was published
+    /// after its fork in protocol 2 (PROTOCOL §17.14), after its cursor for a prefix recovery of a restored server.
+    static func recoveryScope(_ recovery: ServerRecoveryRecord) -> (Int64, Int64)? {
+        if let fork = recovery.fork.flatMap({ try? SyncCursor(encoded: $0) }) { return (fork.epoch, fork.seq) }
+        guard recovery.prefix == true, recovery.cause == .lineageMismatch,
+              let from = recovery.from.flatMap({ try? SyncCursor(encoded: $0) }) else { return nil }
+        return (from.epoch, from.seq)
+    }
+
+    /// Protocol 2's evidence after the entries (PROTOCOL §17.14, "Seals: what recovery proves"): the seals this library holds
+    /// within the recovery's scope, with their members, and the superseded receipt versions it holds of its entries, in
+    /// requests within the server's bounds; the last request carries `final: true`, which starts the server's derivation
+    /// (with nothing to send, it carries only that). Their answers (`joined`, `known`, a refusal) change nothing here: they
+    /// complete what the server can prove and never hold the recovery back.
+    func uploadEvidence(_ entries: [RecoveryEntry], recovery: ServerRecoveryRecord, bounds: ServerBounds) async throws {
+        var evidence: [ContractJSON] = []
+        if !entries.isEmpty {
+            evidence = try archive.heldSeals(after: Self.recoveryScope(recovery)?.1).map { ["seal": $0] }
+            for entry in entries where entry.item.kind == .fact {
+                for receipt in try archive.supersededReceipts(opID: entry.item.id) {
+                    let version = try ContractJSON.decode(Data(receipt))
+                    evidence.append(["superseded": version])
+                }
+            }
+        }
+        var start = 0
+        repeat {
+            var batch: [ContractJSON] = [], bytes = 1_024
+            let budget = min(bounds.maxRequestBytes, uploadBudget ?? .max)
+            while start + batch.count < evidence.count, batch.count < bounds.maxOperations {
+                let size = try evidence[start + batch.count].canonicalBytes().count + 1
+                if !batch.isEmpty, bytes + size > budget { break }
+                batch.append(evidence[start + batch.count]); bytes += size
+            }
+            start += batch.count
+            var body: ContractObject = ["recovery_id": .string(recovery.recoveryID), "entries": .array(batch)]
+            if start >= evidence.count { body["final"] = true }
+            let answer = try await gated(.recovery) { try await transport.recovery("upload", body: .object(body)) }
+            let refused = (answer["results"]?.arrayValue ?? []).filter { !["joined", "known"].contains($0["status"]?.stringValue ?? "") }
+            if !refused.isEmpty { log("recovery", "\(refused.count) seals or earlier receipts not kept by the server") }
+        } while start < evidence.count
+        log("recovery", "\(evidence.count) seals and earlier receipts sent; nothing more to upload")
+    }
+
     /// The recovery's entries are those its inventory answered: one archived since (a later pull) is not part of it.
     static func outcome(_ entries: [RecoveryEntry], _ progress: [String: ServerArchive.RecoveryProgress]) -> RecoveryOutcome {
         var outcome = RecoveryOutcome()
@@ -632,8 +753,14 @@ extension ServerSyncEngine {
                 outcome.unrestored.append(entry.item.id)
                 continue
             }
-            guard let value = progress[entry.key] else { continue }
+            guard let value = progress[entry.key], value.status != ServerArchive.RecoveryProgress.sentAgain else { continue }
             if value.isRecovered { outcome.recovered += 1; continue }
+            // `before_floor` (PROTOCOL §17.14, "Merging after a restore"): this library's own change is sent again as a late
+            // change; another device's can never rejoin, so it is lost like a refused one, and what depends on it with it.
+            if value.status == ServerArchive.RecoveryProgress.beforeFloor, entry.own {
+                outcome.sentAgain.append(entry.item.id)
+                continue
+            }
             if value.isProblem {
                 outcome.problems += 1
                 if value.status != ServerArchive.RecoveryProgress.blocked { outcome.refused.append(entry.item.id) }
@@ -744,7 +871,7 @@ extension ServerSyncEngine {
             if !named.isEmpty { body["secrets"] = .array(named) }
             let response: ContractJSON
             do {
-                response = try await gated(.recovery) { try await transport.send("POST", "v1/sync/recovery/upload", body: .object(body)) }
+                response = try await gated(.recovery) { try await transport.recovery("upload", body: .object(body)) }
             } catch let error as ServerExchangeError where error.status == 413 {
                 // Parts too large for this server: the fact is framed again in smaller parts, under a new transaction, at
                 // the next exchange (a framing's part size never changes).
@@ -795,6 +922,38 @@ extension ServerSyncEngine {
         }
     }
 
+    /// Merging after a restore (PROTOCOL §17.14): this library's own changes the server can't join at their place, retained
+    /// or only in the archive, go back to the outbox unchanged (the same fact, ID and content) with `merge` consent, in
+    /// receipt order before the outbox entries still unsent (`sendServerFactsAgain`), and are admitted at the head as late
+    /// changes. Never re-authored under a new ID. Each is then marked sent again in the recovery's progress, so it is sent
+    /// once however long the recovery waits (one already in the outbox, as after an interruption between the two, is only
+    /// marked). Returns how many went to the outbox; the record counts them.
+    @discardableResult
+    private func sendAgain(_ ops: [String], _ entries: [RecoveryEntry], _ recovery: inout ServerRecoveryRecord) async throws -> Int {
+        guard !ops.isEmpty else { return 0 }
+        let going = Set(ops)
+        var facts: [(op: String, fact: ContractJSON, secretIDs: [String])] = []
+        for entry in entries where going.contains(entry.item.id) {
+            guard let fact = try entry.retained?.fact ?? archive.fact(opID: entry.item.id) else { continue }
+            facts.append((entry.item.id, fact, secretIDs(entry)))
+        }
+        var consent = try archive.staleConsent() ?? ServerStaleConsent()
+        consent.merge.formUnion(ops)
+        try archive.setStaleConsent(consent)
+        let sent = try await store.sendServerFactsAgain(facts)
+        if let epoch = recovery.epoch {
+            try archive.setRecoveryProgress(recovery: recovery.recoveryID, epoch: epoch, entries.filter { going.contains($0.item.id) }.map {
+                ($0.item.kind, $0.item.id, ServerArchive.RecoveryProgress(status: ServerArchive.RecoveryProgress.sentAgain))
+            })
+        }
+        guard sent > 0 else { return 0 }
+        recovery.sentAgain += sent
+        let noted = recovery
+        try await store.updateServerRecovery { $0 = noted }
+        log("recovery", "\(ServerReconnection.changes(sent)) the server can't place at their time are sent again as late changes")
+        return sent
+    }
+
     // MARK: - Quarantine
 
     /// Quarantines what can never be restored: `roots`, and every entry of this recovery not restored that depends on
@@ -814,7 +973,9 @@ extension ServerSyncEngine {
                     guard !names.isDisjoint(with: blocked) else { continue }
                     blocked.insert(entry.item.id)
                 }
-                if progress[entry.key]?.isProblem != true {
+                // A root keeps its own answer; what depends on one is blocked, whatever it was answered (a change of this
+                // library's the server can't place is not sent again behind what can never be restored).
+                if !roots.contains(entry.item.id), progress[entry.key]?.status != ServerArchive.RecoveryProgress.blocked {
                     let value = ServerArchive.RecoveryProgress(status: ServerArchive.RecoveryProgress.blocked)
                     progress[entry.key] = value
                     marks.append((entry.item.kind, entry.item.id, value))
@@ -887,11 +1048,11 @@ extension ServerSyncEngine {
         guard installations != nil, var recovery = try await store.serverRecovery(), !recovery.finished, recovery.caughtUp,
               let epoch = recovery.epoch else { return }
         if !caughtUpNow, try recovery.waiting || sendsAgain(recovery, epoch: epoch) {
-            let from = recovery.from.flatMap { try? SyncCursor(encoded: $0) }
-            let scope = recovery.prefix == true && recovery.cause == .lineageMismatch ? from.map { (epoch: $0.epoch, seq: $0.seq) } : nil
-            let items = try await recoveryItems(after: scope.map { ($0.epoch, $0.seq) })
+            let items = try await recoveryItems(after: Self.recoveryScope(recovery))
             let state = try await store.serverExchangeState()
             var outcome = try await upload(items, recovery: recovery, epoch: epoch, bounds: state.bounds)
+            // What joined now is derived at once (protocol 2): nothing more to upload.
+            if speaksProtocol2, outcome.restoredNow > 0 { try await uploadEvidence([], recovery: recovery, bounds: state.bounds) }
             try crash("recovery.retried")
             if outcome.restoredNow > 0 {
                 log("recovery", "\(outcome.restoredNow) more changes restored")
@@ -903,7 +1064,8 @@ extension ServerSyncEngine {
             if !outcome.refused.isEmpty {
                 outcome = try await quarantine(Set(outcome.refused), items, recovery: &recovery, epoch: epoch, reason: "refused", &report)
             }
-            let unparked = try await settle(outcome, &recovery, epoch: epoch, &report)
+            let resent = try await sendAgain(outcome.sentAgain, items, &recovery)
+            let unparked = try await settle(outcome, &recovery, epoch: epoch, &report) + resent
             let noted = recovery
             try await store.updateServerRecovery { $0 = noted }
             if unparked > 0 {
@@ -924,7 +1086,7 @@ extension ServerSyncEngine {
         if recovery.waiting {
             if !recovery.finishSent {
                 _ = try await gated(.recovery) {
-                    try await transport.send("POST", "v1/sync/recovery/finish", body: ["recovery_id": .string(recovery.recoveryID), "complete": false])
+                    try await transport.recovery("finish", body: ["recovery_id": .string(recovery.recoveryID), "complete": false])
                 }
                 recovery.finishSent = true
                 let noted = recovery
@@ -938,18 +1100,51 @@ extension ServerSyncEngine {
         // Nothing waits: whatever a hold kept is the server's now.
         try await releaseHolds([], &report)
         let complete = recovery.complete == true && recovery.problems == 0 && recovery.quarantined == 0
-        _ = try await gated(.recovery) {
-            try await transport.send("POST", "v1/sync/recovery/finish", body: ["recovery_id": .string(recovery.recoveryID), "complete": .bool(complete)])
+        let answer = try await gated(.recovery) {
+            try await transport.recovery("finish", body: ["recovery_id": .string(recovery.recoveryID), "complete": .bool(complete)])
         }
         try crash("recovery.finish")
+        var restored: (text: String, lost: Int)?
+        if let serverReport = ServerRecoveryReport(answer) { restored = try await restoreLogEntry(serverReport, recovery: recovery, epoch: epoch) }
         recovery.finished = true
         recovery.complete = complete
+        recovery.reported = restored != nil
         let finished = recovery
         try await store.finishServerRecovery(finished)
         try archive.clearRecoveryProgress(except: nil)
         log("recovery", complete ? "finished: every change was restored"
             : "finished: \(recovery.problems) changes could not be restored, \(recovery.quarantined) of this library's kept on this device only")
-        report.recovery = complete ? nil : .incomplete
+        if let restored {
+            log("restored", restored.text)
+            // The status line's short note while any change couldn't be recovered, until the person has seen the log.
+            if restored.lost > 0 { try archive.setProtocol2Value(.unrecovered, .integer(Int64(restored.lost))) }
+        }
+        report.recovery = complete || recovery.reported ? nil : .incomplete
+    }
+
+    /// The Synchronization log's entry for a protocol-2 recovery (PROTOCOL §17.14, "Merging after a restore"): the server's
+    /// report, then the outcome counted from this recovery's answers (what joined, what was sent again as a late change),
+    /// and what couldn't be recovered (each change once: an entry not restored, or a fact of this library's kept on this
+    /// device only), grouped as Use the server's library lists changes. Never says everything came back while anything
+    /// couldn't.
+    private func restoreLogEntry(_ serverReport: ServerRecoveryReport, recovery: ServerRecoveryRecord, epoch: Int64) async throws -> (text: String, lost: Int) {
+        let progress = try archive.recoveryProgress(recovery: recovery.recoveryID, epoch: epoch).values
+        let recovered = progress.filter { ["joined", "replaced"].contains($0.status) }.count
+        var lines = serverReport.lines
+        if recovered > 0 { lines.append("\(ServerReconnection.changes(recovered)) recovered.") }
+        if recovery.sentAgain > 0 { lines.append("\(ServerReconnection.changes(recovery.sentAgain)) \(recovery.sentAgain == 1 ? "was" : "were") sent again.") }
+        let kept = try await store.serverRetainedEntries()
+        var lost = recovery.unrestored
+        for entry in kept where entry.unrestored && !lost.contains(entry.opID) { lost.append(entry.opID) }
+        guard !lost.isEmpty else { return (lines.joined(separator: " "), 0) }
+        lines.append("Some changes could not be recovered:")
+        var changes: [ServerDiscardSummary.Change] = []
+        let retained = Dictionary(kept.map { ($0.opID, $0.fact) }, uniquingKeysWith: { first, _ in first })
+        for op in lost {
+            guard let fact = try retained[op] ?? archive.fact(opID: op), let type = fact["type"]?.stringValue else { continue }
+            changes.append(.init(op: op, type: type, payload: fact["payload"] ?? .null, targets: fact["targets"]?.arrayValue ?? []))
+        }
+        return ((lines + ServerDiscardSummary(changes).lines).joined(separator: " "), lost.count)
     }
 }
 
@@ -962,16 +1157,23 @@ final class SendableBox<Value: Sendable>: @unchecked Sendable {
 }
 
 extension FeedLibraryStore {
+    /// Every author this library has written as (its main author, registrations' authors, and those a copy or a quarantine
+    /// replaced).
+    func serverAuthorIDs() throws -> Set<String> {
+        Set(try database.rows("SELECT author_id FROM ntp_authors").compactMap { $0[0].text })
+    }
+
     /// A prefix recovery's re-issued cursor (PROTOCOL §6.11): the same commit in the current epoch.
     func setServerRecoveryCursor(_ cursor: SyncCursor) throws {
         try database.transaction { try setCursor(cursor, watermark: nil) }
     }
 
-    /// The recovery's end, with an incomplete one listed under "Needs attention" (PROTOCOL §15.5) in the same transaction.
+    /// The recovery's end, with an incomplete one listed under "Needs attention" (PROTOCOL §15.5) in the same transaction;
+    /// a reported one's outcome is in the Synchronization log, with the status line's note.
     func finishServerRecovery(_ recovery: ServerRecoveryRecord) throws {
         try database.transaction {
             try Self.storeRecovery(recovery, database)
-            guard recovery.complete == false else { return }
+            guard recovery.complete == false, !recovery.reported else { return }
             let record: ContractJSON = ["recovery_id": .string(recovery.recoveryID), "problems": .integer(Int64(recovery.problems))]
             try database.execute("INSERT OR REPLACE INTO ntp_attention(id, kind, record, created_at) VALUES (?, 'recovery_incomplete', ?, ?)",
                                  [.text(recovery.recoveryID), .blob(try record.canonicalData()), .integer(Int64(Date().timeIntervalSince1970 * 1_000))])

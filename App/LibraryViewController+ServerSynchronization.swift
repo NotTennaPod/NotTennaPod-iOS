@@ -33,6 +33,15 @@ extension LibraryViewController {
                     Task { await sync.forceFullSynchronization() }
                 })
             }
+        // "Use the server's library" (PROTOCOL §17.9): the unsent changes it discards, grouped and counted, then Cancel or Discard.
+        case .useServerLibrary:
+            guard let sync = (UIApplication.shared.delegate as? AppDelegate)?.serverSync, presentedViewController == nil else { return }
+            Task { [weak self] in
+                guard let summary = await sync.discardSummary(), let self, self.presentedViewController == nil else { return }
+                messages.present(ServerSynchronizationDialogs.useServerLibrary(summary, device: UIDevice.current.model) {
+                    Task { await sync.useServerLibrary(summary) }
+                })
+            }
         // A switch or Keep waiting for playback goes ahead: playback stops, a resumption after an interruption
         // included; applied at once, the page reopens here after the restart.
         case .stopPlayback:
@@ -122,7 +131,7 @@ extension LibraryViewController {
     }
 
     /// The attachment confirmation, normal or resume (PROTOCOL §15.5): Confirm stores the sign-in, Cancel signs out. Starting over,
-    /// Confirm makes this library inactive and attaches to the server's library.
+    /// Confirm makes this library inactive and attaches to the server's library, or resumes it when this device keeps it.
     private func confirmServerSignIn(_ pending: ServerPendingSignIn, server: ServerAccounts, startOver: Bool = false) {
         let resume: Bool = if case .resume = pending.kind { true } else { false }
         let message = resume ? Appearance.text("ntp_server_resume_message")
@@ -132,8 +141,8 @@ extension LibraryViewController {
                 let scene = self?.sceneIdentifier
                 Task { [weak self] in
                     do {
-                        if resume { try await server.confirmResume(pending, scene: scene) }
-                        else if startOver { try await server.startOver(pending, scene: scene) }
+                        if startOver { try await server.startOver(pending, scene: scene) }
+                        else if resume { try await server.confirmResume(pending, scene: scene) }
                         else { try await server.beginAttachment(pending, scene: scene) }
                     } catch { self?.showServerError(error) }
                 }
@@ -189,16 +198,26 @@ extension LibraryViewController {
 
     // MARK: - Server libraries on this device
 
+    /// "Server libraries on this device": each kept library with Export and Remove library, and with Log in while no server
+    /// library is in use (PROTOCOL §15.5, §17.16).
     func showKeptServerLibraries(_ presentation: SynchronizationSettingsPresentation) {
         guard let server = presentation.server, presentedViewController == nil else { return }
-        let libraries = server.page(otherProvider: presentation.saved.account != nil).keptLibraries
-        guard !libraries.isEmpty else { return }
-        let body = KeptServerLibrariesBody(libraries: libraries)
+        let page = server.page(otherProvider: presentation.saved.account != nil)
+        guard !page.keptLibraries.isEmpty else { return }
+        let body = KeptServerLibrariesBody(libraries: page.keptLibraries, logsIn: page.mode == .none)
         let dialog = SourceMessageController(title: Appearance.text("ntp_server_libraries_title"), message: "",
             positive: .init(title: Appearance.text("close_label"), identifier: "keptLibrariesClose"), customBody: body)
         body.onLogin = { [weak self, weak dialog] library in
             dialog?.dismiss(animated: true) { [weak self] in
                 self?.showServerSignIn(presentation, address: library.address, username: library.entry.username, library: library.entry.id)
+            }
+        }
+        body.onExport = { [weak self, weak dialog] library in
+            dialog?.dismiss(animated: true) { [weak self] in
+                guard let self else { return }
+                messages.present(ServerSynchronizationDialogs.previousLibraryExports { [weak self] kind in
+                    self?.beginExport(kind, identity: library.entry.id)
+                })
             }
         }
         body.onRemove = { [weak self, weak dialog] library in
@@ -238,19 +257,22 @@ extension LibraryViewController {
     }
 }
 
-/// The kept server libraries, each with "Log in" and "Remove library" (PROTOCOL §15.5).
+/// The kept server libraries, each with "Remove library", "Export" and, while no server library is in use, "Log in"
+/// (PROTOCOL §15.5, §17.16).
 @MainActor final class KeptServerLibrariesBody: UIView {
     var onLogin: ((ServerLibrarySummary) -> Void)?
+    var onExport: ((ServerLibrarySummary) -> Void)?
     var onRemove: ((ServerLibrarySummary) -> Void)?
     private let stack = UIStackView()
     private var labels: [(UILabel, CGFloat, Bool)] = []
+    private var actionRows: [UIStackView] = []
 
     static func name(_ library: ServerLibrarySummary) -> String {
         String(format: Appearance.text("ntp_server_library_account"), library.entry.username,
                library.address?.host ?? library.entry.serverURL)
     }
 
-    init(libraries: [ServerLibrarySummary]) {
+    init(libraries: [ServerLibrarySummary], logsIn: Bool = true) {
         super.init(frame: .zero)
         accessibilityIdentifier = "keptLibraries"
         stack.axis = .vertical; stack.alignment = .fill; stack.spacing = 0; addSubview(stack)
@@ -269,14 +291,25 @@ extension LibraryViewController {
                 detail.textColor = Appearance.secondary; detail.accessibilityIdentifier = "keptLibraryDetails-\(library.entry.id)"
                 labels.append((detail, 14, false)); stack.addArrangedSubview(detail)
             }
-            let login = button("synchronization_login_butLabel", identifier: "keptLibraryLogin-\(library.entry.id)") { [weak self] in
-                self?.onLogin?(library)
-            }
             let remove = button("ntp_server_remove_library", identifier: "keptLibraryRemove-\(library.entry.id)") { [weak self] in
                 self?.onRemove?(library)
             }
-            let actions = UIStackView(arrangedSubviews: [UIView(), remove, login])
+            let export = button("ntp_server_previous_library_export", identifier: "keptLibraryExport-\(library.entry.id)") { [weak self] in
+                self?.onExport?(library)
+            }
+            // The leading space gives way first, so the actions keep their whole titles.
+            let space = UIView()
+            space.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+            space.setContentCompressionResistancePriority(.defaultLow - 1, for: .horizontal)
+            var buttons = [space, remove, export]
+            if logsIn {
+                buttons.append(button("synchronization_login_butLabel", identifier: "keptLibraryLogin-\(library.entry.id)") { [weak self] in
+                    self?.onLogin?(library)
+                })
+            }
+            let actions = UIStackView(arrangedSubviews: buttons)
             actions.axis = .horizontal; actions.spacing = 8; actions.alignment = .center
+            actionRows.append(actions)
             stack.addArrangedSubview(actions)
             if index < libraries.count - 1 { stack.setCustomSpacing(16, after: actions) }
         }
@@ -288,29 +321,53 @@ extension LibraryViewController {
         var configuration = UIButton.Configuration.plain()
         configuration.title = Appearance.text(key)
         configuration.baseForegroundColor = Appearance.accent
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8)
+        configuration.titleLineBreakMode = .byTruncatingTail
+        // Measured in its own font from the start; the handler follows the text size.
+        configuration.titleTextAttributesTransformer = Self.font(Appearance.font(14, medium: true))
         let button = UIButton(configuration: configuration)
         button.configurationUpdateHandler = { button in
-            let font = Appearance.font(14, medium: true, compatibleWith: button.traitCollection)
-            button.configuration?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                var result = attributes; result.font = font; return result
-            }
+            button.configuration?.titleTextAttributesTransformer = Self.font(Appearance.font(14, medium: true, compatibleWith: button.traitCollection))
         }
         button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        button.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        button.accessibilityLabel = Appearance.text(key)
         button.accessibilityIdentifier = identifier
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
         return button
     }
 
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
+    private static func font(_ font: UIFont) -> UIConfigurationTextAttributesTransformer {
+        UIConfigurationTextAttributesTransformer { attributes in
+            var result = attributes; result.font = font; return result
+        }
+    }
+
+    /// Each library's actions side by side, trailing, as a dialog's buttons; stacked under each other, trailing, when they
+    /// do not fit on one line (large text).
+    private func arrangeActions(width: CGFloat) {
         for (label, size, medium) in labels { label.font = Appearance.font(size, medium: medium, compatibleWith: traitCollection) }
+        guard width > 0 else { return }
+        for actions in actionRows {
+            let buttons = actions.arrangedSubviews.dropFirst()
+            // The buttons and the spacing after the leading space and between them.
+            let needed = buttons.reduce(0) { $0 + $1.intrinsicContentSize.width } + actions.spacing * CGFloat(buttons.count)
+            let fits = needed <= width
+            actions.axis = fits ? .horizontal : .vertical
+            actions.alignment = fits ? .center : .trailing
+            actions.arrangedSubviews.first?.isHidden = !fits
+        }
+    }
+
+    override func sizeThatFits(_ size: CGSize) -> CGSize {
+        arrangeActions(width: max(0, size.width - 48))
         let content = stack.systemLayoutSizeFitting(CGSize(width: max(0, size.width - 48), height: UIView.layoutFittingCompressedSize.height),
             withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
         return CGSize(width: size.width, height: content.height + 16)
     }
     override func layoutSubviews() {
         super.layoutSubviews()
-        for (label, size, medium) in labels { label.font = Appearance.font(size, medium: medium, compatibleWith: traitCollection) }
+        arrangeActions(width: max(0, bounds.width - 2 * min(24, bounds.width / 2)))
         stack.frame = bounds.inset(by: UIEdgeInsets(top: 8, left: min(24, bounds.width / 2), bottom: 8, right: min(24, bounds.width / 2)))
     }
 }
@@ -376,6 +433,15 @@ extension LibraryViewController {
         return SourceMessageController(title: Appearance.text("synchronization_full_sync_title"), message: message,
             positive: .init(title: Appearance.text("ok"), identifier: "fullSynchronizationConfirm", perform: confirm, performAfterDismiss: true),
             negative: .init(title: Appearance.text("cancel_label"), identifier: "fullSynchronizationCancel"))
+    }
+
+    /// Use the server's library's confirmation (PROTOCOL §17.9), in AntennaPod's dialog form: "Discard 23 changes?", what happens and
+    /// the grouped list (after a restore, what can't be recovered either way, apart), Cancel and Discard.
+    static func useServerLibrary(_ summary: ServerDiscardSummary, device: String, confirm: @escaping () -> Void) -> SourceMessageController {
+        SourceMessageController(title: summary.title, message: summary.message(device: device),
+            positive: .init(title: Appearance.text("ntp_server_discard_confirm"), identifier: "useServerLibraryConfirm", perform: confirm,
+                            performAfterDismiss: true),
+            negative: .init(title: Appearance.text("cancel_label"), identifier: "useServerLibraryCancel"))
     }
 
     /// "Remove this library from this device? Its library data and downloads will be deleted."

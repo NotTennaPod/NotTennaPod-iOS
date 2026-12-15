@@ -118,6 +118,20 @@ import Testing
         #expect(route.reading?.generation == generation && route.reading?.commandID == latest)
     }
 
+    @Test(arguments: [false, true]) func aSeekLosingItsBackendDoesNotReportTheTargetAsPrepared(servicesReset: Bool) throws {
+        let local = Engine(), route = RoutedPlaybackEngine(local: local)
+        defer { route.unload() }
+        route.load(episode: episode(), generation: UUID(), positionMilliseconds: 0)
+        local.ready()
+        route.seek(to: 15_000, commandID: UUID())
+        let final = try #require(local.reading)
+        local.reading = nil
+        if servicesReset { local.onEvent?(.mediaServicesReset(final)) }
+        else { local.onEvent?(.failed(generation: final.generation, message: "Decoder failure")) }
+        // A pending Picture in Picture seek can observe the route before the coordinator unloads it.
+        #expect(route.reading?.isPrepared != true)
+    }
+
     @Test func retiredCallbacksCannotFinishOrFailTheReusedLocalEngine() throws {
         let local = Engine(), remote = Engine(), route = RoutedPlaybackEngine(local: local)
         defer { route.unload() }

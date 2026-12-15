@@ -477,6 +477,32 @@ import Testing
         func cancel() { cancelled = true }
     }
 
+    @Test func returningToTheForegroundGivesAStalledDownloadAFreshDeadline() {
+        let start = ContinuousClock.now
+        var timer = BackgroundMediaDownloads.IdleTimer(received: 0, now: start)
+        let progressed = timer.expired(received: 8192, foregroundSince: start, now: start + .seconds(10))
+        let beforeLeaving = timer.expired(received: 8192, foregroundSince: start, now: start + .seconds(35))
+        let offScreen = timer.expired(received: 8192, foregroundSince: nil, now: start + .seconds(100))
+        #expect(!progressed && !beforeLeaving && !offScreen)
+
+        let returned = start + .seconds(125)
+        let early = timer.expired(received: 8192, foregroundSince: returned, now: returned + .seconds(29))
+        let due = timer.expired(received: 8192, foregroundSince: returned, now: returned + .seconds(30))
+        #expect(!early && due)
+    }
+
+    @Test func completedTransfersCannotBeAdoptedByANewAttempt() throws {
+        let directory = try temp()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let destination = directory.appendingPathComponent("episode.media")
+        let downloads = BackgroundMediaDownloads(identifier: "org.nottennapod.app.tests.\(UUID().uuidString)")
+        let key = BackgroundMediaDownloads.Files(destination: destination).key
+        for state: URLSessionTask.State in [.running, .suspended, .completed, .canceling] {
+            let task = ListedTask(1, destination: destination, state: state)
+            #expect(downloads.isTransferCandidate(task, destination: key) == (state == .running || state == .suspended))
+        }
+    }
+
     /// Transfers left by an earlier run, a finished download or another library are cancelled; the task
     /// of a download that is still active is kept for its job to adopt.
     @Test func reconcileCancelsTransfersOfNoCurrentDownloadAndKeepsActiveOnes() async throws {

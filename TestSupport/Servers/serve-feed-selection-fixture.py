@@ -1,4 +1,5 @@
 """Synthetic eight-episode feed for original/native selection journeys."""
+from fixture_ports import PORTS
 from http.server import ThreadingHTTPServer,SimpleHTTPRequestHandler
 class Handler(SimpleHTTPRequestHandler):
  def __init__(self,*a,**k):super().__init__(*a,directory='TestSupport/Media/listening',**k)
@@ -9,4 +10,4 @@ class Handler(SimpleHTTPRequestHandler):
    body=f'<rss version="2.0"><channel><title>Feed Selection Lab</title>{items}</channel></rss>'.encode()
    self.send_response(200);self.send_header('Content-Type','application/rss+xml');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
   else:super().do_GET()
-ThreadingHTTPServer(('0.0.0.0',18768),Handler).serve_forever()
+ThreadingHTTPServer(('0.0.0.0',PORTS["feed-selection"]),Handler).serve_forever()

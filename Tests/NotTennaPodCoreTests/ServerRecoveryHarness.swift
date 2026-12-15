@@ -44,12 +44,13 @@ final class DevicePhone: @unchecked Sendable {
     }
 
     private init(name: String, libraryID: String, location: LibraryLocation, secrets: MemoryServerSecrets, vault: MemoryCredentialVault,
-                 server: ExchangeServer) throws {
+                 server: ExchangeServer, protocol1: Bool = false) throws {
         self.name = name; self.libraryID = libraryID; self.location = location; self.secrets = secrets; self.vault = vault
         self.server = server
         box = StoreBox(try FeedLibraryStore(url: location.database))
         let box = box
-        transport = ProxyTransport(HTTPServerExchangeTransport(base: server.base, token: {
+        let http: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport(requestTimeout: HTTPServerExchangeTransport.requestTimeout)
+        transport = ProxyTransport(HTTPServerExchangeTransport(base: server.base, transport: protocol1 ? Protocol1Server(http) : http, token: {
             guard let install = try await box.store.serverInstallationID() else { return nil }
             return try secrets.installation(library: libraryID, install: install)?.usableToken
         }))
@@ -65,8 +66,9 @@ final class DevicePhone: @unchecked Sendable {
                              installations: ServerInstallationKeychain(libraryID: libraryID, secrets: secrets, device: device))
     }
 
-    /// A new phone (a device of its own): an installation signed in, its library provisioned and attached.
-    static func attach(_ world: ExchangeWorld, name: String) async throws -> DevicePhone {
+    /// A new phone (a device of its own): an installation signed in, its library provisioned and attached. `protocol1`: the
+    /// server it sees speaks protocol 1 only (`Protocol1Server`).
+    static func attach(_ world: ExchangeWorld, name: String, protocol1: Bool = false) async throws -> DevicePhone {
         let secrets = MemoryServerSecrets()
         let nonce = ContractIdentity.randomUUID()
         let installation = try await world.server.signIn(nonce: nonce)
@@ -80,15 +82,19 @@ final class DevicePhone: @unchecked Sendable {
             libraryID: libraryID, serverURL: world.server.base.absoluteString, serverID: "test", accountID: installation.accountID,
             namespace: installation.namespace, username: "alice", installID: installation.installID, deviceMarker: try secrets.deviceMarker()))
         try secrets.saveInstallation(.init(transportNonce: nonce, token: token, device: device), library: libraryID, install: installation.installID)
-        let client = ServerClient(address: ServerAddress(entered: world.server.base.absoluteString)!)
+        let http: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport(requestTimeout: HTTPServerExchangeTransport.requestTimeout)
+        let client = protocol1 ? ServerClient(address: ServerAddress(entered: world.server.base.absoluteString)!, transport: Protocol1Server(http))
+            : ServerClient(address: ServerAddress(entered: world.server.base.absoluteString)!)
         let snapshot = try await ServerAttachSnapshotDownload(client: client, token: token, installID: installation.installID,
                                                               folder: location.staging!.appendingPathComponent("attach")).run()
         let vault = MemoryCredentialVault()
-        let transport = ProxyTransport(HTTPServerExchangeTransport(base: world.server.base, token: { token }))
+        let transport = ProxyTransport(HTTPServerExchangeTransport(base: world.server.base, transport: protocol1 ? Protocol1Server(http) : http,
+                                                                   token: { token }))
         try await ServerExchangeAttachApplier(vault: { vault }, transport: { _ in transport })
             .apply(snapshot, to: ServerAttachmentTarget(location: location, libraryID: libraryID, installID: installation.installID,
                                                         token: token, client: client))
-        return try DevicePhone(name: name, libraryID: libraryID, location: location, secrets: secrets, vault: vault, server: world.server)
+        return try DevicePhone(name: name, libraryID: libraryID, location: location, secrets: secrets, vault: vault, server: world.server,
+                               protocol1: protocol1)
     }
 
     /// Where a copy's Keychain comes from.
@@ -157,7 +163,7 @@ final class DevicePhone: @unchecked Sendable {
             let nonce = target.transportNonce ?? saved ?? ContractIdentity.randomUUID()
             do {
                 let answer = try await client.signIn(username: "alice", password: password, installID: target.installID,
-                                                     transportNonce: nonce, device: Self.device)
+                                                     transportNonce: nonce, device: Self.device, protocolVersion: try await client.info().protocolVersion)
                 try secrets.saveInstallation(.init(transportNonce: nonce, token: answer.token, device: Self.device), library: libraryID,
                                              install: target.installID)
                 try await engine.resume()
@@ -187,7 +193,7 @@ final class DevicePhone: @unchecked Sendable {
 
 /// Recovery's world: the exchange world's server and feeds, with phones on devices of their own.
 extension ExchangeWorld {
-    func device(_ name: String) async throws -> DevicePhone { try await DevicePhone.attach(self, name: name) }
+    func device(_ name: String, protocol1: Bool = false) async throws -> DevicePhone { try await DevicePhone.attach(self, name: name, protocol1: protocol1) }
 
     /// Exchanges every phone twice, then checks each equals a fresh attachment's view (nothing lost or applied twice), the
     /// fresh phone signed in with `password`.

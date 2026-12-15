@@ -201,11 +201,11 @@ extension FeedLibraryStore {
         }
     }
 
-    /// Unsent changes: outbox entries without a receipt, drafts, and facts parked behind changes another device may
-    /// restore (PROTOCOL §15.5 "changes not yet synchronized").
-    public func serverUnsentChanges() throws -> Int {
-        return Int(try database.scalar("SELECT (SELECT count(*) FROM ntp_outbox WHERE receipt IS NULL) + (SELECT count(*) FROM ntp_drafts) + (SELECT count(*) FROM ntp_retained WHERE CAST(lineage AS TEXT) LIKE '%\"parked\"%')"))
-    }
+    /// Unsent changes (`ServerUnsent`, PROTOCOL §15.5 "changes not yet synchronized").
+    public func serverUnsentChanges() throws -> Int { try ServerUnsent.count(database) }
+
+    /// The op IDs of the unsent changes (`ServerUnsent`).
+    func serverUnsentOps() throws -> Set<String> { try ServerUnsent.ops(database) }
 
     /// Persists a framed entry's framing before any part of it is sent (PROTOCOL §6.10: never reframed). Returns the stored
     /// framing: an existing one is kept.
@@ -275,6 +275,20 @@ extension FeedLibraryStore {
 
     /// `refusedProtocol`: with `version_unsupported` for a whole request, the newest protocol version the server
     /// reported (which side needs updating, PROTOCOL §15.5); every other pause, and resuming, clear it, and what was refused.
+    /// The library continues on `installID`, another library's installation of the account (PROTOCOL §17.16, undo by restore),
+    /// which acknowledged nothing of this library's: it recovers as after a restore (`lineage_mismatch`) before anything is
+    /// sent, so its transition takes a successor of that installation and renumbers the outbox onto it (PROTOCOL §6.10, §6.11).
+    /// What belonged to its earlier installation's transition, recovery or version pause goes with it: the recovery starts
+    /// afresh on the new one.
+    func handOverServerInstallation(_ installID: String) throws {
+        try database.transaction {
+            try database.execute("""
+                UPDATE ntp_library SET install_id = ?, acked_install_seq = 0, pause_reason = ?, transition = NULL, recovery = NULL,
+                    protocol_version = NULL, version_refusals = NULL WHERE id = 1
+                """, [.text(installID), .text(ServerPauseReason.lineageMismatch.rawValue)])
+        }
+    }
+
     func setServerPause(_ reason: ServerPauseReason?, refusedProtocol: Int? = nil) throws {
         try syncTransactions(ServerTransactionKind.bookkeeping) { try database.transaction {
             try database.execute("UPDATE ntp_library SET pause_reason = ?, protocol_version = ?, version_refusals = NULL WHERE id = 1",

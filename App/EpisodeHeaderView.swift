@@ -188,6 +188,7 @@ private final class EpisodeHeaderActionButton: UIButton {
     }
     required init?(coder: NSCoder) { fatalError() }
     func updateProgress(_ value: Float?, indeterminate: Bool) {
+        accessibilityValue = indeterminate ? Appearance.text("queued_label") : nil
         ring.isHidden = value == nil
         if let value { ring.update(value, indeterminate: indeterminate) }
     }

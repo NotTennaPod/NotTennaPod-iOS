@@ -256,6 +256,12 @@ struct NavigationCountersViewTests {
         try await withFixture() { fixture in
             try await mounted(fixture, rtl: rightToLeft) { controller in
                 try await expectCounters(0, controller)
+                // The count can arrive before the window has propagated the test's direction to the bar.
+                try await wait("Inbox button laid out in the requested direction") {
+                    controller.view.window?.layoutIfNeeded()
+                    guard let button = try? inboxButton(controller), button.window != nil else { return false }
+                    return button.effectiveUserInterfaceLayoutDirection == (rightToLeft ? .rightToLeft : .leftToRight)
+                }
                 let button = try inboxButton(controller), badge = try badge(controller)
                 let iconMidX = button.bounds.midX, iconTop: CGFloat = 10
                 if rightToLeft { #expect(abs(badge.frame.maxX - iconMidX) <= 1, "RTL: the pill ends at the icon centre") }

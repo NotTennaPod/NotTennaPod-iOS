@@ -3,7 +3,7 @@ import Foundation
 /// What a spooled snapshot was asked for (PROTOCOL §6.4): a spool is resumed or reused only for exactly the same request.
 /// The library folder already fixes the server and the account.
 struct ServerSnapshotIdentity: Codable, Equatable, Sendable {
-    /// `attach`, `upgrade` (Force full synchronization) or `recovery`.
+    /// `attach`, `upgrade` (Force full synchronization), `recovery` or `state` (a reconnection's, PROTOCOL §17.11).
     var mode: String
     var installID: String
     var recoveryID: String?
@@ -12,9 +12,11 @@ struct ServerSnapshotIdentity: Codable, Equatable, Sendable {
     var epoch: Int64?
     /// Nil: every field group.
     var fieldGroups: [String]?
+    /// A `state` snapshot's `since`, the encoded cursor it was asked from.
+    var since: String?
 
     enum CodingKeys: String, CodingKey {
-        case mode, installID = "install_id", recoveryID = "recovery_id", logID = "log_id", epoch, fieldGroups = "field_groups"
+        case mode, installID = "install_id", recoveryID = "recovery_id", logID = "log_id", epoch, fieldGroups = "field_groups", since
     }
 }
 

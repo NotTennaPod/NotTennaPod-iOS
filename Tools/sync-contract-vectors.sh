@@ -32,13 +32,22 @@ destination="$root/TestSupport/Contract/vectors"
 
 # The contract suites the host tests use (PROTOCOL §15.1) and the feed parser vectors.
 # mac and time_normalization are server-only and not copied. The rule vectors are below.
-suites="canonical_json causal_order content_hash cursor digest_chain guid ids length_prefixed parts
+suites="canonical_json causal_order content_hash cursor digest_chain guid ids latest_listening length_prefixed parts
 queue_between queue_compare queue_parse queue_sort strip_userinfo url"
 
 files=""
 for suite in $suites; do files="$files $suite.json"; done
 files="$files feed_values.json feed_date_symbols.json"
+# The protocol-2 suites a phone computes (PROTOCOL §17, CONTRACT "Protocol 2 vectors"): the reconnection, the `state`
+# snapshot, the recovery fork and cut coverage on a phone that prunes.
+files="$files absence.json state_snapshot.json recovery_fork.json cut_coverage.json"
 for path in "$source"/feeds/*; do files="$files feeds/$(basename "$path")"; done
+# The library export's vectors (PROTOCOL §11.7), and the Android files the server imports for the phone and server
+# exports to be compared (the import fixtures and the export-table file).
+for path in "$source"/export/*.json; do files="$files export/$(basename "$path")"; done
+for path in "$source"/import/*.db "$source"/import-table/*.db; do
+    files="$files $(basename "$(dirname "$path")")/$(basename "$path")"
+done
 
 # The rule vectors the record applier projects (episode.leave, PROTOCOL §8.4), in TestSupport/Contract/rules,
 # taken from the server commit the host agreement tests run against (TestSupport/Server/server-version.txt), so the
@@ -75,7 +84,7 @@ if [ "$check" -eq 1 ]; then
             echo "differs from the server: $file"; status=1
         fi
     done
-    for path in "$destination"/*.json "$destination"/feeds/*; do
+    for path in "$destination"/*.json "$destination"/feeds/* "$destination"/export/* "$destination"/import/* "$destination"/import-table/*; do
         file=${path#"$destination/"}
         if [ ! -f "$source/$file" ]; then echo "not in the server: $file"; status=1; fi
     done
@@ -92,7 +101,7 @@ if [ -n "$changed" ]; then
     echo "the server's vectors have uncommitted changes:"; echo "$changed"; exit 1
 fi
 rm -rf "$destination"
-mkdir -p "$destination/feeds"
+mkdir -p "$destination/feeds" "$destination/export" "$destination/import" "$destination/import-table"
 for file in $files; do cp "$source/$file" "$destination/$file"; done
 (cd "$destination" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | xargs shasum -a 256 > ../SHA256SUMS)
 (cd "$server" && git rev-parse HEAD) > "$root/TestSupport/Contract/server-commit.txt"

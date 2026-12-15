@@ -182,14 +182,9 @@ import Testing
                 }
             case .cancelDownload:
                 guard let job = random.pick(try await store.downloadJobs()) else { return false }
-                // Cancelling a download its request queued takes the episode out of the queue again (Android's
-                // `DownloadServiceInterface.cancel` with enqueue on download): a removal of a queued episode.
-                let queued = try await store.queue().contains { $0.id == job.episodeID }
-                let enqueuedByDownload = try await store.downloadJobs(activeOnly: false).contains { $0.source == job.source && $0.enqueuedByDownload }
                 _ = try await store.cancelDownload(id: job.id)
                 if let wire = try await wire(side, job.episodeID) {
                     reference.cancelTransfer(wire, side: side.name)
-                    if queued && enqueuedByDownload && job.state.isActive { reference.queued(wire, false, side: side.name) }
                 }
             case .downloadFinish:
                 // A transfer that finishes: its file attached and the job completed (the episode downloaded). Without an
@@ -294,11 +289,7 @@ import Testing
                 await side.install()
             case .forceFull:
                 await side.phone.engine.requestFullSynchronization()
-                let report = await side.phone.engine.forceFullSynchronization()
-                notePaths(report)
-                // Counted only when a full reprojection was published, not on an exchange without an error.
-                if report.reprojected { note("path full publication") }
-                try await observe(side)
+                try await synchronize(side)
             case .crash: try await crash(on: side, episode: episode)
             case .guidChange: return try await changeGUID(side)
             case .restore: return try await restoreAndRecover()
@@ -315,6 +306,21 @@ import Testing
             return true
         }
 
+        /// Like the foreground scheduler, resume an owed full sync. Ordinary exchanges alone cannot
+        /// publish its snapshot, so later commits would stay behind the snapshot's head.
+        func synchronize(_ side: Side) async throws {
+            if await side.phone.engine.fullSynchronizationRequested() {
+                let report = await side.phone.engine.forceFullSynchronization()
+                #expect(report.error == nil, "\(side.name): \(report.error ?? "")")
+                #expect(report.pause == nil, "\(side.name): paused \(String(describing: report.pause))")
+                notePaths(report)
+                if report.reprojected { note("path full publication") }
+            } else {
+                await side.phone.exchange()
+            }
+            try await observe(side)
+        }
+
         /// The semantic oracle at a quiescent point.
         func checkSemantics(final: Bool) async throws {
             guard let reader else { return }
@@ -329,7 +335,7 @@ import Testing
                 }
                 guard behind else { break }
                 for side in sides {
-                    await side.phone.exchange(); try await observe(side)
+                    try await synchronize(side)
                     try await verify("an exchange to the read API's head of \(side.name) after step \(steps)")
                 }
             }
@@ -781,7 +787,7 @@ import Testing
                     // Every quiescing exchange is verified like a step.
                     for _ in 0..<2 {
                         for side in run.sides {
-                            await side.phone.exchange(); try await run.observe(side)
+                            try await run.synchronize(side)
                             try await run.verify("a quiescing exchange of \(side.name) after step \(run.steps)")
                         }
                     }
@@ -804,7 +810,7 @@ import Testing
             try await run.verify("the players left")
             for _ in 0..<2 {
                 for side in run.sides {
-                    await side.phone.exchange(); try await run.observe(side)
+                    try await run.synchronize(side)
                     try await run.verify("a final exchange of \(side.name)")
                 }
             }
@@ -845,6 +851,31 @@ import Testing
             }
         } } catch is CaptureFailure {}
         return outcome!
+    }
+
+    @Test func aFullSyncAfterAnInterruptedPullDoesNotHideLaterEpisodes() async throws {
+        try await ExchangeWorld.run { world in
+            let (a, b, _, ids, podcast) = try await ServerExchangeConcurrencyTests.twoPhones(world)
+            // The saved pull predates the favorite that Force full synchronization pushes before its snapshot.
+            await a.engine.setCrashPoint(ServerExchangePushPullTests.crashOnce(at: "pull.spooled"))
+            try #require(await a.engine.exchange().error == "InjectedCrash()")
+            try await a.relaunch()
+            let run = Run(world: world, a: Side(a), b: Side(b), seed: 6)
+            run.reader = try await ServerReadOracle(world.server)
+            for side in run.sides { await side.install() }
+            try await run.favorite(run.a, ids[0], true)
+            _ = try await run.perform(.forceFull, on: run.a)
+            // A new release arrives after the snapshot. The phones must finish the repair and catch up.
+            world.setFeed("/one.xml", ("One", "one", 6))
+            _ = try await b.transport.server.send("POST", "v1/refresh", body: ["podcast_id": .string(podcast)])
+            try await ServerExchangeConcurrencyTests.waitForInbox(b, count: 1)
+            try await run.observe(run.b)
+            do { try await run.checkSemantics(final: true) } catch is CaptureFailure {}
+            #expect(run.problems.isEmpty, "\(run.problems)")
+            #expect(try await a.store.feeds().flatMap(\.episodes).contains { $0.details.title == "One 6" })
+            #expect(try await a.store.episode(id: ids[0])?.userState.isFavorite == true)
+            #expect(await !a.engine.fullSynchronizationRequested())
+        }
     }
 
     @Test(arguments: Self.seeds) func everyTransactionOfASeededSequenceMatchesTheOracle(seed: UInt64) async throws {

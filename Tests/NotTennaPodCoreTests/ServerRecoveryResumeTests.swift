@@ -65,7 +65,8 @@ import Testing
                 (body["entries"]?.arrayValue ?? []).map { "\($0["kind"]?.stringValue ?? "")/\($0["op_id"]?.stringValue ?? $0["decision_id"]?.stringValue ?? "")" }
             }
             #expect(keys.count == Set(keys).count, "every entry inventoried exactly once")
-            #expect(keys.count > 60)
+            // Protocol 2 inventories what follows the fork (PROTOCOL §17.14): the 60 changes after the backup.
+            #expect(keys.count >= 60)
             let recovery = try await Recovery.recovery(b)
             #expect(recovery?.finished == true && recovery?.complete == true)
         }
@@ -206,7 +207,9 @@ import Testing
             #expect(waiting.waitingForPause && waiting.error == nil, "\(waiting)")
             let spool = try #require(b.location.staging).appendingPathComponent("recovery")
             #expect(ServerSnapshotSpool.manifest(in: spool)?.complete == true)
-            #expect((ServerSnapshotSpool.manifest(in: spool)?.records ?? 0) > local, "the incoming library is the larger one")
+            // Protocol 2's catch-up from the fork is a delta, staged over this library: what staging writes is the larger.
+            let incoming = ServerSnapshotSpool.manifest(in: spool)
+            #expect((incoming?.records ?? 0) + (incoming?.identity.since != nil ? local : 0) > local, "the incoming library is the larger one")
             log.reset()
             let staged = Staged()
             await b.engine.setCrashPoint { if $0 == "full.staged" { staged.add() } }

@@ -66,6 +66,141 @@ struct BackgroundMediaDownloadsViewTests {
         }
     }
 
+    @Test func redirectedPartialResumesAtItsVerifiedResourceAndRecoversFromExpiredLinks() async throws {
+        let server = try await LoopbackHTTPServer.start { request in
+            if request.path == "/episode" { return .init(status: 302, headers: ["Location": "/cdn"], body: Data()) }
+            if request.path == "/expired" { return .init(status: 403, body: Data()) }
+            return Self.respond(request)
+        }
+        defer { server.stop() }
+        try await environment { downloads, directory in
+            let source = URL(string: "http://127.0.0.1:\(server.url.port!)/episode")!
+            for path in ["/cdn", "/expired"] {
+                let destination = directory.appendingPathComponent("episode.media")
+                try Self.media.prefix(1_000_000).write(to: destination)
+                let resource = try #require(URL(string: path, relativeTo: source)?.absoluteURL)
+                let identity = MediaDownloadRepresentation(resource: resource, entityTag: Self.tag, total: Int64(Self.media.count))
+                let before = server.requests.count
+                _ = try await downloads.download(.init(source: source.absoluteString, destination: destination,
+                                                       representation: identity), userAgent: "AntennaPod/9.9.9")
+                #expect(try sha(destination) == SHA256.hash(data: Self.media))
+                let requests = server.requests.dropFirst(before)
+                #expect(requests.first?.path == path)
+                #expect(requests.first?.headers["range"] == "bytes=1000000-" && requests.first?.headers["if-range"] == Self.tag)
+                if path == "/expired" { #expect(requests.last?.path == "/cdn" && requests.last?.headers["range"] == nil) }
+            }
+        }
+    }
+
+    @Test func anUnansweredRequestTimesOutAndRetriesInTheForeground() async throws {
+        let failureTime = Mutex<Duration?>(nil)
+        // Even if iOS reconnects, the server stays silent until the worker reports the failure.
+        let server = try await LoopbackHTTPServer.start { request in
+            failureTime.withLock { $0 != nil } ? Self.respond(request) : nil
+        }
+        defer { server.stop() }
+        try await environment { downloads, directory in
+            let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
+            let episode = ParsedEpisode(identifier: "1", title: "Episode", media: .init(url: server.url.absoluteString, size: 0))
+            _ = try await store.insert(.init(feed: .init(format: .rss, title: "Downloads", episodes: [episode]),
+                source: server.url.absoluteString, responseURL: server.url, validator: nil, permanentRedirectURL: nil))
+            let job = try #require(try await store.requestDownload(episodeID: 1, directory: directory))
+            let monitor = DownloadNetworkMonitor(startMonitoring: false)
+            monitor.update(.init(connected: true, metered: false, cellular: false))
+            let router = MediaDownloadRouter(foreground: MediaDownloadTransfer(), background: downloads,
+                                             userAgent: "AntennaPod/9.9.9", proxyConfigured: { false })
+            // Advance only the retry delay. The idle timeout runs in real time.
+            let clock = Mutex(Date())
+            let worker = MediaDownloadWorker(store: store, transfer: router, clock: { clock.withLock { $0 } },
+                wait: { delay in clock.withLock { $0.addTimeInterval(delay) } }, network: monitor,
+                duration: { _ in nil }, artwork: { _ in false })
+            let start = ContinuousClock.now
+            let transfer = Task {
+                try await worker.run(id: job.id, attemptFailed: { failed, failure in
+                    #expect(failure == .connection && failed.retryAt != nil)
+                    #expect(!server.requests.isEmpty)
+                    failureTime.withLock { $0 = start.duration(to: .now) }
+                })
+            }
+            let deadline = Task {
+                try await Task.sleep(for: .seconds(48))
+                transfer.cancel()
+            }
+            defer { deadline.cancel() }
+            let outcome = try await transfer.value
+            let saved = try await store.downloadJob(id: job.id)
+            try await store.close()
+            let elapsed = try #require(failureTime.withLock { $0 })
+            #expect(elapsed >= .seconds(28) && elapsed < .seconds(45))
+            #expect(outcome == .completed && saved?.attempts == 2)
+            #expect(try sha(job.destination) == SHA256.hash(data: Self.media))
+        }
+    }
+
+    @Test func silentBackgroundTransferTimesOutAndRetriesFromItsPartialFile() async throws {
+        let first = Mutex(true)
+        let server = try await LoopbackHTTPServer.start { request in
+            if first.withLock({ value in defer { value = false }; return value }) {
+                return .init(headers: ["ETag": Self.tag, "Accept-Ranges": "bytes", "Content-Length": String(Self.media.count)],
+                             body: Self.media.prefix(1_200_000), keepConnectionOpen: true, includeAutomaticContentLength: false)
+            }
+            return Self.respond(request)
+        }
+        defer { server.stop() }
+        try await environment { downloads, directory in
+            let destination = directory.appendingPathComponent("episode.media")
+            try Data().write(to: destination)
+            let input = MediaDownloadRequest(source: server.url.absoluteString, destination: destination)
+            let start = ContinuousClock.now
+            let transfer = Task { try await downloads.download(input, userAgent: "AntennaPod/9.9.9") }
+            let deadline = Task {
+                try await Task.sleep(for: .seconds(48))
+                transfer.cancel()
+            }
+            defer { deadline.cancel() }
+            do {
+                _ = try await transfer.value
+                Issue.record("A silent attempt should report the connection failure before retrying")
+            } catch {
+                try #require(MediaDownloadFailure(error) == .connection)
+                #expect(start.duration(to: .now) >= .seconds(28))
+            }
+            _ = try await downloads.download(input, userAgent: "AntennaPod/9.9.9")
+            #expect(server.requests.last?.headers["range"] != nil)
+            #expect(try sha(destination) == SHA256.hash(data: Self.media))
+        }
+    }
+
+    @Test func aSlowTransferKeepsGoingPastTheIdleLimit() async throws {
+        let server = try await LoopbackHTTPServer.start { _ in
+            .init(headers: ["Content-Length": String(Self.media.count)], body: Self.media.prefix(1_200_000),
+                  keepConnectionOpen: true, includeAutomaticContentLength: false)
+        }
+        defer { server.stop() }
+        try await environment { downloads, directory in
+            let destination = directory.appendingPathComponent("episode.media")
+            try Data().write(to: destination)
+            let input = MediaDownloadRequest(source: server.url.absoluteString, destination: destination)
+            let transfer = Task { try await downloads.download(input, userAgent: "AntennaPod/9.9.9") }
+            defer { transfer.cancel() }
+            let deadline = ContinuousClock.now + .seconds(300)
+            while server.sentResponseCount == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            try #require(server.sentResponseCount == 1)
+            // The host trickles 500 bytes every eight seconds. The response lasts longer than
+            // the 30-second idle timeout, with no gap long enough to count as a stall.
+            var sent = 1_200_000
+            for part in 1...4 {
+                try await Task.sleep(for: .seconds(8))
+                let end = part == 4 ? Self.media.count : sent + 500
+                try await server.appendResponseBody(Self.media.subdata(in: sent..<end), isFinal: part == 4)
+                sent = end
+            }
+            _ = try await transfer.value
+            #expect(server.requests.count == 1)
+            #expect(try sha(destination) == SHA256.hash(data: Self.media))
+        }
+    }
+
     @Test func partialFileResumesWithRangeAndStrongValidator() async throws {
         let server = try await LoopbackHTTPServer.start { Self.respond($0) }
         defer { server.stop() }
@@ -239,9 +374,7 @@ struct BackgroundMediaDownloadsViewTests {
             try #require(received.withLock { $0 } >= 1_200_000)
             first.cancel()
             await #expect(throws: CancellationError.self) { try await first.value }
-            let resumeFile = BackgroundMediaDownloads.Files(destination: destination).resumeFile
-            let saved = ContinuousClock.now + .seconds(10)
-            while !FileManager.default.fileExists(atPath: resumeFile.path), ContinuousClock.now < saved { try await Task.sleep(for: .milliseconds(20)) }
+            // A recovered connection can start the next attempt as soon as cancellation returns.
             _ = try await downloads.download(.init(source: source, destination: destination, networkConstraint: .connected),
                                              userAgent: "AntennaPod/9.9.9")
             #expect(try sha(destination) == SHA256.hash(data: Self.media))

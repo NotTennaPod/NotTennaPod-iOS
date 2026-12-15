@@ -301,7 +301,7 @@ extension FeedLibraryStore {
             try database.execute("DELETE FROM playback_session WHERE episode_id = ?", [.integer(episodeID)])
             try database.execute("DELETE FROM playback_selection WHERE episode_id = ?", [.integer(episodeID)])
             // A server library flushes and closes the episode's sessions, and clears its pending transition (PROTOCOL §8).
-            try journalPositionReset(episodeID: episodeID, now: try milliseconds(Date()))
+            try closePlaybackLocally(episodeID: episodeID, now: try milliseconds(Date()))
             try Task.checkCancellation()
         }
     }

@@ -9,6 +9,7 @@ request headers, passwords, or session cookies.
 
 from __future__ import annotations
 
+from fixture_ports import PORTS
 import base64
 import copy
 import hmac
@@ -24,7 +25,7 @@ from fixture_range import byte_span, range_spec
 
 
 HOST = "127.0.0.1"
-PORT = 18812
+PORT = PORTS["synchronization"]
 PASSWORD = "fixture-password"
 COOKIE_NAME = "fixture_session"
 INITIAL_CURSOR = 1_800_000_000

@@ -74,6 +74,10 @@ enum HTTPDate {
 }
 
 public struct MediaDownloadRequest: Sendable {
+    /// AntennaPod's read timeout, shared by both transfer engines.
+    static let idleTimeout: TimeInterval = 30
+    /// Nil off screen. A standalone request stays in the foreground for its lifetime.
+    var foregroundSince: @Sendable () -> ContinuousClock.Instant? = { [created = ContinuousClock.now] in created }
     public var source: String
     public var destination: URL
     public var credentials: FeedCredentials?
@@ -147,9 +151,7 @@ public final class MediaDownloadTransfer: Sendable {
                          progress: @escaping @Sendable (MediaDownloadProgress) -> Void = { _ in }) async throws -> MediaDownloadResult {
         do { return try await transfer(input, progress: progress) }
         catch {
-            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
-                throw CancellationError()
-            }
+            try Task.checkCancellation()
             throw error
         }
     }
@@ -176,7 +178,7 @@ public final class MediaDownloadTransfer: Sendable {
         var representation = input.representation.flatMap { $0.isValid ? $0 : nil }
         if representation == nil || representation?.total.map({ offset > $0 }) == true { offset = 0; representation = nil }
         var expectedTotal = offset > 0 ? representation?.total : nil
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: MediaDownloadRequest.idleTimeout)
         // UNMETERED: neither an expensive nor a Low Data network, as the background session's requests.
         request.allowsExpensiveNetworkAccess = input.networkConstraint == .connected
         request.allowsConstrainedNetworkAccess = input.networkConstraint == .connected
@@ -456,7 +458,7 @@ private final class MediaTransferDelegate: NSObject, URLSessionDataDelegate, Sen
                 if let failure = state.failure { throw failure }
                 guard let response = state.response else { throw error ?? URLError(.badServerResponse) }
                 guard let file = state.file else { return .success((response, nil)) }
-                if (error as? URLError)?.code == .cancelled { throw CancellationError() }
+                if let error, (error as? URLError)?.code == .cancelled { throw error }
                 if let expected = state.responseEnd, expected != state.received {
                     throw MediaDownloadError.wrongSize(expected: expected, received: state.received)
                 }
@@ -487,7 +489,7 @@ private final class MediaDownloadSessions: Sendable {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.urlCache = nil; configuration.urlCredentialStorage = nil
             configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            configuration.timeoutIntervalForRequest = 30
+            configuration.timeoutIntervalForRequest = MediaDownloadRequest.idleTimeout
             configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
             configuration.httpMaximumConnectionsPerHost = 8; configuration.waitsForConnectivity = false
             try proxy.apply(to: configuration, scheme: scheme)

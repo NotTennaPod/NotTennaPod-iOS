@@ -4,7 +4,7 @@ import XCTest
 final class PlaybackVideoFailureJourneyTests: XCTestCase {
     @MainActor func testVideoStreamErrorThenRetryRetainsSelectedEpisode() async throws {
         continueAfterFailure = false
-        let base = ProcessInfo.processInfo.environment["PLAYBACK_VIDEO_FIXTURE_URL"] ?? "http://127.0.0.1:59421"
+        let base = ProcessInfo.processInfo.environment["PLAYBACK_VIDEO_FIXTURE_URL"] ?? fixtureURL("playback-video")
         let app = XCUIApplication(), identity = UUID().uuidString
         app.launchArguments = ["-test-library-id", identity, "-test-muted-playback"]
         app.launch(); defer { app.terminate() }

@@ -4,6 +4,7 @@
 Never logs credentials or TLS plaintext. This is a network-dependent protocol
 probe, not a replacement for deterministic behavior tests.
 """
+from fixture_ports import PORTS
 import argparse
 import asyncio
 import base64
@@ -15,8 +16,8 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--report', type=Path, required=True)
-parser.add_argument('--http-port', type=int, default=18790)
-parser.add_argument('--socks-port', type=int, default=18791)
+parser.add_argument('--http-port', type=int, default=PORTS["proxy"])
+parser.add_argument('--socks-port', type=int, default=PORTS["socks"])
 parser.add_argument('--media', type=Path)
 parser.add_argument('--live-media', type=Path)
 parser.add_argument('--hls', type=Path)

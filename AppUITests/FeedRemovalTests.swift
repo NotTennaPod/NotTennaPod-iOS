@@ -8,7 +8,7 @@ final class FeedRemovalTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
+        app.subscribe(to: fixtureURL("listening") + "/feed.xml")
         XCTAssertTrue(app.buttons["feedListMore"].waitForExistence(timeout: 10))
         app.buttons["feedListMore"].tap(); app.buttons["removeArchiveFeed"].tap()
         XCTAssertTrue(app.buttons["removeFeedNext"].waitForExistence(timeout: 5))

@@ -40,7 +40,7 @@ import XCTest
     }
 
     private func requestCount(_ path: String) async throws -> Int {
-        let (data, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18774/counts")!)
+        let (data, _) = try await URLSession.shared.data(from: URL(string: fixtureURL("preview") + "/counts")!)
         return try JSONDecoder().decode([String: Int].self, from: data)[path] ?? 0
     }
 
@@ -80,7 +80,7 @@ import XCTest
     /// app: a website with one feed link opens that feed's preview.
     func testSafariFeedLinkAndShareExtensionOpenThePreview() {
         launch()
-        let safari = openInSafari("http://127.0.0.1:18774" + path("safari"))
+        let safari = openInSafari(fixtureURL("preview") + path("safari"))
         let open = safari.buttons["Open"]
         // Safari loads the link (slowly on a fresh Simulator) and may then ask before handing it over: wait for the
         // question or the app's preview, whichever comes (the app's state can still read foreground under Safari).
@@ -96,7 +96,7 @@ import XCTest
         waitForPreview()
         closePreview()
 
-        _ = openInSafari("http://127.0.0.1:18820/pages/website-one-link.html?run=" + run)
+        _ = openInSafari(fixtureURL("discovery") + "/pages/website-one-link.html?run=" + run)
         let menu = safari.buttons["MoreMenuButton"]
         XCTAssertTrue(menu.waitUntilExists(timeout: 15), safari.debugDescription); menu.tapWhenSettled()
         let share = safari.buttons["ShareButton"]
@@ -125,7 +125,7 @@ import XCTest
         app.buttons["Queue"].firstMatch.tapWhenSettled()
         screenTitle("Queue")
         let first = path("text-first"), second = path("text-second")
-        openSharedText("Listen to this: http://127.0.0.1:18774\(first), and http://127.0.0.1:18774\(second) too!")
+        openSharedText("Listen to this: \(fixtureURL("preview"))\(first), and \(fixtureURL("preview"))\(second) too!")
         waitForPreview()
         closePreview()
         screenTitle("Queue")
@@ -136,7 +136,7 @@ import XCTest
         // ShareUtils.shareFeedLink text: "<title>\n\nhttps://antennapod.org/deeplink/subscribe/?url=<URLEncoder
         // (feed) with htt → %68%74%74>&title=<URLEncoder(title)>".
         let shared = path("text-antennapod")
-        let encodedFeed = ("http://127.0.0.1:18774" + shared).addingPercentEncoding(withAllowedCharacters:
+        let encodedFeed = (fixtureURL("preview") + shared).addingPercentEncoding(withAllowedCharacters:
             CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._*"))!
             .replacingOccurrences(of: "htt", with: "%68%74%74")
         openSharedText("Planet Money: The Indicator\n\nhttps://antennapod.org/deeplink/subscribe/?url=" + encodedFeed
@@ -247,14 +247,14 @@ import XCTest
         screenTitle("Queue")
         for scheme in ["itpc", "pcast", "feed", "antennapod-subscribe"] {
             XCUIDevice.shared.leaveApp()
-            openFromSystem("\(scheme)://127.0.0.1:18774" + path(scheme))
+            openFromSystem("\(scheme)://127.0.0.1:\(fixturePort("preview"))" + path(scheme))
             waitForPreview()
             closePreview()
             screenTitle("Queue") // the page under the preview is untouched
         }
         // Cold: the app is not running when the link arrives.
         app.terminate()
-        app.open(URL(string: "itpc://127.0.0.1:18774" + path("cold"))!)
+        app.open(URL(string: "itpc://127.0.0.1:\(fixturePort("preview"))" + path("cold"))!)
         waitForPreview()
         closePreview()
     }

@@ -9,7 +9,8 @@ import Testing
 @Suite(.serialized) struct ServerSaveWorkTests {
     /// The most statements and VM steps one save of each class made on the frozen baseline.
     static let plainBaseline = (statements: 54, steps: Int64(3340))
-    static let checkpointBaseline = (statements: 83, steps: Int64(5338))
+    // Maintaining ntp_pending_listening for a checkpoint’s overlays adds 29 VM steps.
+    static let checkpointBaseline = (statements: 83, steps: Int64(5367))
     /// Context reads a recorded save may add: the write seam's (what its transaction runs uses that copy).
     static let contextReads = 1
 

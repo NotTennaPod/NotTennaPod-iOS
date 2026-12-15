@@ -11,7 +11,7 @@ final class EpisodeDetailsScrollTests: XCTestCase {
                                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/episode-constrained.xml")
+        app.subscribe(to: fixtureURL("listening") + "/episode-constrained.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         let notes = app.webViews["episodeShownotes"]
         XCTAssertTrue(notes.waitUntilExists(timeout: 10))

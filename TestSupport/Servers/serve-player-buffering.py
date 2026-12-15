@@ -1,4 +1,5 @@
 """Gated loopback-only MP3 stream; each test UUID owns an independent byte budget."""
+from fixture_ports import PORTS
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
@@ -28,7 +29,7 @@ class Handler(BaseHTTPRequestHandler):
                 condition.notify_all()
             self.reply('application/json', b'{}')
         elif url.path == '/feed.xml' and hls:
-            self.reply('application/rss+xml', (f'<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Buffer parity</title><description>Controlled HLS stream</description><item><guid>{run}</guid><title>Gated HLS stream</title><enclosure url="http://127.0.0.1:18808/hls/{run}/index.m3u8" type="application/vnd.apple.mpegurl" length="0"/><podcast:chapters url="http://127.0.0.1:18808/chapters.json?kind=hls" type="application/json+chapters"/></item></channel></rss>').encode())
+            self.reply('application/rss+xml', (f'<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Buffer parity</title><description>Controlled HLS stream</description><item><guid>{run}</guid><title>Gated HLS stream</title><enclosure url="http://127.0.0.1:{self.server.server_port}/hls/{run}/index.m3u8" type="application/vnd.apple.mpegurl" length="0"/><podcast:chapters url="http://127.0.0.1:{self.server.server_port}/chapters.json?kind=hls" type="application/json+chapters"/></item></channel></rss>').encode())
         elif url.path.startswith('/hls/'):
             _, _, run, name = url.path.split('/')
             if name == 'index.m3u8':
@@ -44,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_error(404)
         elif url.path == '/feed.xml':
-            self.reply('application/rss+xml', (f'<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Buffer parity</title><description>Controlled stream</description><item><guid>{run}</guid><title>Gated stream</title><enclosure url="http://127.0.0.1:18808/stream.mp3?run={run}" type="audio/mpeg" length="{len(media)}"/><podcast:chapters url="http://127.0.0.1:18808/chapters.json" type="application/json+chapters"/></item></channel></rss>').encode())
+            self.reply('application/rss+xml', (f'<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Buffer parity</title><description>Controlled stream</description><item><guid>{run}</guid><title>Gated stream</title><enclosure url="http://127.0.0.1:{self.server.server_port}/stream.mp3?run={run}" type="audio/mpeg" length="{len(media)}"/><podcast:chapters url="http://127.0.0.1:{self.server.server_port}/chapters.json" type="application/json+chapters"/></item></channel></rss>').encode())
         elif url.path == '/chapters.json':
             self.reply('application/json', json.dumps({'chapters': [{'startTime': 0, 'title': 'Opening'}, {'startTime': 10, 'title': 'Middle'}, {'startTime': 25, 'title': 'Closing'}]}).encode())
         elif url.path == '/stream.mp3':
@@ -96,4 +97,4 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-ThreadingHTTPServer(('127.0.0.1', 18808), Handler).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', PORTS["player-buffering"]), Handler).serve_forever()

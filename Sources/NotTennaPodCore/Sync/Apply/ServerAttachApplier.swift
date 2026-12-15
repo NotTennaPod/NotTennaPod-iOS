@@ -30,37 +30,10 @@ public struct ServerExchangeAttachApplier: ServerAttachSnapshotApplier {
     }
 
     public func apply(_ snapshot: ServerAttachSnapshot, to library: ServerAttachmentTarget) async throws {
-        let exchange = transport?(library) ?? ServerClientExchangeTransport(client: library.client, token: library.token)
+        let exchange = transport?(library) ?? library.client.exchangeTransport(token: library.token)
         var builder = ServerAttachBuilder(location: library.location, transport: exchange, vault: vault())
         builder.disk = library.disk
         try await builder.build(head: snapshot.head, watermark: snapshot.installWatermark, items: snapshot.forEachItem)
-    }
-}
-
-/// The account client as the exchange's transport, with the installation's token.
-public struct ServerClientExchangeTransport: ServerExchangeTransport {
-    let client: ServerClient
-    let token: String
-
-    public init(client: ServerClient, token: String) { self.client = client; self.token = token }
-
-    public func send(_ method: String, _ path: String, body: ContractJSON?) async throws -> ContractJSON {
-        do { return try await client.send(method, path, body: body, token: token) }
-        catch let error as ServerClientError {
-            switch error {
-            case .unreachable: throw ServerExchangeError.unreachable
-            case .notAServer, .invalidAddress: throw ServerExchangeError.notAServer
-            case .unauthorized, .wrongCredentials: throw ServerExchangeError.server(status: 401, code: "unauthorized", retryAfter: nil)
-            case .forbidden: throw ServerExchangeError.server(status: 403, code: "forbidden", retryAfter: nil)
-            case .rateLimited(let wait): throw ServerExchangeError.server(status: 429, code: "rate_limited", retryAfter: wait)
-            case .busy(let wait): throw ServerExchangeError.server(status: 503, code: "server_busy", retryAfter: wait)
-            case .installationConflict: throw ServerExchangeError.server(status: 409, code: "installation_conflict", retryAfter: nil)
-            case .installationSuperseded: throw ServerExchangeError.server(status: 409, code: "installation_superseded", retryAfter: nil)
-            case .viewExpired: throw ServerExchangeError.server(status: 410, code: "view_expired", retryAfter: nil)
-            case .appNeedsUpdate, .serverNeedsUpdate: throw ServerExchangeError.server(status: 400, code: "version_unsupported", retryAfter: nil)
-            case .server(let status, let code): throw ServerExchangeError.server(status: status, code: code ?? "", retryAfter: nil)
-            }
-        }
     }
 }
 
@@ -132,31 +105,64 @@ struct ServerAttachBuilder {
         func flush() throws {
             if !entries.isEmpty || !decisions.isEmpty { try archive.archive(entries: entries, decisions: decisions, now: now, budget: budget) }
             try database.withWriteBudget(budget) { try database.transaction {
-                for entry in entries where entry.isCausalNode { try Self.addNode(entry.opID, entry.dependencies, to: database) }
-                for decision in decisions { try Self.addNode(decision.decisionID, decision.dependencies, to: database) }
+                for entry in entries where entry.isCausalNode { try Self.addNode(entry.opID, entry.dependencies, published: entry.seq, to: database) }
+                for decision in decisions { try Self.addNode(decision.decisionID, decision.dependencies, published: decision.seq, to: database) }
                 for record in records { try FeedLibraryStore.writeRecord(record, to: database) }
             } }
             report.entries += entries.count; report.decisions += decisions.count; report.records += records.count
             entries.removeAll(keepingCapacity: true); decisions.removeAll(keepingCapacity: true); records.removeAll(keepingCapacity: true)
         }
+        // A `state` snapshot (a protocol-2 server's answer for a compacted account, PROTOCOL §17.11) carries the server's causal
+        // frontier in pages, only the evidence after the recovery floor, each commit's seal, the server's cut answers and its
+        // floor with the stamp: the frontier is the server's, the seals and answers are kept as pulled ones are, and the stamp
+        // is the library's first. A protocol-1 snapshot has none of them: its frontier follows from the archive it carries whole.
+        var frontier: [String]?
+        var seals: [(seq: Int64, seal: ContractJSON?)] = []
         try items { item in
             if let accepted = item["accepted"] { entries.append(try ServerAcceptedEntry(accepted)) }
             else if let decision = item["decision"] { decisions.append(try ServerDecision(decision)) }
             else if let record = item["record"] { records.append(try ServerRecord(record)) }
+            else if let page = item["frontier"]?.arrayValue { frontier = (frontier ?? []) + page.compactMap(\.stringValue) }
+            else if let seal = item["seal"], let seq = seal["seq"]?.integerValue, let digest = seal["digest"]?.stringValue {
+                try archive.holdCommit(seq: seq, digest: digest, seal: seal)
+                seals.append((seq, seal))
+            } else if let answer = item["cut_coverage"] {
+                try archive.recordCutCoverage(answer)
+            } else if let floor = item["floor"], let stamp = floor["sync_stamp"], stamp.objectValue != nil {
+                try archive.setProtocol2Value(.syncStamp, stamp)
+                if let horizon = floor["horizon"], horizon != .null { try archive.setProtocol2Value(.horizon, horizon) }
+            }
             if entries.count + decisions.count + records.count >= batch { try flush() }
         }
         try flush()
+        if let frontier {
+            try database.withWriteBudget(budget) { try database.transaction {
+                try database.execute("UPDATE ntp_nodes SET frontier = 0 WHERE frontier = 1")
+                for chunk in FeedLibraryStore.chunks(frontier) {
+                    try database.execute("INSERT INTO ntp_nodes(node_id, knowledge_clock, publication_seq, frontier, kind) SELECT value, 1, 0, 1, 'pulled' FROM json_each(?) WHERE true ON CONFLICT(node_id) DO UPDATE SET frontier = 1",
+                                         [.text(ContractJSON.array(chunk.map(ContractJSON.string)).canonicalText)])
+                }
+            } }
+        }
+        // A node is published where its seal says (a recovered change later than its receipt), which pruning reads.
+        let positions = FeedLibraryStore.sealPublications(seals)
+        let causal = try archive.causalNodes(Array(positions.keys))
+        if !causal.isEmpty {
+            try database.withWriteBudget(budget) { try database.transaction {
+                try FeedLibraryStore.recordServerPublications(positions.filter { causal.contains($0.key) }, in: database)
+            } }
+        }
         return report
     }
 
-    /// A snapshot node: known at clock 1, on the frontier until something depends on it (snapshot items are in causal
-    /// order, so a node always comes before what depends on it).
-    static func addNode(_ id: String, _ dependencies: [String], to database: LibrarySQLite) throws {
+    /// A snapshot node: known at clock 1, at its receipt's position until its seal names its publication, on the frontier
+    /// until something depends on it (snapshot items are in causal order, so a node always comes before what depends on it).
+    static func addNode(_ id: String, _ dependencies: [String], published: Int64, to database: LibrarySQLite) throws {
         for dependency in dependencies {
             try database.execute("UPDATE ntp_nodes SET frontier = 0 WHERE node_id = ? AND frontier = 1", [.text(dependency)])
         }
-        try database.execute("INSERT INTO ntp_nodes(node_id, knowledge_clock, publication_seq, frontier, kind) VALUES (?, 1, 0, 1, 'pulled') ON CONFLICT(node_id) DO NOTHING",
-                             [.text(id)])
+        try database.execute("INSERT INTO ntp_nodes(node_id, knowledge_clock, publication_seq, frontier, kind) VALUES (?, 1, ?, 1, 'pulled') ON CONFLICT(node_id) DO NOTHING",
+                             [.text(id), .integer(published)])
     }
 
     /// The secrets the snapshot's credential records name (PROTOCOL §6.8).

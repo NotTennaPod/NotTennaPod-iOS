@@ -7,7 +7,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("downloads-controls") + "/feed.xml?session=\(session)")
         var ids: [String: String] = [:]
         for title in ["Unplayed", "Zulu", "Alpha"] {
             let row = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
@@ -75,7 +75,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("downloads-controls") + "/feed.xml?session=\(session)")
         var ids: [String: String] = [:]
         for title in ["Unplayed", "Zulu", "Alpha"] {
             let row = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
@@ -133,7 +133,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("downloads-controls") + "/feed.xml?session=\(session)")
         let row = app.buttons.matching(NSPredicate(format: "label == %@", "Unplayed")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 8))
         let id = String(row.identifier.dropFirst("episode-".count)), action = app.buttons["episode-action-" + String(row.identifier.dropFirst("episode-".count))]
@@ -191,7 +191,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("downloads-controls") + "/feed.xml?session=\(session)")
         let episode = app.buttons.matching(NSPredicate(format: "label == %@", "Unplayed")).firstMatch
         XCTAssertTrue(episode.waitForExistence(timeout: 8))
         let id = String(episode.identifier.dropFirst("episode-".count)), action = app.buttons["episode-action-" + String(episode.identifier.dropFirst("episode-".count))]
@@ -284,7 +284,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback", "-test-restricted-streaming"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18771/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("downloads-controls") + "/feed.xml?session=\(session)")
         let row = app.buttons.matching(NSPredicate(format: "label == %@", "Unplayed")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         let action = app.buttons["episode-action-" + String(row.identifier.dropFirst("episode-".count))]
@@ -357,7 +357,7 @@ final class DownloadsControlsTests: XCTestCase {
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: sheet.frame.midX, dy: sheet.frame.minY - 20)).tap()
     }
     @MainActor private func count(_ session: String) async throws -> Int {
-        let (data, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18771/count?session=\(session)")!)
+        let (data, _) = try await URLSession.shared.data(from: URL(string: fixtureURL("downloads-controls") + "/count?session=\(session)")!)
         return (try JSONSerialization.jsonObject(with: data) as! [String: Int])["count"]!
     }
 }

@@ -9,7 +9,7 @@ final class FeedAuthenticationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
         app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
         let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18770" + path)
+        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled(fixtureURL("authenticated") + path)
         app.buttons["Confirm"].tapWhenSettled()
         let username = app.textFields["feedUsername"], password = app.secureTextFields["feedPassword"]
         XCTAssertTrue(username.waitForExistence(timeout: 10))
@@ -31,7 +31,7 @@ final class FeedAuthenticationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["feedLogStatus"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["feedLogStatus"].label, "Authentication error. Make sure that username and password are correct.")
         XCTAssertEqual(app.staticTexts["feedLogTechnical"].label, "401")
-        XCTAssertEqual(app.staticTexts["feedLogURL"].label, "http://127.0.0.1:18770" + path)
+        XCTAssertEqual(app.staticTexts["feedLogURL"].label, fixtureURL("authenticated") + path)
         app.buttons["feedLogDetailsOK"].tap()
         app.terminate(); app.launch(); app.buttons["SubscriptionFragment"].tap()
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 10)); app.buttons["subscriptionFeed-1"].tap()
@@ -58,7 +58,7 @@ final class FeedAuthenticationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
         app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
         let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18770" + path)
+        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled(fixtureURL("authenticated") + path)
         app.buttons["Confirm"].tapWhenSettled()
         let username = app.textFields["feedUsername"], password = app.secureTextFields["feedPassword"]
         XCTAssertTrue(username.waitForExistence(timeout: 10))
@@ -105,7 +105,7 @@ final class FeedAuthenticationTests: XCTestCase {
         app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
         let address = app.textFields["rssAddress"]
         XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        address.typeTextSettled("http://127.0.0.1:18770/private.xml?play=\(run)")
+        address.typeTextSettled(fixtureURL("authenticated") + "/private.xml?play=\(run)")
         app.buttons["Confirm"].tapWhenSettled()
         let username = app.textFields["feedUsername"], password = app.secureTextFields["feedPassword"]
         XCTAssertTrue(username.waitForExistence(timeout: 10))
@@ -149,7 +149,7 @@ final class FeedAuthenticationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
         app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
         let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18770" + path)
+        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled(fixtureURL("authenticated") + path)
         app.buttons["Confirm"].tapWhenSettled()
         let username = app.textFields["feedUsername"], password = app.secureTextFields["feedPassword"]
         XCTAssertTrue(username.waitForExistence(timeout: 10))
@@ -192,7 +192,7 @@ final class FeedAuthenticationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
         app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
         let address = app.textFields["rssAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled("http://127.0.0.1:18770/private.xml?cancel=\(UUID())")
+        XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap(); address.typeTextSettled(fixtureURL("authenticated") + "/private.xml?cancel=\(UUID())")
         app.buttons["Confirm"].tapWhenSettled()
         XCTAssertTrue(app.buttons["feedAuthenticationCancel"].waitForExistence(timeout: 10))
         app.buttons["feedAuthenticationCancel"].tap()
@@ -210,7 +210,7 @@ final class FeedAuthenticationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(count, expected)
     }
     @MainActor private func authorizedCount(_ path: String) async throws -> Int {
-        let (data, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18770/counts")!)
+        let (data, _) = try await URLSession.shared.data(from: URL(string: fixtureURL("authenticated") + "/counts")!)
         return try JSONDecoder().decode([String: [String: Int]].self, from: data)[path]?["authorized"] ?? 0
     }
 }

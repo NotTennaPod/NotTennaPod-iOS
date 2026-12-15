@@ -32,7 +32,7 @@ final class PCPlaybackAudioJourneyTests: XCTestCase {
         app.buttons["navigationMore"].tap(); app.buttons["Add podcast"].tap(); app.buttons["addRSS"].tap()
         let address = app.textFields["rssAddress"]
         XCTAssertTrue(address.waitForExistence(timeout: 5)); address.tap()
-        let base = ProcessInfo.processInfo.environment["PC_PLAYBACK_AUDIO_BASE_URL"] ?? "http://127.0.0.1:59431"
+        let base = ProcessInfo.processInfo.environment["PC_PLAYBACK_AUDIO_BASE_URL"] ?? fixtureURL("playback-audio")
         address.typeTextSettled("\(base)/feed.xml?format=\(format.rawValue)&run=\(library)")
         app.buttons["Confirm"].tapWhenSettled()
         XCTAssertTrue(app.buttons["subscribeFeed"].waitForExistence(timeout: 15)); app.buttons["subscribeFeed"].tap()

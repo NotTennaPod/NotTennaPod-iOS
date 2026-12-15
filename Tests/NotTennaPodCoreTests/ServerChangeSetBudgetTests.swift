@@ -316,6 +316,35 @@ import Testing
         if mutated { #expect(!flat, "the units' hashing is caught") }
     }
 
+    /// Only the replica's listening records and their live mappings enter the lookup.
+    @Test func lastListenWorkIsFlatInTheEpisodeCount() async throws {
+        var works: [Work] = []
+        for count in [100, 100_000] {
+            let fixture = try await ServerLibraryFixture()
+            try await fixture.store.databaseForTesting { db in
+                try db.transaction {
+                    try db.execute("INSERT INTO ntp_podcasts(podcast_id, live_generation) VALUES ('p', 'g')")
+                    try db.execute("""
+                        WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < ?)
+                        INSERT INTO ntp_episodes(episode_id, podcast_id, kind, value)
+                        SELECT printf('e%06d', n), 'p', 'rss-guid', n FROM numbers
+                        """, [.integer(Int64(count))])
+                    try db.execute("""
+                        INSERT INTO ntp_records(entity, id, field_group, value)
+                        SELECT 'episode', episode_id, 'last_played', CAST(json_object('time', CAST(value AS INTEGER)) AS BLOB)
+                        FROM ntp_episodes
+                        """)
+                }
+            }
+            works.append(try await Self.measure(fixture.store) {
+                let latest = try await fixture.store.newListening()
+                #expect(latest?.time == Int64(count))
+            })
+            await fixture.close()
+        }
+        Self.expectFlat("last listen with 100 → 100,000 episodes", works[0], works[1])
+    }
+
     /// An adoption check decodes the same sessions whatever the selected episode's acknowledged listening history (1,
     /// 10, 100 earlier sessions): acknowledged sessions are pruned. Keeping them all (a mutation) grows it.
     @Test(arguments: TestSeeds.mutated) func anAdoptionCheckIsFlatInTheSessionHistory(mutated: Bool) async throws {

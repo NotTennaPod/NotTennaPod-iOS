@@ -25,11 +25,12 @@ import Testing
         func handler() -> ProxyTransport.Handler {
             { [self] method, path, body, server in
                 guard path == "v1/snapshot" else { return try await server.send(method, path, body: body) }
-                let number = lock.withLock { bodies.append(body); return bodies.count }
-                if number == failAt { failAt = nil; throw ServerExchangeError.unreachable }
+                let number = lock.withLock { bodies.count + 1 }
+                if number == failAt { failAt = nil; lock.withLock { bodies.append(body) }; throw ServerExchangeError.unreachable }
+                // A protocol-2 view still being built answers `202`, and the same request is repeated (PROTOCOL §17.11): one request.
                 let answer = try await server.send(method, path, body: body)
                 let size = Int64(try answer.canonicalData().count)
-                lock.withLock { answered += size }
+                lock.withLock { bodies.append(body); answered += size }
                 if answer["has_more"]?.boolValue == false { afterLastPage?() }
                 return answer
             }

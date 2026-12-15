@@ -46,7 +46,7 @@ import XCTest
         app.buttons["navigationMore"].tapWhenSettled(); app.buttons["Add podcast"].tapWhenSettled(); app.buttons["addRSS"].tapWhenSettled()
         let address = app.textFields["rssAddress"]
         XCTAssertTrue(address.waitUntilExists(timeout: 5)); address.tapWhenSettled()
-        address.typeTextSettled("http://127.0.0.1:59431/feed.xml?format=mp3&run=widget-\(library)")
+        address.typeTextSettled(fixtureURL("playback-audio") + "/feed.xml?format=mp3&run=widget-\(library)")
         app.buttons["Confirm"].tapWhenSettled()
         XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 15)); app.buttons["subscribeFeed"].tapWhenSettled()
         let action = app.buttons["episode-action-1"]

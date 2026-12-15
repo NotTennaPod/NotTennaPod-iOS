@@ -125,8 +125,10 @@ public final class FeedDeletionCoordinator {
     }
     public nonisolated static func unlinkDownload(_ file: URL) throws {
         guard file.isFileURL, !file.path.contains("\0") else { throw FeedLibraryError.invalidLocation }
-        try unlinkIfPresent(URL(fileURLWithPath: file.path + ".transcript"))
-        try unlinkIfPresent(file)
+        try LibraryMoveLock.withLock {
+            try unlinkIfPresent(URL(fileURLWithPath: file.path + ".transcript"))
+            try unlinkIfPresent(file)
+        }
     }
     private nonisolated static func unlinkIfPresent(_ file: URL) throws {
         try file.withUnsafeFileSystemRepresentation { path in

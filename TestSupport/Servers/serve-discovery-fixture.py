@@ -17,6 +17,7 @@ TestSupport/Data/add-podcast-discovery (see docs/TESTING.md):
 Image and fyyd feed URLs are rewritten to this server; combined-search feed URLs keep their example.org
 hosts so the displayed order equals the oracle's (it hashes the URLs). Run from the repository root.
 """
+from fixture_ports import PORTS
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
@@ -25,7 +26,7 @@ import struct
 import sys
 import zlib
 
-PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 18820
+PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else PORTS["discovery"]
 BASE = "http://127.0.0.1:%d" % PORT
 FIXTURES = Path("TestSupport/Data/add-podcast-discovery")
 INPUTS = json.loads((FIXTURES / "discovery-inputs.json").read_text())
@@ -66,8 +67,8 @@ def feed(title):
             '<channel><title>%s</title><itunes:author>Discovery Fixture</itunes:author>'
             '<description>Discovery fixture feed</description><link>%s</link>'
             '<item><guid>%s-1</guid><title>%s episode</title><pubDate>Mon, 01 Jan 2001 01:00:00 GMT</pubDate>'
-            '<enclosure url="http://127.0.0.1:18765/30sec.mp3" type="audio/mpeg" length="120000"/></item>'
-            '</channel></rss>' % (title, BASE, title, title))
+            '<enclosure url="http://127.0.0.1:%d/30sec.mp3" type="audio/mpeg" length="120000"/></item>'
+            '</channel></rss>' % (title, BASE, title, title, PORTS["listening"]))
 
 
 def png():

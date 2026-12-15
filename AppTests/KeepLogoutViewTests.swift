@@ -337,6 +337,57 @@ struct KeepLogoutViewTests {
         }
     }
 
+    /// Use the server's library's confirmation (PROTOCOL §17.9): "Discard N changes?", what happens, the grouped list and, after a
+    /// restore, what can't be recovered either way, apart; Discard runs it, Cancel sends nothing. Every word shows, inside the
+    /// window, in both directions.
+    @Test(arguments: [false, true])
+    func useTheServerLibraryConfirmsWithTheGroupedList(rtl: Bool) async throws {
+        let changes: [ServerDiscardSummary.Change] = [
+            .init(op: UUID().uuidString, type: "podcast.subscribe", payload: [:], podcastTitle: "Morning Signals"),
+            .init(op: UUID().uuidString, type: "podcast.unsubscribe", payload: [:], podcastTitle: "The Long Field"),
+            .init(op: UUID().uuidString, type: "favorite.set", payload: ["on": true]), .init(op: UUID().uuidString, type: "favorite.set", payload: ["on": true]),
+            .init(op: UUID().uuidString, type: "favorite.set", payload: ["on": false]),
+            .init(op: UUID().uuidString, type: "queue.add", payload: [:]), .init(op: UUID().uuidString, type: "queue.remove", payload: [:]), .init(op: UUID().uuidString, type: "queue.move", payload: [:]),
+            .init(op: UUID().uuidString, type: "episode.mark_played", payload: ["episode": ["episode_id": "e1:a"]]),
+            .init(op: UUID().uuidString, type: "episode.mark_played", payload: ["episode": ["episode_id": "e1:b"]]),
+            .init(op: UUID().uuidString, type: "session.start", payload: ["session_id": "s1"]),
+            .init(op: UUID().uuidString, type: "session.checkpoint", payload: ["session_id": "s1", "contribution": 15_000_000]),
+            .init(op: UUID().uuidString, type: "history.clear", payload: [:]),
+        ]
+        let unrecoverable = ["Mark as played — \u{201C}Episode 12\u{201D} (12 Mar)"]
+        for summary in [ServerDiscardSummary(changes), ServerDiscardSummary(changes, unrecoverable: unrecoverable)] {
+            #expect(summary.title == "Discard 13 changes?")
+            #expect(summary.lines == ["Subscriptions: subscribed to Morning Signals; unsubscribed from The Long Field",
+                                      "Favourites: 2 added, 1 removed", "Queue: 1 added, 1 removed, reordered",
+                                      "Played and positions: 2 episodes", "Listening time: 4 h 10 min",
+                                      "History and statistics: history cleared"])
+            try await withViewTestWindow { host, window in
+                var confirmed = 0
+                let dialog = ServerSynchronizationDialogs.useServerLibrary(summary, device: "iPhone") { confirmed += 1 }
+                try await present(dialog, rtl: rtl, in: host, window: window)
+                let title: UILabel = try #require(find("sourceMessageTitle", in: dialog.view))
+                #expect(title.text == "Discard 13 changes?" && title.accessibilityLabel == "Discard 13 changes?")
+                let message: UILabel = try #require(find("sourceMessage", in: dialog.view))
+                #expect(message.text == summary.message(device: "iPhone"))
+                #expect(message.text?.hasPrefix("These changes on this iPhone haven't reached the server. They'll be discarded and this iPhone will show the server's library.") == true)
+                #expect(message.text?.contains("Can't be recovered either way:\n" + unrecoverable[0]) == !summary.unrecoverable.isEmpty)
+                #expect(message.sizeThatFits(CGSize(width: message.bounds.width, height: .greatestFiniteMagnitude)).height <= message.bounds.height + 1,
+                        "the whole list shows")
+                #expect(message.effectiveUserInterfaceLayoutDirection == (rtl ? .rightToLeft : .leftToRight))
+                let frames = try buttons(["useServerLibraryConfirm", "useServerLibraryCancel"], in: dialog, window: window)
+                #expect(!frames[0].insetBy(dx: 0.5, dy: 0.5).intersects(frames[1]))
+                #expect(find("useServerLibraryConfirm", in: dialog.view, as: UIButton.self)?.title(for: .normal) == "Discard")
+                #expect(find("useServerLibraryCancel", in: dialog.view, as: UIButton.self)?.title(for: .normal) == "Cancel")
+                snapshot(window, "use-server-library-\(summary.unrecoverable.isEmpty ? "plain" : "restored")-\(rtl ? "rtl" : "ltr")")
+                let id = summary.unrecoverable.isEmpty ? "useServerLibraryCancel" : "useServerLibraryConfirm"
+                try #require(find(id, in: dialog.view, as: UIButton.self)).sendActions(for: .touchUpInside)
+                try await wait { host.presentedViewController == nil }
+                try await wait { confirmed == (summary.unrecoverable.isEmpty ? 0 : 1) }
+                #expect(confirmed == (summary.unrecoverable.isEmpty ? 0 : 1), "Discard runs it; Cancel sends nothing")
+            }
+        }
+    }
+
     @Test func theAttachmentAndRemovalDialogsUseTheRoundTwoWording() {
         #expect(String(format: Appearance.text("ntp_server_use_library_message"), "https://sync.example.test")
                 == "NotTennaPod will use your library from https://sync.example.test on this device. The library on this device is kept unchanged; when you log out, you can choose which one to keep.")

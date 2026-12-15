@@ -1,4 +1,5 @@
 """Synthetic Basic-auth preview fixture. Counts outcomes; never logs credentials."""
+from fixture_ports import PORTS
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlsplit
 from collections import defaultdict
@@ -46,4 +47,4 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-ThreadingHTTPServer(("0.0.0.0", 18770), Handler).serve_forever()
+ThreadingHTTPServer(("0.0.0.0", PORTS["authenticated"]), Handler).serve_forever()

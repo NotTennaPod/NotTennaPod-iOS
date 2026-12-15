@@ -1,4 +1,5 @@
 """Loopback-only app playback fixture; media bytes are existing immutable fixtures."""
+from fixture_ports import PORTS
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
@@ -43,7 +44,7 @@ class Handler(BaseHTTPRequestHandler):
             data = (f'<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>'
                     f'<title>App Playback Lab</title><description>Controlled playback</description><item>'
                     f'<guid>{mode}</guid><title>{mode} episode</title>{duration}'
-                    f'<enclosure url="http://127.0.0.1:18803/media?mode={mode}&amp;run={run}" '
+                    f'<enclosure url="http://127.0.0.1:{self.server.server_port}/media?mode={mode}&amp;run={run}" '
                     f'type="audio/mpeg" length="{size}"/></item></channel></rss>').encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/rss+xml")
@@ -80,4 +81,4 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-ThreadingHTTPServer(("127.0.0.1", 18803), Handler).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", PORTS["app-playback"]), Handler).serve_forever()

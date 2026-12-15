@@ -7,7 +7,8 @@ import Testing
 /// claim, adoption moves only a paused, stopped or restored player, and no hook ever fails playback. In a standalone
 /// library they do nothing.
 @MainActor @Suite struct ServerPlaybackHookTests {
-    @MainActor class Engine: PlaybackEngine {
+    @MainActor class Engine: PlaybackInterruptionReporting {
+        var resumesAfterInterruption = false
         enum Command: Equatable { case load(Int64), adopt(Int64), play, pause, seek(Int64), unload }
         var reading: PlaybackEngineReading?
         var onEvent: (@MainActor (PlaybackEngineEvent) -> Void)?
@@ -317,6 +318,269 @@ import Testing
         await adoption.settle()
         #expect(playback.sample?.positionMilliseconds == 300_000)
         #expect(try await world.fixture.store.episode(id: episode)?.userState.positionMilliseconds == 300_000)
+    }
+
+    /// The phone derives the same winner from its replica as the browser gets in the summary.
+    @Test func lastListenMatchesTheSummaryVector() async throws {
+        let fixture = try await ServerLibraryFixture()
+        defer { Task { await fixture.close() } }
+        let applier = try await ServerProjectionUnitTests.Applier(fixture)
+        // Expand the Go budget fixture's short identifiers into valid wire IDs, preserving their order.
+        var ids: [String: String] = [:]
+        for n in 0...1 {
+            let feed = "https://example.test/\(n).xml"
+            let suffix = String(repeating: "a", count: 63) + String(n)
+            let podcast = "p1:" + suffix, episode = "e1:" + suffix
+            ids["p1:l000\(n)"] = podcast
+            ids["e1:l000\(n)-000000"] = episode
+            try await applier.apply([
+                ServerRecord(entity: "podcast", id: podcast, fieldGroup: "identity",
+                             value: ["refresh_url": .string(feed), "aliases": [["url": .string(feed), "normalized": .string(feed)]]]),
+                ServerRecord(entity: "podcast", id: podcast, fieldGroup: "subscription",
+                             value: ["state": "subscribed", "generation_id": .string("g1:000000000000000\(n)")]),
+                ServerRecord(entity: "episode", id: episode, fieldGroup: "identity",
+                             value: ["podcast_id": .string(podcast), "occurrence": ["k": "rss-guid", "v": "one", "guid": "one"]])
+            ])
+        }
+        for step in try ContractVectorTests.cases("latest_listening") {
+            let records = try #require(step["records"]?.arrayValue).map {
+                var record = try ServerRecord($0)
+                record.id = try #require(ids[record.id])
+                return record
+            }
+            if !records.isEmpty { try await applier.apply(records) }
+            let latest = try await fixture.store.newListening()
+            let expected = step["expected"]?["episode_id"]?.stringValue.flatMap { ids[$0] }
+            #expect(latest?.episode == expected)
+            #expect(latest?.time == step["expected"]?["last_played"]?.integerValue)
+        }
+    }
+
+    static func listen(_ world: World, to id: Int64, at time: Int64, position: Int64, reset: Bool = false, completed: Bool = false,
+                       source: String = ContractIdentity.randomUUID()) async throws {
+        let fixture = world.fixture
+        let guid = try #require(try await fixture.store.episode(id: id)?.details.identifier)
+        let mapping = try #require(try fixture.rows("SELECT podcast_id, live_generation FROM ntp_podcasts").first)
+        let podcast = try #require(mapping[0]), generation = try #require(mapping[1])
+        let wire = try fixture.expectedEpisodeID(podcast: podcast, guid: guid)
+        let claim = reset ? ContractIdentity.randomUUID() : source
+        _ = try await fixture.store.applyRecordsForTesting([
+            ServerRecord(entity: "episode", id: wire, fieldGroup: "identity", value: ["podcast_id": .string(podcast),
+                         "occurrence": ["k": "rss-guid", "v": .string(guid), "guid": .string(guid)]]),
+            ServerRecord(entity: "episode", id: wire, fieldGroup: "position",
+                         value: ["generation_id": .string(generation), "position": .integer(position), "claim_id": .string(claim)],
+                         provenance: [completed ? ContractIdentity.randomUUID() : claim]),
+            ServerRecord(entity: "episode", id: wire, fieldGroup: "last_played",
+                         value: ["generation_id": .string(generation), "time": .integer(time)], provenance: [source])
+        ])
+    }
+
+    @Test func lastListenRestoresTheBarAndSystemControlsWithoutPlayingOrChangingTheLibrary() async throws {
+        let world = try await World()
+        defer { Task { await world.fixture.close() } }
+        let store = world.fixture.store, id = world.ids[1]
+        let adoption = ServerPlaybackAdoption(store: store, playback: world.playback)
+        try await Self.listen(world, to: id, at: 1_760_000_000_000, position: 126_000)
+        let before = try await store.episode(id: id)?.userState
+        let queue = try await store.queueEpisodeIDs()
+        let count = try world.fixture.outboxCount()
+        adoption.attempt()
+        await adoption.settle()
+        let snapshot = try #require(world.playback.systemSnapshot)
+        #expect(snapshot.identity.episodeID == id)
+        #expect(snapshot.positionMilliseconds == 126_000 && snapshot.rate == 0)
+        #expect(world.engine.commands.isEmpty)
+        #expect(try await store.episode(id: id)?.userState == before)
+        #expect(try await store.queueEpisodeIDs() == queue)
+        #expect(try world.fixture.outboxCount() == count)
+
+        let engine = Engine()
+        let reopened = world.coordinator(engine)
+        try await reopened.restore()
+        #expect(reopened.episode?.id == id && engine.commands.isEmpty)
+        try await reopened.play()
+        #expect(engine.commands.contains(.load(id)))
+        #expect(engine.position == 126_000)
+    }
+
+    @Test func lastListenWaitsForActivePlaybackAndItsOfflineSaveThenLeavesTheQueueAlone() async throws {
+        let world = try await World()
+        defer { Task { await world.fixture.close() } }
+        let store = world.fixture.store, a = world.ids[1], b = world.ids[2]
+        let adoption = ServerPlaybackAdoption(store: store, playback: world.playback)
+        try await world.playback.select(episodeID: a, play: true)
+        try await Self.listen(world, to: b, at: 1_760_000_005_000, position: 62_000)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == a)
+        world.engine.ready()
+        try await world.settled()
+        world.engine.advance(to: 597_000)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.engine.wantsPlayback && world.playback.episode?.id == a)
+        try await world.playback.pause()
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == a, "the phone still has listening to send")
+        _ = try await store.retireOutboxForTesting()
+        world.engine.resumesAfterInterruption = true
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == a, "a held interruption may resume")
+        world.engine.resumesAfterInterruption = false
+        let before = try await store.episode(id: a)?.userState
+        let queue = try await store.queueEpisodeIDs()
+        let count = try world.fixture.outboxCount()
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == b)
+        #expect(world.playback.sample?.positionMilliseconds == 62_000)
+        #expect(world.engine.commands.last == .unload)
+        #expect(try await store.queueEpisodeIDs() == queue)
+        #expect(try await store.episode(id: a)?.userState == before, "following another device never finishes a near-end episode")
+        #expect(try world.fixture.outboxCount() == count)
+    }
+
+    @Test(arguments: [false, true]) func lastListenFollowsAfterDeviceOnlyListening(keptAfterRefusal: Bool) async throws {
+        let world = try await World()
+        defer { Task { await world.fixture.close() } }
+        let store = world.fixture.store
+        let local = keptAfterRefusal ? world.ids[1] : try await store.insertLocalFolderForTesting()
+        try await world.playback.select(episodeID: local, play: true)
+        world.engine.ready()
+        try await world.settled()
+        world.engine.advance(to: 35_000)
+        if keptAfterRefusal { await store.setServerFactBoundForTesting(1) }
+        try await world.playback.pause()
+        if keptAfterRefusal {
+            await store.setServerFactBoundForTesting(nil)
+            let item = try #require(try await store.serverAttentionItems().first)
+            try await store.keepRefusedWork(item)
+            _ = try await store.retireOutboxForTesting()
+        }
+        let remote = world.ids[2]
+        try await Self.listen(world, to: remote, at: 1_760_000_005_000, position: 62_000)
+        let adoption = ServerPlaybackAdoption(store: store, playback: world.playback)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == remote)
+        #expect(world.playback.sample?.positionMilliseconds == 62_000 && !world.engine.wantsPlayback)
+        #expect(try await store.episode(id: local)?.userState.positionMilliseconds == 35_000)
+    }
+
+    @Test func lastListenCannotRedirectPlayWhileTheStoreIsDeciding() async throws {
+        let world = try await World()
+        defer { Task { await world.fixture.close() } }
+        let store = world.fixture.store, playback = world.playback, selected = world.ids[1]
+        let adoption = ServerPlaybackAdoption(store: store, playback: playback)
+        // A listen at the phone's current time resumes without the usual rewind after a pause.
+        let now = Int64(world.clock.date.timeIntervalSince1970 * 1_000)
+        try await Self.listen(world, to: selected, at: now, position: 42_000)
+        adoption.attempt()
+        await adoption.settle()
+        try await Self.listen(world, to: world.ids[2], at: now + 1, position: 78_000)
+        let next = try #require(try await store.newListening())
+        let deciding = AsyncStream.makeStream(of: Void.self)
+        let pressed = AsyncStream.makeStream(of: Void.self)
+        playback.onPlaybackRequested = { pressed.continuation.finish() }
+        let follow = Task {
+            defer { deciding.continuation.finish() }
+            do {
+                try await playback.adoptRemoteEpisode(from: selected, interaction: playback.interactionRevision) { stillPaused in
+                    deciding.continuation.finish()
+                    for await _ in pressed.stream {}
+                    return try await store.followListening(next, current: selected, stillPaused: stillPaused)
+                }
+            } catch is CancellationError {}
+        }
+        for await _ in deciding.stream {}
+        try await playback.play()
+        try await follow.value
+        world.engine.ready()
+        try await world.settled()
+        #expect(try await store.playbackSelectionEpisodeID() == selected)
+        #expect(playback.episode?.id == selected && world.engine.wantsPlayback)
+        #expect(world.engine.position == 42_000)
+    }
+
+    @Test func lastListenDoesNotReopenOurOwnSkippedEpisode() async throws {
+        let world = try await World()
+        defer { Task { await world.fixture.close() } }
+        let store = world.fixture.store, skipped = world.ids[1]
+        try await world.playback.select(episodeID: skipped, play: true)
+        world.engine.ready()
+        try await world.settled()
+        world.engine.advance(to: 45_000)
+        try await world.playback.pause()
+        try await world.playback.skip()
+        #expect(world.playback.episode == nil)
+        let checkpoint = try #require(try world.fixture.outbox().last { $0.type == "session.checkpoint" })
+        _ = try await store.retireOutboxForTesting()
+        try await Self.listen(world, to: skipped, at: 1_760_000_000_000, position: 45_000, source: checkpoint.opID)
+        let adoption = ServerPlaybackAdoption(store: store, playback: world.playback)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode == nil)
+        #expect(try await store.playbackSelectionEpisodeID() == nil)
+        try await Self.listen(world, to: world.ids[2], at: 1_760_000_005_000, position: 85_000)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == world.ids[2])
+    }
+
+    @Test func lastListenLeavesStreamingConsentToPlay() async throws {
+        let world = try await World()
+        defer { Task { await world.fixture.close() } }
+        let store = world.fixture.store, id = world.ids[1]
+        let playback = PlaybackCoordinator(store: store, engine: world.engine, streamingAccess: { _ in
+            .init(needsStreaming: true, streamingAllowed: false, isCasting: false)
+        })
+        let adoption = ServerPlaybackAdoption(store: store, playback: playback)
+        try await Self.listen(world, to: id, at: 10, position: 91_000)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(playback.episode?.id == id && playback.pendingStreamingEpisodeID == nil)
+        try await playback.play()
+        #expect(playback.pendingStreamingEpisodeID == id)
+        #expect(!world.engine.commands.contains(.load(id)) && !world.engine.wantsPlayback)
+        let commands = world.engine.commands
+        try await Self.listen(world, to: world.ids[2], at: 20, position: 30_000)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(playback.episode?.id == id && world.engine.commands == commands)
+    }
+
+    @Test func lastListenRespectsAResetAndFollowsANewStartAtZero() async throws {
+        let world = try await World()
+        defer { Task { await world.fixture.close() } }
+        let adoption = ServerPlaybackAdoption(store: world.fixture.store, playback: world.playback)
+        let a = world.ids[1], b = world.ids[2]
+        try await Self.listen(world, to: a, at: 10, position: 50_000)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == a)
+        try await Self.listen(world, to: b, at: 20, position: 0, reset: true)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == a, "a reset is not a new listen")
+        try await Self.listen(world, to: b, at: 25, position: 0, completed: true)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == a, "a completion under the original start claim stays closed")
+        try await Self.listen(world, to: b, at: 30, position: 0)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == b)
+        #expect(world.playback.sample?.positionMilliseconds == 0)
+        try await Self.listen(world, to: a, at: 25, position: 55_000)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == b)
+        try await Self.listen(world, to: a, at: 40, position: 58_000)
+        adoption.attempt()
+        await adoption.settle()
+        #expect(world.playback.episode?.id == a)
     }
 
     /// The sync layer's adoption waits while the player plays and adopts at the next attempt once it pauses.

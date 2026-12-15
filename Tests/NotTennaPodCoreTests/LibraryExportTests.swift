@@ -118,6 +118,31 @@ import Testing
         try await library.store.close()
     }
 
+    /// R-media (PROTOCOL §11.7): an episode without media that holds listening keeps it in a media row without an address,
+    /// a type or a size, the row Android itself holds for such an episode; one without media or listening has none.
+    @Test func listeningWithoutMediaKeepsAMediaRowWithoutAnAddress() async throws {
+        let directory = try folder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
+        let feed = try await store.insert(ServerLibraryFixture.fetched(count: 3, medialess: [1, 2]))
+        let byGUID = Dictionary(uniqueKeysWithValues: feed.episodes.map { ($0.details.identifier ?? "", $0.id) })
+        let listened = try #require(byGUID["guid-1"]), untouched = try #require(byGUID["guid-2"])
+        try await store.updateEpisode(id: listened) { episode in
+            episode.userState.positionMilliseconds = 120_000
+            episode.userState.playedDurationMilliseconds = 600_000
+            episode.userState.lastPlayedTimeMilliseconds = 1_775_000_000_000
+            episode.userState.lastPlayedHistoryMilliseconds = 1_775_000_000_000
+        }
+        let file = directory.appendingPathComponent("export.db")
+        try await DatabaseExportPayload.data(store, root: directory).write(to: file)
+        let db = try BackupSQLite(url: file, create: false)
+        defer { try? db.close() }
+        let rows = try db.rows("SELECT download_url, mime_type, filesize, duration, position, played_duration, last_played_time, playback_completion_date FROM FeedMedia WHERE feeditem = \(listened)")
+        #expect(rows.map { $0.map(\.described) } == [["NULL", "NULL", "0", "0", "120000", "600000", "1775000000000", "1775000000000"]])
+        #expect(try db.integer("SELECT count(*) FROM FeedMedia WHERE feeditem = \(untouched)") == 0)
+        try await store.close()
+    }
+
     /// The reimport rule (the server's import, `S/internal/ops/import.go:318-327`): the most recently played row is the state row, on
     /// a tie the higher item ID. The episode's own row wins every tie the export writes.
     @Test func theEpisodesOwnRowWinsEveryReimportTie() async throws {

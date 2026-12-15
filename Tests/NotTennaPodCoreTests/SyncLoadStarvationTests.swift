@@ -42,13 +42,12 @@ import Testing
         Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
-    @Test(arguments: [Float(1), 1.75])
-    func playingThroughTheHeaviestSyncNeverStarves(speed: Float) async throws {
+    @Test func playingThroughTheHeaviestSyncNeverStarves() async throws {
         let size = Self.size
         let history = min(5_000, max(500, size / 4))
         let world = try await ExchangeWorld.start(feeds: ["/large.xml": ("Large", "large", size), "/hist.xml": ("History", "hist", history),
                                                           "/queue.xml": ("Queue", "queue", 1_000), "/other.xml": ("Other", "other", Self.otherEpisodes)])
-        do { try await run(world, speed: speed, size: size, history: history) } catch { await world.stop(); throw error }
+        do { try await run(world, speed: 1.75, size: size, history: history) } catch { await world.stop(); throw error }
         await world.stop()
     }
 

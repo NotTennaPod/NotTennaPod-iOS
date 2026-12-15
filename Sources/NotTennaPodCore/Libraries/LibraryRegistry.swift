@@ -50,8 +50,6 @@ public struct LibraryRegistry: Equatable, Sendable {
         public var serverID: String
         public var accountID: String
         public var username: String
-        /// The server's log, known once the first snapshot or cursor is decoded.
-        public var logID: String?
         public var state: State
         /// The Keep operation while `keeping` (PROTOCOL §15.4).
         public var operation: String?
@@ -59,14 +57,14 @@ public struct LibraryRegistry: Equatable, Sendable {
         public var createdAt: Int64
 
         public init(id: String, serverURL: String, serverID: String, accountID: String, username: String,
-                    logID: String? = nil, state: State, operation: String? = nil, createdAt: Int64) {
+                    state: State, operation: String? = nil, createdAt: Int64) {
             self.id = id; self.serverURL = serverURL; self.serverID = serverID; self.accountID = accountID
-            self.username = username; self.logID = logID; self.state = state; self.operation = operation; self.createdAt = createdAt
+            self.username = username; self.state = state; self.operation = operation; self.createdAt = createdAt
         }
 
         private enum CodingKeys: String, CodingKey {
             case id, username, state, operation
-            case serverURL = "server_url", serverID = "server_id", accountID = "account_id", logID = "log_id", createdAt = "created_at"
+            case serverURL = "server_url", serverID = "server_id", accountID = "account_id", createdAt = "created_at"
         }
     }
 

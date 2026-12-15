@@ -111,6 +111,7 @@ class FixtureLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = self.receipt("device-a")
         invoker = receipt.pop("invoker")
+        self.assertEqual(receipt.pop("ports")["proxy"], 18790)
         self.assertEqual(receipt, {"invocation": "invocation-1", "device": "device-a", "checkout": str(ROOT), "servers": 1,
                                    "seeded": False})
         # The invoking process (here this test), named by its ID and its start time to the second.
@@ -264,7 +265,7 @@ class OPMLLibraryResetTests(unittest.TestCase):
 
         environment = {key: value for key, value in os.environ.items()
                        if key not in ("NTP_FIXTURE_NO_SEED", "TARGET_DEVICE_IDENTIFIER")}
-        environment.update(NTP_FIXTURE_STATE=str(self.root / "state"),
+        environment.update(TEST_RUNNER_NTP_FIXTURE_LANE="2", NTP_FIXTURE_STATE=str(self.root / "state"),
                            NTP_SIMULATOR_DEVICES=str(self.root / "Core Simulator" / "Devices"))
         inherited = environment.get("NTP_VALIDATION_LOCK_FD")
         result = subprocess.run(["/bin/zsh", str(SCRIPT), "seed", self.DEVICE], capture_output=True, text=True,
@@ -278,6 +279,9 @@ class OPMLLibraryResetTests(unittest.TestCase):
         store = group / "File Provider Storage"
         for library in self.JOURNEYS:
             self.assertTrue((store / f"OPML-{library}" / "selection.opml").is_file(), library)
+            refresh = (store / f"OPML-{library}" / "refresh.opml").read_text()
+            self.assertIn(":18771/", refresh)  # the saved feed identity must still match the retained library
+            self.assertIn(":9/opml/new-one.xml", refresh)
 
 
 if __name__ == "__main__":

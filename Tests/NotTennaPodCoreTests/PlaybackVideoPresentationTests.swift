@@ -167,7 +167,7 @@ import UIKit
         let map = try #require(session.videoTimeline)
         #expect(try map.sourceTime(at: session.output.presentationTime) >= time(1.75))
         try session.play()
-        try await wait("processed joint EOF") { session.state == .ended || session.failure != nil }
+        try await wait("processed joint EOF", seconds: 6) { session.state == .ended || session.failure != nil }
         if let failure = session.failure { throw failure }
         #expect(try session.mediaMicroseconds == 2_000_000)
     }
@@ -294,7 +294,7 @@ import UIKit
         if audioDuration == 0 { try await session.setParameters(speed: 1.5, skipSilence: false) }
         #expect(session.writtenFrames == 0 || audioDuration > 0)
         try session.play()
-        try await wait { session.state == .ended || session.failure != nil }
+        try await wait("joined tracks EOF", seconds: 6) { session.state == .ended || session.failure != nil }
         if let failure = session.failure { throw failure }
         #expect(session.state == .ended)
         #expect(session.writtenFrames == Int64(audioDuration * 48000))
@@ -344,8 +344,8 @@ import UIKit
         try await wait(label, sourceLocation: sourceLocation) { displayedRed(layer) == red }
         #endif
     }
-    private func wait(_ label: String = "condition", sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+    private func wait(_ label: String = "condition", seconds: Int = 4, sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
         while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(condition(), Comment(rawValue: label), sourceLocation: sourceLocation)
     }

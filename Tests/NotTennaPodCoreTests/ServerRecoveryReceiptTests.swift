@@ -45,11 +45,12 @@ import Testing
     /// A's favourite reaches the server but A never hears back; Y receives it with its original, admitting receipt.
     /// The server is restored to before it, and A comes back on an installation that does not declare favourites: its
     /// favourite is pushed again and rejected, a later receipt. Y's recovery uploads its original, which replaces the
-    /// rejecting one, and the server's library it downloads next carries both receipts, the original first.
+    /// rejecting one, and the server's library it downloads next carries both receipts, the original first. Both speak protocol
+    /// 1, whose recovery snapshot carries every receipt (a protocol-2 phone keeps the receipts it was sent, PROTOCOL §17.18).
     static func twoReceipts(_ world: ExchangeWorld) async throws
         -> (y: DevicePhone, op: String, wire: String, original: ContractJSON, later: ContractJSON, backup: URL) {
-        let (a, ids) = try await Copies.subscribed(world)
-        let y = try await world.device("Y")
+        let (a, ids) = try await Copies.subscribed(world, protocol1: true)
+        let y = try await world.device("Y", protocol1: true)
         let backup = try await world.backUp()
         let wire = try #require(try await a.store.wireEpisodeForTesting(ids[0]))
         try await a.store.setFavorite(episodeID: ids[0], favorite: true)
@@ -121,9 +122,7 @@ import Testing
                 }
             }
             try await world.restore(backup)
-            let first = await y.engine.exchange()
-            #expect(first.pause == .signIn, "\(String(describing: first.pause))")
-            try await y.signInAgain()
+            // Y's login is newer than the backup: it presents it, and signs in only if the server refuses it (PROTOCOL §17.15).
             if caughtUp {
                 y.transport.handler = { method, path, body, server in
                     if path == "v1/sync/recovery/finish" { throw URLError(.networkConnectionLost) }
@@ -132,7 +131,10 @@ import Testing
             } else {
                 await y.engine.setCrashPoint(PushPull.crashOnce(at: "recovery.uploaded"))
             }
-            _ = await y.engine.exchange()
+            if await y.engine.exchange().pause == .signIn {
+                try await y.signInAgain()
+                _ = await y.engine.exchange()
+            }
             let stopped = try #require(try await Recovery.recovery(y))
             #expect(!stopped.finished && stopped.caughtUp == caughtUp, "\(stopped)")
             #expect(try Self.progress(y, op).map(ServerArchive.RecoveryProgress.recovered.contains) == true, "the later receipt was uploaded")

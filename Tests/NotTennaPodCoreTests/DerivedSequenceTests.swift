@@ -549,11 +549,12 @@ import Testing
     }
 
     /// The arriving podcast as the protocol makes it from its identity and subscription records: its refresh address,
-    /// an RSS feed without metadata yet, subscribed, attempted at the unit's time.
+    /// a feed of no known type without metadata yet, subscribed, attempted at the unit's time.
     static func arrivingFeed(now: Int64) throws -> LibraryFeed {
         let records = try ServerBoundedCutoverTests.arrivingRecords(count: 1).filter { $0.entity == "podcast" }
         let identity = try #require(records.first { $0.fieldGroup == "identity" }?.value)
         var feed = LibraryFeed(id: 0, source: try #require(identity["refresh_url"]?.stringValue), metadata: ParsedFeed(format: .rss), episodes: [])
+        feed.markTypeUnknown()
         feed.subscriptionState = records.first { $0.fieldGroup == "subscription" }?.value?["state"]?.stringValue == "subscribed" ? .subscribed : .notSubscribed
         feed.lastRefreshAttempt = Date(timeIntervalSince1970: Double(now) / 1_000)
         return feed

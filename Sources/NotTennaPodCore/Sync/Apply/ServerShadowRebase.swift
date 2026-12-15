@@ -19,6 +19,9 @@ struct ServerProjectionContext: Sendable, Equatable {
     var admissionsSeen = true
     /// The local feed of each podcast whose pending registration a recovery's snapshot resolves.
     var resolvedFeeds: [String: Int64] = [:]
+    /// This library's facts the publication retires (a `state` snapshot's consumed outbox entries): their overlays no
+    /// longer apply.
+    var retiring: Set<String> = []
 }
 
 /// What a staged publication projected when it was built (PROTOCOL §6.8): the entities whose images it holds or
@@ -329,6 +332,7 @@ extension FeedLibraryStore {
         let projector = try unitProjector(context: context, now: now)
         projector.history = history
         projector.commitResets = basis.context.commitResets
+        projector.excludedOps = basis.context.retiring
         projector.removedRecords = Set(basis.context.removedMemberships.map { ServerRecordKey(entity: "episode", id: $0, fieldGroup: "queue_membership") })
         if basis.context.full {
             projector.fullBase = "full"

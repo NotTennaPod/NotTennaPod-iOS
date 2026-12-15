@@ -1,4 +1,5 @@
 """Session-isolated, explicitly advanced feed for the new-episode settings journey."""
+from fixture_ports import PORTS
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from threading import Lock
@@ -39,4 +40,4 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-ThreadingHTTPServer(('127.0.0.1', 18769), Handler).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', PORTS["new-episodes"]), Handler).serve_forever()

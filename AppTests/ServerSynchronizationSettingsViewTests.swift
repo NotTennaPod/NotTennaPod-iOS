@@ -32,12 +32,19 @@ struct ServerSynchronizationSettingsViewTests {
         case recoveryWaitsForWiFi
         /// Pushing waits for an explicit retry: a change too large for the server, or one it refused (with Needs attention).
         case changeTooLarge, changeRefused
+        /// A protocol-2 server: Use the server's library beside Force full synchronization, offered with unsent changes and
+        /// shown disabled without; after a restore, the note of changes that couldn't be recovered.
+        case protocol2, protocol2NothingUnsent, unrecovered
+        /// Replace library (PROTOCOL §17.16): the account's library was replaced on a date the status row says, with Start over;
+        /// signed in to the new library, the earlier one is listed after Logout.
+        case libraryReplaced, earlierLibrary
 
         static let open = "0b8c1d58-4f8e-4d0e-9b8b-3c1f5f8d2a10", kept = "7c3b6f0e-2a59-4a8e-8d6f-0f1e2d3c4b5a"
         static func entry(_ id: String, _ state: LibraryRegistry.ServerLibrary.State, user: String = "alice") -> LibraryRegistry.ServerLibrary {
             .init(id: id, serverURL: "https://sync.example.test", serverID: "s", accountID: ContractIdentity.randomUUID(),
                   username: user, state: state, createdAt: 0)
         }
+        static let replacedAt = Date(timeIntervalSince1970: 1_795_824_000)
         static let lastSync = ServerLibraryStatus(lastSynchronizedAt: Int64(Date().addingTimeInterval(-3_600).timeIntervalSince1970 * 1_000), successful: true)
 
         var page: ServerSynchronizationPage {
@@ -45,12 +52,13 @@ struct ServerSynchronizationSettingsViewTests {
             let kept = Self.entry(Self.kept, .inactive, user: "bob")
             func make(_ libraries: [LibraryRegistry.ServerLibrary], open: LibraryReference = .standalone, token: Bool = true,
                       signals: ServerSynchronizationSignals = .init(), hold: LibraryPlaybackHold? = nil,
-                      waits: [String: ServerAttachWait] = [:]) -> ServerSynchronizationPage {
+                      waits: [String: ServerAttachWait] = [:], protocol2: Bool = false, unsent: Int = 4) -> ServerSynchronizationPage {
                 registry.libraries = libraries; registry.active = open
                 var summaries: [String: ServerLibrarySummary] = [:]
                 for library in libraries {
-                    summaries[library.id] = .init(entry: library, unsentChanges: library.id == Self.kept ? 3 : 4,
+                    summaries[library.id] = .init(entry: library, unsentChanges: library.id == Self.kept ? 3 : unsent,
                                                   lastSynchronization: Self.lastSync, hasUsableToken: token)
+                    summaries[library.id]?.speaksProtocol2 = protocol2
                 }
                 return .make(registry: registry, open: open, otherProvider: false, summaries: summaries,
                              attachProgress: [Self.open: 12], attachWaits: waits, exchange: signals, playbackHold: hold)
@@ -110,6 +118,17 @@ struct ServerSynchronizationSettingsViewTests {
                 return make([active], open: .server(Self.open), signals: signals)
             case .changeTooLarge: return make([active], open: .server(Self.open), signals: .init(pause: .changeTooLarge))
             case .changeRefused: return make([active], open: .server(Self.open), signals: .init(pause: .changeRefused, attentionItems: 1))
+            case .protocol2: return make([active], open: .server(Self.open), protocol2: true)
+            case .libraryReplaced:
+                var signals = ServerSynchronizationSignals(pause: .lineageUnknown)
+                signals.libraryReplacedAt = Self.replacedAt
+                return make([active], open: .server(Self.open), signals: signals)
+            case .earlierLibrary: return make([active, Self.entry(Self.kept, .inactive)], open: .server(Self.open))
+            case .protocol2NothingUnsent: return make([active], open: .server(Self.open), protocol2: true, unsent: 0)
+            case .unrecovered:
+                var signals = ServerSynchronizationSignals()
+                signals.unrecoveredChanges = 2
+                return make([active], open: .server(Self.open), signals: signals, protocol2: true)
             case .readyPlaying: return make([Self.entry(Self.open, .ready)], hold: .playing)
             case .readyInterrupted: return make([Self.entry(Self.open, .ready)], hold: .resumingAfterInterruption)
             case .loggedOutInterrupted:
@@ -130,13 +149,17 @@ struct ServerSynchronizationSettingsViewTests {
             case .attaching, .ready, .startingOver, .attachingWaitsForWiFi, .attachingWaitsForSpace:
                 return ["preference_synchronization_description", "ntp_server_status", "pref_synchronization_logout"]
             case .server: return server
+            case .protocol2, .protocol2NothingUnsent:
+                return Array(server.prefix(4)) + ["ntp_server_use_server_library"] + server.dropFirst(4)
+            case .unrecovered: return status(Array(server.prefix(4)) + ["ntp_server_use_server_library"] + server.dropFirst(4))
             case .unreachable, .noAnswer: return status(server)
             case .needsSignIn, .serverNeedsUpdate, .appNeedsUpdate, .recovering, .recoveryIncomplete, .recoveryWaiting: return status(server)
             case .serverRestored, .sharedInstallation, .serverLostChanges, .waitingForBackground, .changeTooLarge: return status(server)
             case .changeRefused: return status(Array(server.dropLast())) + ["ntp_server_attention", "pref_synchronization_logout"]
             case .offline, .waitingForWiFi, .waitingForSpace, .fullSynchronizing, .fullSynchronizationWaitsForWiFi, .fullSynchronizationWaitsOffline,
                  .recoveryWaitingForSpace, .recoveryWaitsForWiFi: return status(server)
-            case .lineageUnknown, .lineageUnknownSignedOut: return status(server, extra: ["ntp_server_start_over"])
+            case .lineageUnknown, .lineageUnknownSignedOut, .libraryReplaced: return status(server, extra: ["ntp_server_start_over"])
+            case .earlierLibrary: return server + ["ntp_server_libraries"]
             case .attention: return Array(server.dropLast()) + ["ntp_server_attention", "pref_synchronization_logout"]
             case .readyPlaying, .readyInterrupted:
                 return ["preference_synchronization_description", "ntp_server_status", "ntp_server_stop_playback", "pref_synchronization_logout"]
@@ -147,7 +170,10 @@ struct ServerSynchronizationSettingsViewTests {
         /// The status row's title and summary as a person reads them.
         var status: (String, String)? {
             switch self {
-            case .keptLibraries, .server, .attention: nil
+            case .keptLibraries, .server, .attention, .protocol2, .protocol2NothingUnsent, .earlierLibrary: nil
+            case .libraryReplaced:
+                ("Synchronization paused", "The library on the server was replaced on \(Self.replacedAt.formatted(date: .long, time: .omitted)). This library and its changes are kept on this device.")
+            case .unrecovered: ("2 changes couldn't be recovered", "See the synchronization log")
             case .unreachable: ("Waiting for the server", "The server cannot be reached. Changes are kept and sent when it can.")
             case .noAnswer: ("Waiting for the server", "The server did not answer in time. Changes are kept and sent again shortly.")
             case .loggedOut: ("Logged out", "This device's library will be used when playback is paused or stopped.")
@@ -191,13 +217,14 @@ struct ServerSynchronizationSettingsViewTests {
             case .attachingWaitsForWiFi: "Waiting for Wi-Fi"
             case .ready, .readyPlaying, .readyInterrupted: "Ready"
             case .needsSignIn: "Sign in again"
-            case .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .lineageUnknownSignedOut, .serverRestored, .sharedInstallation,
-                 .serverLostChanges, .changeTooLarge, .changeRefused: "Paused"
+            case .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .lineageUnknownSignedOut, .libraryReplaced, .serverRestored,
+                 .sharedInstallation, .serverLostChanges, .changeTooLarge, .changeRefused: "Paused"
             case .recovering: "Restoring…"
             case .unreachable, .noAnswer: "Waiting for the server"
             case .offline: "No network connection"
             case .waitingForWiFi: "Waiting for Wi-Fi"
-            case .server, .recoveryIncomplete, .recoveryWaiting, .attention, .waitingForBackground, .waitingForSpace, .fullSynchronizing, .fullSynchronizationWaitsForWiFi,
+            case .protocol2, .protocol2NothingUnsent, .unrecovered: "Successful ("
+            case .server, .earlierLibrary, .recoveryIncomplete, .recoveryWaiting, .attention, .waitingForBackground, .waitingForSpace, .fullSynchronizing, .fullSynchronizationWaitsForWiFi,
                  .fullSynchronizationWaitsOffline: "Successful ("
             case .recoveryWaitingForSpace, .recoveryWaitsForWiFi: "Restoring…"
             }
@@ -274,7 +301,7 @@ struct ServerSynchronizationSettingsViewTests {
                 if let (title, summary) = state.status {
                     let status: UIControl = try #require(find("ntp_server_status", in: settings))
                     #expect(status.accessibilityLabel == title && status.accessibilityValue == summary)
-                    #expect(status.accessibilityTraits.contains([.needsSignIn, .recoveryIncomplete, .recoveryWaiting].contains(state) ? .button : .staticText))
+                    #expect(status.accessibilityTraits.contains([.needsSignIn, .recoveryIncomplete, .recoveryWaiting, .unrecovered].contains(state) ? .button : .staticText))
                 }
                 let provider: UIControl = try #require(find("preference_synchronization_description", in: settings))
                 if page.showsOrdinaryRows {
@@ -289,10 +316,28 @@ struct ServerSynchronizationSettingsViewTests {
                     let sync: UIControl = try #require(find("pref_synchronization_sync", in: settings))
                     #expect(sync.accessibilityValue == "Synchronize subscription and episode state changes\n4 changes not yet synchronized")
                 }
+                // Use the server's library: offered with the unsent changes counted, or disabled with why.
+                if page.rows.contains(.useServerLibrary) {
+                    let use: UIControl = try #require(find("ntp_server_use_server_library", in: settings))
+                    #expect(use.accessibilityLabel == "Use the server's library")
+                    if state == .protocol2NothingUnsent {
+                        #expect(!use.isEnabled && use.accessibilityValue == "Nothing waiting to be sent" && use.accessibilityTraits.contains(.notEnabled))
+                    } else {
+                        #expect(use.isEnabled && use.accessibilityValue == "4 changes not yet synchronized" && use.accessibilityTraits.contains(.button))
+                    }
+                } else {
+                    #expect(find("ntp_server_use_server_library", in: settings, as: UIControl.self) == nil)
+                }
                 if state == .keptLibraries {
                     let kept: UIControl = try #require(find("ntp_server_libraries", in: settings))
                     #expect(kept.accessibilityLabel == "Server libraries on this device")
                     #expect(kept.accessibilityValue == "2 libraries, 7 changes not yet synchronized")
+                }
+                if state == .earlierLibrary {
+                    let kept: UIControl = try #require(find("ntp_server_libraries", in: settings))
+                    #expect(kept.accessibilityLabel == "Server libraries on this device")
+                    #expect(kept.accessibilityValue == "1 library, 3 changes not yet synchronized")
+                    #expect(kept.accessibilityTraits.contains(.button))
                 }
                 if state == .attention {
                     let attention: UIControl = try #require(find("ntp_server_attention", in: settings))
@@ -311,7 +356,8 @@ struct ServerSynchronizationSettingsViewTests {
                 var expected: [String: SynchronizationSettingsView.Action] = [
                     "ntp_server_setlogin_information": .serverPassword, "pref_synchronization_sync": .synchronize,
                     "pref_synchronization_force_full_sync": .full, "ntp_server_log": .log, "ntp_server_attention": .attention,
-                    "ntp_server_start_over": .startOver, "pref_synchronization_logout": .logout, "ntp_server_libraries": .keptLibraries]
+                    "ntp_server_start_over": .startOver, "pref_synchronization_logout": .logout, "ntp_server_libraries": .keptLibraries,
+                    "ntp_server_use_server_library": .useServerLibrary]
                 if page.showsOrdinaryRows {
                     // Today's rows without an account: only the provider choice and the kept libraries act.
                     expected = ["preference_synchronization_description": .choose, "ntp_server_libraries": .keptLibraries]
@@ -319,7 +365,7 @@ struct ServerSynchronizationSettingsViewTests {
                 if page.rows.contains(.stopPlayback) { expected["ntp_server_stop_playback"] = .stopPlayback }
                 if state == .needsSignIn { expected["ntp_server_status"] = .serverPassword }
                 // "See the synchronization log." opens the log: a recovery that could not restore everything or waits.
-                if state == .recoveryIncomplete || state == .recoveryWaiting { expected["ntp_server_status"] = .log }
+                if state == .recoveryIncomplete || state == .recoveryWaiting || state == .unrecovered { expected["ntp_server_status"] = .log }
                 var acted: Set<String> = []
                 for row in settings.subviews.compactMap({ $0 as? UIControl }) where row.isEnabled {
                     let id = row.accessibilityIdentifier ?? ""
@@ -329,6 +375,7 @@ struct ServerSynchronizationSettingsViewTests {
                     if !actions.isEmpty { acted.insert(id) }
                 }
                 let shown = Set(state.identifiers + (state == .needsSignIn ? ["ntp_server_status"] : []))
+                    .subtracting(state == .protocol2NothingUnsent ? ["ntp_server_use_server_library"] : [])
                 #expect(acted == Set(expected.keys).intersection(shown), "\(state): rows that acted \(acted.sorted())")
             }
         }
@@ -465,16 +512,22 @@ struct ServerSynchronizationSettingsViewTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func keptLibrariesListEachWithLogInAndRemove(rtl: Bool) async throws {
-        let page = PageState.keptLibraries.page
+    /// "Server libraries on this device" (PROTOCOL §15.5, §17.16): each kept library with its account, its unsent changes and last
+    /// synchronization, Remove library and Export, and, while no server library is in use, Log in as the trailing action;
+    /// signed in to the account's new library after a Replace, the earlier library has no Log in. Every button is inside the
+    /// window, a full touch target, apart from the others, and acts for its own library.
+    @Test(arguments: [PageState.keptLibraries, .earlierLibrary], [false, true])
+    func keptLibrariesListEachWithExportRemoveAndLogIn(state: PageState, rtl: Bool) async throws {
+        let page = state.page
+        let logsIn = page.mode == .none
         try await withViewTestWindow { host, window in
-            let body = KeptServerLibrariesBody(libraries: page.keptLibraries)
+            let body = KeptServerLibrariesBody(libraries: page.keptLibraries, logsIn: logsIn)
             let dialog = SourceMessageController(title: Appearance.text("ntp_server_libraries_title"), message: "",
                 positive: .init(title: Appearance.text("close_label"), identifier: "keptLibrariesClose"), customBody: body)
             if rtl { dialog.traitOverrides.layoutDirection = .rightToLeft }
-            var logins: [String] = [], removals: [String] = []
-            body.onLogin = { logins.append($0.entry.id) }; body.onRemove = { removals.append($0.entry.id) }
+            var logins: [String] = [], exports: [String] = [], removals: [String] = []
+            body.onLogin = { logins.append($0.entry.id) }; body.onExport = { exports.append($0.entry.id) }
+            body.onRemove = { removals.append($0.entry.id) }
             host.present(dialog, animated: false)
             try await wait { dialog.view.window != nil && !dialog.isBeingPresented }
             dialog.view.layoutIfNeeded()
@@ -483,16 +536,33 @@ struct ServerSynchronizationSettingsViewTests {
                 #expect(name.text == "\(library.entry.username) on sync.example.test")
                 let details: UILabel = try #require(find("keptLibraryDetails-\(library.entry.id)", in: body))
                 #expect(details.text?.contains("changes not yet synchronized") == true && details.text?.contains("Last synchronized") == true)
-                let login: UIButton = try #require(find("keptLibraryLogin-\(library.entry.id)", in: body))
                 let remove: UIButton = try #require(find("keptLibraryRemove-\(library.entry.id)", in: body))
-                let loginFrame = login.convert(login.bounds, to: window), removeFrame = remove.convert(remove.bounds, to: window)
-                #expect(window.bounds.contains(loginFrame) && window.bounds.contains(removeFrame) && loginFrame.height >= 48)
-                // "Log in" is the trailing action, as a dialog's confirming button.
-                #expect(rtl ? loginFrame.maxX <= removeFrame.minX : loginFrame.minX >= removeFrame.maxX)
-                login.sendActions(for: .touchUpInside); remove.sendActions(for: .touchUpInside)
+                let export: UIButton = try #require(find("keptLibraryExport-\(library.entry.id)", in: body))
+                #expect(remove.accessibilityLabel == "Remove library" && export.accessibilityLabel == "Export")
+                var buttons = [remove, export]
+                let login = find("keptLibraryLogin-\(library.entry.id)", in: body, as: UIButton.self)
+                #expect((login != nil) == logsIn)
+                if let login { #expect(login.accessibilityLabel == "Log in"); buttons.append(login) }
+                let frames = buttons.map { $0.convert($0.bounds, to: window) }
+                for frame in frames { #expect(window.bounds.contains(frame) && frame.height >= 48 && frame.width >= 44, "\(frame)") }
+                // At the default text size each action reads whole, on one line.
+                for button in buttons {
+                    let title = try #require(button.titleLabel)
+                    #expect(title.bounds.height < 1.5 * title.font.lineHeight && title.bounds.width + 0.5 >= title.intrinsicContentSize.width,
+                            "\(button.accessibilityIdentifier ?? "") \(title.bounds) \(title.intrinsicContentSize)")
+                }
+                // In reading order, apart: side by side, the last ("Log in" when shown) trailing as a dialog's confirming button,
+                // or, where they do not fit on one line, under each other at the trailing edge.
+                for (before, after) in zip(frames, frames.dropFirst()) {
+                    let beside = rtl ? after.maxX <= before.minX + 0.5 : after.minX >= before.maxX - 0.5
+                    let under = after.minY >= before.maxY - 0.5 && abs(rtl ? after.minX - before.minX : after.maxX - before.maxX) < 0.5
+                    #expect(beside || under, "\(before) \(after)")
+                }
+                for button in buttons { button.sendActions(for: .touchUpInside) }
             }
-            #expect(logins == page.keptLibraries.map(\.entry.id) && removals == logins)
-            snapshot(dialog.view, "kept-libraries-dialog-\(rtl ? "rtl" : "ltr")")
+            let ids = page.keptLibraries.map(\.entry.id)
+            #expect(exports == ids && removals == ids && logins == (logsIn ? ids : []))
+            snapshot(dialog.view, "kept-libraries-dialog-\(state.rawValue)-\(rtl ? "rtl" : "ltr")")
             dialog.dismiss(animated: false)
             try await wait { host.presentedViewController == nil }
         }

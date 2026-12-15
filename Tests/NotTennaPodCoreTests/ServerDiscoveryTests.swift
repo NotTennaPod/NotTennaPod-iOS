@@ -1065,6 +1065,42 @@ private final class DeliveryCounter: @unchecked Sendable {
 // MARK: - Observations within the fact bound (PROTOCOL §6.13)
 
 extension ServerDiscoveryTests {
+    /// First population is drained before push. Even when each episode fits, their combined observation may not.
+    @Test func deferredObservationsRespectTheAdvertisedFactBound() async throws {
+        try await withFixture { fixture in
+            let items = (1...6).map { Item("g\($0)", "Episode \($0)", day: Double($0)) }
+            let (feed, _, _) = try await registered(fixture, items)
+            let before = try fixture.outboxCount()
+            let bound = 3_000
+            await fixture.store.setServerFactBoundForTesting(bound)
+            while try await fixture.store.recordDeferredObservations(feedID: feed.id) {}
+            let facts = try fixture.newFacts(after: before).filter { $0.type == "catalog.observe" }
+            let sizes = try facts.map { try $0.json.canonicalBytes().count }
+            #expect(sizes.allSatisfy { $0 <= bound })
+            #expect(facts.compactMap { $0.payload["feed"]?["fields"]?["title"]?.stringValue } == ["Show"])
+            #expect(observations(facts).joined().sorted() == items.map(\.title).sorted())
+            #expect(try fixture.rows("SELECT count(*) FROM ntp_observation_work") == [["0"]])
+        }
+    }
+
+    /// A podcast description larger than one part still fits in a framed fact. Keep the whole record.
+    @Test func aLargePodcastDescriptionIsObservedWhole() async throws {
+        try await withFixture { fixture in
+            let (feed, _, _) = try await registered(fixture)
+            let before = try fixture.outboxCount()
+            var fetched = Self.fetched(Self.base)
+            let description = String(repeating: "Show notes 🎧 ", count: 20_000)
+            fetched.feed.description = description
+            fetched.recatalog()
+            _ = try await fixture.store.applyRefresh(fetched, feedID: feed.id, options: .init(now: Self.date(10)))
+            let facts = try fixture.newFacts(after: before).filter { $0.type == "catalog.observe" }
+            let descriptions = facts.compactMap { $0.payload["feed"]?["fields"]?["description"]?.stringValue }
+            #expect(descriptions.count == 1)
+            #expect(descriptions.first?.utf8.elementsEqual(description.utf8) == true)
+            #expect(observations(facts).joined().sorted() == Self.base.map(\.title).sorted())
+        }
+    }
+
     /// Under the bound the server advertises, an item too large with its occurrence (over half the bound) is not observed,
     /// nor a podcast record too large for a fact with its items; the other items are observed, and the log says so.
     @Test(arguments: [false, true]) func anItemOrPodcastRecordTooLargeIsNotObservedWhileTheOthersAre(feedHeader: Bool) async throws {

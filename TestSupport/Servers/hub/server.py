@@ -126,7 +126,8 @@ class ServerLifecycle:
                 with self.process_lock:
                     if self.closing.is_set():
                         raise ServerError("startup cancelled by shutdown")
-                    self.process = owned_popen(arguments, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                    launcher = Path(__file__).resolve().parents[1] / "local-server.sh"
+                    self.process = owned_popen([str(launcher), *arguments], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
             finally:
                 log.close()
             self.hung = False
@@ -430,29 +431,52 @@ class ServerLifecycle:
         self.send("POST", f"/v1/admin/accounts/{account_id}/password", {"password": password})
         self.events.emit("server", "password_changed", account_id=account_id)
 
-    def import_library(self, username: str, password: str, database: Path) -> dict:
-        """The web client's library import (PROTOCOL §11.5): sign in, register a browser, upload, finish, wait for publication."""
+    def import_library(self, username: str, password: str, database: Path, replace: str | None = None) -> dict:
+        """The web client's library import (PROTOCOL §11.5): sign in, register a browser, upload, finish, wait for publication.
+        `replace`: Replace library (PROTOCOL §17.16) of an account with a library, its pre-replace backup kept under that name
+        for `restore`, which undoes it."""
+        if replace is not None:
+            with self.lock:
+                if not self.keys.exists():  # the bundle restores the pre-replace backup
+                    self._export_keys()
         session: dict = {}
-        self.send("POST", "/v1/auth/web", {"username": username, "password": password}, session)
-        self.send("POST", "/v1/installations", {"install_id": str(uuid.uuid4()), "instance_nonce": str(uuid.uuid4()),
-                                                "name": "Fixture browser", "app_version": "fixture",
-                                                "capabilities": ["favorites", "history", "inbox", "queue", "statistics"]}, session)
+
+        def log_in() -> None:
+            session.clear()
+            self.send("POST", "/v1/auth/web", {"username": username, "password": password}, session)
+            self.send("POST", "/v1/installations", {"install_id": str(uuid.uuid4()), "instance_nonce": str(uuid.uuid4()),
+                                                    "name": "Fixture browser", "app_version": "fixture",
+                                                    "capabilities": ["favorites", "history", "inbox", "queue", "statistics"]}, session)
+
+        log_in()
         data = database.read_bytes()
         kind = "opml" if database.suffix.lower() == ".opml" else "android_db"
-        reserved = self.send("POST", "/v1/import", {"kind": kind, "fingerprint": hashlib.sha256(data).hexdigest(),
-                                                   "size": len(data), "file_name": database.name}, session)
+        reservation = {"kind": kind, "fingerprint": hashlib.sha256(data).hexdigest(), "size": len(data), "file_name": database.name}
+        if replace is not None:
+            reservation["replace"] = True
+        reserved = self.send("POST", "/v1/import", reservation, session)
         chunk = 3 << 20
         for number, start in enumerate(range(0, len(data), chunk)):
             self.send("PUT", f"/v1/import/{reserved['import_id']}/chunks/{number}",
                       {"data": base64.b64encode(data[start:start + chunk]).decode()}, session)
-        self.send("POST", f"/v1/import/{reserved['import_id']}/finish", {}, session)
+        self.send("POST", f"/v1/import/{reserved['import_id']}/finish", {"confirm": username} if replace is not None else {}, session)
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             if self.closing.is_set():
                 raise ServerError("import cancelled by shutdown")
-            status = self.send("GET", f"/v1/import/{reserved['import_id']}", None, session)
+            try:
+                status = self.send("GET", f"/v1/import/{reserved['import_id']}", None, session)
+            except urllib.error.HTTPError as error:
+                if error.code != 401 or replace is None:
+                    raise
+                log_in()  # a Replace's publication signs this browser out with every other device
+                continue
             if status.get("status") in ("published", "failed"):
-                self.events.emit("server", "imported", username=username, status=status.get("status"))
+                if replace is not None and status.get("pre_replace_backup"):
+                    with self.lock:
+                        self.names[replace] = str(self.backups / status["pre_replace_backup"])
+                        (self.backups / "names.json").write_text(json.dumps(self.names, indent=2))
+                self.events.emit("server", "imported", username=username, status=status.get("status"), replace=replace is not None)
                 return status
             self.closing.wait(0.2)
         raise ServerError("the import did not finish within 120 s")

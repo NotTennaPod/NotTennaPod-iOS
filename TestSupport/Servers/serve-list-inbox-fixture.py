@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from fixture_ports import PORTS
 import argparse
 from datetime import datetime, timezone
 from email.utils import format_datetime
@@ -230,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=18777)
+    parser.add_argument("--port", type=int, default=PORTS["list-inbox"])
     parser.add_argument("--media-base-url", default=None)
     args = parser.parse_args()
 

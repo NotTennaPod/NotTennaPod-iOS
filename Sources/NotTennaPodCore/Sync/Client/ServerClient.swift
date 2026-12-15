@@ -43,6 +43,32 @@ public struct ServerSignIn: Equatable, Sendable {
     public var accountID: String
     public var namespace: String
     public var username: String
+    /// The account's current library, named by a protocol-2 server (PROTOCOL §17.16); nil from protocol 1.
+    public var library: ServerAccountLibrary? = nil
+}
+
+/// The account's current library as a protocol-2 server names it at sign-in and on `409 lineage_unknown` (PROTOCOL §17.16):
+/// its log, and when a Replace published it.
+public struct ServerAccountLibrary: Equatable, Sendable {
+    public var logID: String
+    /// Milliseconds since 1970: when Replace library published it (nil: the account's own first library).
+    public var replacedAt: Int64?
+
+    public init(logID: String, replacedAt: Int64? = nil) { self.logID = logID; self.replacedAt = replacedAt }
+
+    /// The wire's `{log_id, created_at, replaced_at?}`; nil for anything else.
+    public init?(_ json: ContractJSON?) {
+        guard let logID = json?["log_id"]?.stringValue, !logID.isEmpty else { return nil }
+        self.init(logID: logID, replacedAt: json?["replaced_at"]?.integerValue)
+    }
+
+    var json: ContractJSON {
+        var value: ContractObject = ["log_id": .string(logID)]
+        if let replacedAt { value["replaced_at"] = .integer(replacedAt) }
+        return .object(value)
+    }
+
+    public var replacedDate: Date? { replacedAt.map { Date(timeIntervalSince1970: Double($0) / 1_000) } }
 }
 
 /// Every outcome a person can be told about in plain words (PROTOCOL §15.5), plus the protocol answers the flows act on.
@@ -78,11 +104,13 @@ public enum ServerClientError: Error, Equatable, Sendable {
 }
 
 /// The phone's HTTP client for the account endpoints (PROTOCOL §15.4): `/v1/info`, `/v1/auth/device`,
-/// sign-out, `/v1/installations` and the attach snapshot. Requests are JSON with `NotTennaPod-Protocol: 1`; it uses
+/// sign-out and `/v1/installations`. Requests are JSON with `NotTennaPod-Protocol: 1`, except the sign-in, which carries the
+/// version both sides speak (a first attachment's snapshot and catch-up are sync requests, in that version too:
+/// `exchangeTransport`); it uses
 /// the synchronization transport, so proxy settings apply as for gpodder.net. Never logs bodies: they hold passwords
 /// and tokens.
 public struct ServerClient: Sendable {
-    public static let protocolVersions = 1...1
+    public static let protocolVersions = 1...2
     public let address: ServerAddress
     private let transport: any SynchronizationHTTPTransport
     private let userAgent: String
@@ -96,23 +124,35 @@ public struct ServerClient: Sendable {
 
     public func info() async throws -> ServerInfo {
         let answer = try await send("GET", "v1/info")
-        guard let id = answer["server_id"]?.stringValue, !id.isEmpty,
-              let low = answer["protocol"]?["min"]?.integerValue, let high = answer["protocol"]?["max"]?.integerValue,
-              low <= high else { throw ServerClientError.notAServer }
-        // The highest version both speak; none: whichever side is older needs updating (PROTOCOL §10).
-        let common = min(Int(high), Self.protocolVersions.upperBound)
-        guard common >= max(Int(low), Self.protocolVersions.lowerBound) else {
-            throw Int(high) < Self.protocolVersions.lowerBound ? ServerClientError.serverNeedsUpdate : ServerClientError.appNeedsUpdate
+        guard let id = answer["server_id"]?.stringValue, !id.isEmpty, let range = Self.protocolRange(answer) else {
+            throw ServerClientError.notAServer
+        }
+        // None in common: whichever side is older needs updating (PROTOCOL §10).
+        guard let common = Self.commonVersion(range) else {
+            throw range.upperBound < Self.protocolVersions.lowerBound ? ServerClientError.serverNeedsUpdate : ServerClientError.appNeedsUpdate
         }
         return ServerInfo(serverID: id, protocolVersion: common, bounds: answer["bounds"])
     }
 
+    /// The versions a server's `GET /v1/info` says it speaks (`protocol: {min, max}`); nil when it says none.
+    static func protocolRange(_ info: ContractJSON) -> ClosedRange<Int>? {
+        guard let low = info["protocol"]?["min"]?.integerValue, let high = info["protocol"]?["max"]?.integerValue, low <= high else { return nil }
+        return Int(clamping: low)...Int(clamping: high)
+    }
+
+    /// The version every request carries (PROTOCOL §17.1): the highest both this app and the server speak; nil when none.
+    static func commonVersion(_ server: ClosedRange<Int>) -> Int? {
+        let common = min(server.upperBound, protocolVersions.upperBound)
+        return common >= max(server.lowerBound, protocolVersions.lowerBound) ? common : nil
+    }
+
+    /// `protocolVersion`: the version both speak (`info()`); a protocol-2 answer names the account's library.
     public func signIn(username: String, password: String, installID: String, transportNonce: String,
-                       device: ServerDevice) async throws -> ServerSignIn {
+                       device: ServerDevice, protocolVersion: Int) async throws -> ServerSignIn {
         let body: ContractJSON = ["username": .string(username), "password": .string(password),
                                   "install_id": .string(installID), "instance_nonce": .string(transportNonce),
                                   "device": device.json]
-        let answer = try await send("POST", "v1/auth/device", body: body, signingIn: true)
+        let answer = try await send("POST", "v1/auth/device", body: body, signingIn: true, protocolVersion: protocolVersion)
         guard let token = answer["token"]?.stringValue, !token.isEmpty,
               let install = answer["install_id"]?.stringValue, install == installID,
               let account = answer["account"]?["account_id"]?.stringValue, ContractIdentity.isUUID(account),
@@ -120,7 +160,8 @@ public struct ServerClient: Sendable {
             throw ServerClientError.notAServer
         }
         return ServerSignIn(token: token, installID: install, accountID: account, namespace: namespace,
-                            username: answer["account"]?["username"]?.stringValue ?? username)
+                            username: answer["account"]?["username"]?.stringValue ?? username,
+                            library: ServerAccountLibrary(answer["library"]))
     }
 
     /// Best effort: the caller forgets the token whatever happens.
@@ -140,27 +181,21 @@ public struct ServerClient: Sendable {
             token: token)
     }
 
-    /// One page of a snapshot (PROTOCOL §6.4): the request's first page, or the page a token names.
-    /// `allowsMobile`: whether the system may use mobile data or a Low Data Mode network for it (the "Synchronization"
-    /// mobile-data preference).
-    public func snapshotPage(token: String, installID: String, page: String?, allowsMobile: Bool = true) async throws -> ContractJSON {
-        var body: ContractObject = ["mode": "attach", "install_id": .string(installID), "acked_install_seq": 0]
-        if let page { body["page"] = .string(page) }
-        return try await send("POST", "v1/snapshot", body: .object(body), token: token, allowsMobile: allowsMobile)
+    /// The synchronization transport for an installation's token, on this client's HTTP transport and user agent: every request
+    /// in the version both sides speak (`HTTPServerExchangeTransport`). A first attachment downloads its snapshot and catches
+    /// up through it, as the exchange does. `network`: sync's network gate.
+    public func exchangeTransport(token: String, network: (any ServerSyncNetworkGate)? = nil) -> HTTPServerExchangeTransport {
+        HTTPServerExchangeTransport(base: URL(string: address.string)!, transport: transport, userAgent: userAgent, network: network, token: { token })
     }
 
     // MARK: - Transport
 
     func send(_ method: String, _ path: String, body: ContractJSON? = nil, token: String? = nil,
-              signingIn: Bool = false, allowsMobile: Bool = true) async throws -> ContractJSON {
+              signingIn: Bool = false, protocolVersion: Int = 1) async throws -> ContractJSON {
         var request = URLRequest(url: address.endpoint(path), cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
-        if !allowsMobile {
-            request.allowsExpensiveNetworkAccess = false
-            request.allowsConstrainedNetworkAccess = false
-        }
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("1", forHTTPHeaderField: "NotTennaPod-Protocol")
+        request.setValue(String(protocolVersion), forHTTPHeaderField: "NotTennaPod-Protocol")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

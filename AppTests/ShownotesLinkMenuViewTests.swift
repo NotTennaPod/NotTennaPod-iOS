@@ -69,10 +69,22 @@ struct ShownotesLinkMenuViewTests {
             #expect(shared == expectedSelection)
             await web.performSelectionAction(.webSearch)
             #expect(search == ShownotesWebView.webSearchURL(for: expectedSelection).absoluteString)
-            let change = UIPasteboard.general.changeCount
+            // WebKit owns Copy. Capture its actual selected fragment at the copy event and cancel
+            // publication to the shared clipboard. Plain selection.toString() omits image alternatives.
+            _ = try await web.callAsyncJavaScript("""
+                document.addEventListener("copy", event => {
+                    event.preventDefault();
+                    const copy = document.createElement("div");
+                    copy.append(getSelection().getRangeAt(0).cloneContents());
+                    for (const image of copy.querySelectorAll("img")) image.replaceWith(image.alt);
+                    document.body.append(copy);
+                    window.copiedText = copy.innerText;
+                    copy.remove();
+                }, {once: true});
+                """, in: nil, contentWorld: .defaultClient)
             web.copy(nil)
-            try await wait { UIPasteboard.general.changeCount != change }
-            #expect(UIPasteboard.general.string == "Linked imageMixed link text\n\nPlain image\n\nSelectableword\n\nText link")
+            let copied = try await web.callAsyncJavaScript("return window.copiedText", in: nil, contentWorld: .defaultClient)
+            #expect(copied as? String == "Linked imageMixed link text\n\nPlain image\n\nSelectableword\n\nText link")
         }
     }
     @Test func searchQueryPreservesReservedCharactersAndUnicode() throws {

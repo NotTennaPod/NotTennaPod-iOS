@@ -7,7 +7,7 @@ final class ShownotesLifetimeTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/shownotes-lifetime.xml")
+        app.subscribe(to: fixtureURL("listening") + "/shownotes-lifetime.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         app.buttons["episodeSecondaryAction"].tap()
         let play = app.buttons["episodePrimaryAction"]
@@ -59,7 +59,7 @@ final class ShownotesLifetimeTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/shownotes-lifetime.xml")
+        app.subscribe(to: fixtureURL("listening") + "/shownotes-lifetime.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         let notes = app.webViews["episodeShownotes"], top = notes.staticTexts["Selectableword"]
         XCTAssertTrue(top.waitForExistence(timeout: 10)); XCTAssertTrue(top.isHittable)
@@ -99,7 +99,7 @@ final class ShownotesLifetimeTests: XCTestCase {
         app.launch()
         addTeardownBlock { @MainActor in app.terminate() }
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/shownotes-modal.xml")
+        app.subscribe(to: fixtureURL("listening") + "/shownotes-modal.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 5)); app.buttons["episode-1"].tap()
         app.buttons["episodeSecondaryAction"].tap()
         let play = app.buttons["episodePrimaryAction"]

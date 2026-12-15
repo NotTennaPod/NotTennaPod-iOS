@@ -7,7 +7,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout:10))
-        app.subscribe(to: "http://127.0.0.1:18807/feed.xml")
+        app.subscribe(to: fixtureURL("player-chapters") + "/feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout:5)); episode.tap(); label(episode,"Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"],"Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -54,7 +54,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout:10))
-        app.subscribe(to: "http://127.0.0.1:18807/rich-feed.xml")
+        app.subscribe(to: fixtureURL("player-chapters") + "/rich-feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout:5)); episode.tap(); label(episode,"Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"],"Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -100,7 +100,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout:10))
-        app.subscribe(to: "http://127.0.0.1:18807/failed-link-feed.xml")
+        app.subscribe(to: fixtureURL("player-chapters") + "/failed-link-feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout:5)); episode.tap(); label(episode,"Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"],"Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -133,7 +133,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         func control(_ path: String) async throws -> [String:Any] {
             let separator = path.contains("?") ? "&" : "?"
-            let (data,response) = try await URLSession.shared.data(from:URL(string:"http://127.0.0.1:18809/\(path)\(separator)run=\(run)")!)
+            let (data,response) = try await URLSession.shared.data(from:URL(string:fixtureURL("chapter-dismissal") + "/\(path)\(separator)run=\(run)")!)
             XCTAssertEqual((response as? HTTPURLResponse)?.statusCode,200)
             return try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any])
         }
@@ -166,7 +166,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         app.launchArguments = ["-test-library-id",run,"-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout:10))
-        app.subscribe(to: "http://127.0.0.1:18809/feed.xml?count=20&run=\(run)")
+        app.subscribe(to: fixtureURL("chapter-dismissal") + "/feed.xml?count=20&run=\(run)")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout:5)); episode.tap(); label(episode,"Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"],"Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -212,7 +212,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication(), run = UUID().uuidString
         func control(_ path: String) async throws -> [String:Any] {
-            let (data,response) = try await URLSession.shared.data(from:URL(string:"http://127.0.0.1:18809/\(path)?run=\(run)")!)
+            let (data,response) = try await URLSession.shared.data(from:URL(string:fixtureURL("chapter-dismissal") + "/\(path)?run=\(run)")!)
             XCTAssertEqual((response as? HTTPURLResponse)?.statusCode,200)
             return try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any])
         }
@@ -227,7 +227,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         app.launchArguments = ["-test-library-id",run,"-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout:10))
-        app.subscribe(to: "http://127.0.0.1:18809/feed.xml?run=\(run)")
+        app.subscribe(to: fixtureURL("chapter-dismissal") + "/feed.xml?run=\(run)")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout:5)); episode.tap(); label(episode,"Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"],"Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -263,7 +263,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         app.launchArguments = ["-test-library-id",UUID().uuidString,"-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout:10))
-        app.subscribe(to: "http://127.0.0.1:18807/text-feed.xml")
+        app.subscribe(to: fixtureURL("player-chapters") + "/text-feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout:5)); episode.tap(); label(episode,"Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"],"Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -310,7 +310,7 @@ final class PlayerChaptersJourneyTests: XCTestCase {
             "-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityM"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout:10))
-        app.subscribe(to: "http://127.0.0.1:18807/text-feed.xml")
+        app.subscribe(to: fixtureURL("player-chapters") + "/text-feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout:5)); episode.tap(); label(episode,"Play")
         episode.tap(); label(app.buttons["miniPlayerPlay"],"Pause"); app.buttons["miniPlayerPlay"].tap()
@@ -353,13 +353,13 @@ final class PlayerChaptersJourneyTests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication(), run = UUID().uuidString
         func release(_ fraction: Double) async throws {
-            let (_, response) = try await URLSession.shared.data(from:URL(string:"http://127.0.0.1:18808/release?run=\(run)&fraction=\(fraction)")!)
+            let (_, response) = try await URLSession.shared.data(from:URL(string:fixtureURL("player-buffering") + "/release?run=\(run)&fraction=\(fraction)")!)
             XCTAssertEqual((response as? HTTPURLResponse)?.statusCode,200)
         }
         app.launchArguments = ["-test-library-id", run, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout:10))
-        app.subscribe(to: "http://127.0.0.1:18808/feed.xml?run=\(run)&kind=\(kind)")
+        app.subscribe(to: fixtureURL("player-buffering") + "/feed.xml?run=\(run)&kind=\(kind)")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout:5)); app.buttons["episode-1"].tap()
         XCTAssertTrue(app.buttons["episodePrimaryAction"].waitForExistence(timeout:5))
         XCTAssertEqual(app.buttons["episodePrimaryAction"].label,"Stream"); app.buttons["episodePrimaryAction"].tap()

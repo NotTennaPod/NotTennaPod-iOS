@@ -1,21 +1,15 @@
 import Foundation
 
-/// The argument lists of the seeded and real-time suites: every seed and case by default (FULL), or with
-/// `NTP_SEEDS=short` the short set each suite names, for a change's own run, SHORT and MEDIUM (docs/TESTING.md "Test tiers").
-/// A short set samples other libraries and combinations; it is a different experiment, not the full one made smaller.
+/// Changes sample seeds. A release uses the same sample plus every oracle witness
+/// and the large-library checks in the selected suites. FULL runs every case.
 enum TestSeeds {
-    static let short = ProcessInfo.processInfo.environment["NTP_SEEDS"] == "short"
+    private static let mode = ProcessInfo.processInfo.environment["NTP_SEEDS"]
+    static let short = mode == "short" || mode == "release"
 
-    /// `all`, or `subset` under `NTP_SEEDS=short`.
     static func pick<T>(_ all: [T], short subset: [T]) -> [T] { short ? subset : all }
 
-    /// The oracle witnesses (mutation checks and the oracles' own negative controls) and the large-library scale suite
-    /// (`LargeLibraryScaleTests`) run in the full set only (FULL); the short set runs the product checks beside them.
-    static let full = !short
-
-    /// A product check and its mutation (`mutated: true`): the mutated case is a witness, run in the full set only.
-    static let mutated = pick([false, true], short: [false])
-
-    /// A product check (nil) and its faults: the faulted cases are witnesses, run in the full set only.
-    static func faults<T>(_ faults: [T]) -> [T?] { pick([nil] + faults.map { Optional($0) }, short: [nil]) }
+    /// Negative controls, mutation witnesses and the 50,000-episode library.
+    static let full = mode != "short"
+    static let mutated = full ? [false, true] : [false]
+    static func faults<T>(_ faults: [T]) -> [T?] { full ? [nil] + faults.map { Optional($0) } : [nil] }
 }

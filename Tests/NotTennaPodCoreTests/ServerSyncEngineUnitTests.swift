@@ -11,8 +11,13 @@ import Testing
         private let lock = NSLock()
         private var paths: [String] = []
         let answer: @Sendable (String, ContractJSON?) async throws -> ContractJSON
-        init(_ answer: @escaping @Sendable (String, ContractJSON?) async throws -> ContractJSON) { self.answer = answer }
+        /// The protocol version the server speaks with this app.
+        let version: Int
+        init(version: Int = 1, _ answer: @escaping @Sendable (String, ContractJSON?) async throws -> ContractJSON) {
+            self.answer = answer; self.version = version
+        }
         var requests: [String] { lock.withLock { paths } }
+        func protocolVersion() async throws -> Int { version }
         func send(_ method: String, _ path: String, body: ContractJSON?) async throws -> ContractJSON {
             lock.withLock { paths.append(path) }
             return try await answer(path, body)
@@ -234,7 +239,9 @@ import Testing
         var requests: [URLRequest] { lock.withLock { sent } }
         func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
             lock.withLock { sent.append(request) }
-            return .init(status: 200, body: Data("{}".utf8))
+            // The transport asks the server's version before its first request (`GET /v1/info`).
+            let info = request.url?.path.hasSuffix("/v1/info") == true
+            return .init(status: 200, body: Data((info ? #"{"server_id":"s","protocol":{"min":1,"max":1}}"# : "{}").utf8))
         }
     }
 
@@ -256,7 +263,7 @@ import Testing
         #expect(http.requests.isEmpty, "nothing was sent")
         let wifiOnly = HTTPServerExchangeTransport(base: URL(string: "http://127.0.0.1:1")!, transport: http, network: MobileOff(), token: { "t" })
         _ = try await wifiOnly.send("GET", "v1/secrets/x", body: nil)
-        #expect(http.requests.first?.allowsExpensiveNetworkAccess == false)
+        #expect(!http.requests.isEmpty && http.requests.allSatisfy { !$0.allowsExpensiveNetworkAccess }, "the version question too")
         await engine.close()
         await fixture.close()
     }

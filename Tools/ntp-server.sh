@@ -105,6 +105,11 @@ case $mode in
     binary=$out/nottennapod-server
     version=${commit[1,12]}
     if built $binary $version; then print -r -- $binary; exit 0; fi
+    # Several host shards can reach the first exchange at once. Only the first builds the pinned binary.
+    zmodload zsh/system
+    : >> $root/.work/ntp-server-build.lock
+    zsystem flock -f lock_fd $root/.work/ntp-server-build.lock
+    if built $binary $version; then print -r -- $binary; exit 0; fi
     need_server
     tmp=$(mktemp -d $root/.work/ntp-server-build.XXXXXX)
     git -C $checkout archive $commit | tar -x -C $tmp

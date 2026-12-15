@@ -6,10 +6,13 @@
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-# Receipts, logs, pids and the run registry live in this checkout's own .work (never another checkout's): runs on
-# several Simulators from one checkout share its servers, once each listener is checked to be the process this
-# checkout started for it; a listener of anything else (another checkout's fixtures) fails the start loudly.
-STATE=${NTP_FIXTURE_STATE:-$ROOT/.work/test-fixtures}; mkdir -p $STATE
+# Each lane has its own registry, receipts, logs and processes inside this checkout. Lane 1
+# uses the ordinary serial paths and keeps the two static servers alive for the whole run.
+lane=${TEST_RUNNER_NTP_FIXTURE_LANE:-1}
+[[ $lane == [1-4] ]] || { print -u2 "invalid fixture lane $lane"; exit 2 }
+STATE=${NTP_FIXTURE_STATE:-$ROOT/.work/test-fixtures}
+(( lane == 1 )) || STATE=$STATE/lane-$lane
+mkdir -p $STATE
 # Serialize starts/stops/seeding with host tests and resync. A verified inherited descriptor avoids
 # nested acquisition when this script is called by the scheme's pre-action.
 if ! python3 Tools/validation-lock.py --verify; then
@@ -18,33 +21,48 @@ fi
 DEVICE=${2:-${TARGET_DEVICE_IDENTIFIER:-}}
 T=TestSupport/Servers; F=Tests/NotTennaPodCoreTests/Fixtures
 # The hub's run folder; an acceptance run (Tools/acceptance.sh) names its own, and keeps it.
+if (( lane != 1 )); then unset NTP_HUB_RUN_DIR; fi
 if [ -n "${NTP_HUB_RUN_DIR:-}" ]; then HUB_RUN=${NTP_HUB_RUN_DIR:a}; HUB_KEEP=--keep; else HUB_RUN=$STATE/hub; HUB_KEEP=""; fi
-# name|port(s) checked|command
+# The port map also goes in the run receipt for the test bundle.
+typeset -A port_map
+endpoints=$(python3 "$T/fixture_ports.py") || exit 1
+port_map=(${=endpoints})
+# name|port checked|command
 SERVERS=(
-  "listening|18765|python3 -u $T/serve-listening-fixture.py"
-  "paged-feed|18766|python3 -u $T/serve-paged-feed-fixture.py"
-  "pull-refresh|18767|python3 -u $T/serve-pull-refresh-fixture.py"
-  "feed-selection|18768|python3 -u $T/serve-feed-selection-fixture.py"
-  "new-episodes|18769|python3 -u $T/serve-new-episodes-fixture.py"
-  "authenticated|18770|python3 -u $T/serve-authenticated-feed-fixture.py"
-  "downloads-controls|18771|python3 -u $T/serve-downloads-controls-fixture.py"
-  "preview|18774|python3 -u $T/serve-preview-fixture.py"
-  "auto-download|18775|python3 -u $T/serve-auto-download-fixture.py"
-  "download-log|18776|python3 -u $T/serve-download-log-fixture.py"
-  "list-inbox|18777|python3 -u $T/serve-list-inbox-fixture.py --host 127.0.0.1 --port 18777"
-  "playback-end|18778|python3 -u $T/serve-playback-end-fixture.py"
-  "proxy|18790|python3 -u $T/serve-proxy-protocol-fixture.py --report $STATE/proxy-report.json --media TestSupport/Media/listening/30sec.mp3 --live-media $F/playback-unknown-duration.mp3 --hls $F/StreamingHLS --hls-aes $F/StreamingHLSAES"
-  "app-playback|18803|python3 -u $T/serve-app-playback-fixture.py"
-  "player-chapters|18807|python3 -u $T/serve-player-chapters.py"
-  "player-buffering|18808|python3 -u $T/serve-player-buffering.py"
-  "chapter-dismissal|18809|python3 -u $T/serve-chapter-dismissal.py"
-  "synchronization|18812|python3 -u $T/serve-synchronization-fixture.py"
-  "nextcloud|18813|python3 -u $T/serve-nextcloud-fixture.py"
-  "discovery|18820|python3 -u $T/serve-discovery-fixture.py"
-  "ntp-server|18831|python3 -u $T/serve-ntp-server-fixture.py --port 18831 --server-port 18830 --publisher-port 18834 --run-dir $HUB_RUN $HUB_KEEP"
-  "playback-audio|59431|python3 -u AppUITests/Fixtures/PlaybackAudio/serve_playback_audio.py --fixtures-root $F --port 59431 --receipt $STATE/playback-audio-receipt.json"
+  "paged-feed|$port_map[paged-feed]|python3 -u $T/serve-paged-feed-fixture.py"
+  "pull-refresh|$port_map[pull-refresh]|python3 -u $T/serve-pull-refresh-fixture.py"
+  "feed-selection|$port_map[feed-selection]|python3 -u $T/serve-feed-selection-fixture.py"
+  "new-episodes|$port_map[new-episodes]|python3 -u $T/serve-new-episodes-fixture.py"
+  "authenticated|$port_map[authenticated]|python3 -u $T/serve-authenticated-feed-fixture.py"
+  "downloads-controls|$port_map[downloads-controls]|python3 -u $T/serve-downloads-controls-fixture.py"
+  "preview|$port_map[preview]|python3 -u $T/serve-preview-fixture.py"
+  "auto-download|$port_map[auto-download]|python3 -u $T/serve-auto-download-fixture.py"
+  "download-log|$port_map[download-log]|python3 -u $T/serve-download-log-fixture.py"
+  "list-inbox|$port_map[list-inbox]|python3 -u $T/serve-list-inbox-fixture.py --host 127.0.0.1 --port $port_map[list-inbox]"
+  "playback-end|$port_map[playback-end]|python3 -u $T/serve-playback-end-fixture.py"
+  "proxy|$port_map[proxy]|python3 -u $T/serve-proxy-protocol-fixture.py --report $STATE/proxy-report.json --media TestSupport/Media/listening/30sec.mp3 --live-media $F/playback-unknown-duration.mp3 --hls $F/StreamingHLS --hls-aes $F/StreamingHLSAES"
+  "app-playback|$port_map[app-playback]|python3 -u $T/serve-app-playback-fixture.py"
+  "player-chapters|$port_map[player-chapters]|python3 -u $T/serve-player-chapters.py"
+  "player-buffering|$port_map[player-buffering]|python3 -u $T/serve-player-buffering.py"
+  "chapter-dismissal|$port_map[chapter-dismissal]|python3 -u $T/serve-chapter-dismissal.py"
+  "synchronization|$port_map[synchronization]|python3 -u $T/serve-synchronization-fixture.py"
+  "nextcloud|$port_map[nextcloud]|python3 -u $T/serve-nextcloud-fixture.py"
+  "playback-audio|$port_map[playback-audio]|python3 -u AppUITests/Fixtures/PlaybackAudio/serve_playback_audio.py --fixtures-root $F --port $port_map[playback-audio] --receipt $STATE/playback-audio-receipt.json"
 )
-[ -n "$DEVICE" ] && SERVERS+=("playback-video|59421|python3 -u AppUITests/Fixtures/PlaybackVideo/serve.py --port 59421 --device $DEVICE")
+[ -n "$DEVICE" ] && SERVERS+=("playback-video|$port_map[playback-video]|python3 -u AppUITests/Fixtures/PlaybackVideo/serve.py --port $port_map[playback-video] --device $DEVICE")
+# The first lane's manual registration keeps both immutable services and the hub alive.
+if (( lane == 1 )); then
+  SERVERS+=(
+    "listening|$port_map[listening]|python3 -u $T/serve-listening-fixture.py"
+    "discovery|$port_map[discovery]|python3 -u $T/serve-discovery-fixture.py"
+  )
+fi
+# The witness retains lane one's hub. Other sync lanes have disposable, private hubs.
+if (( lane == 1 )) || [[ ${TEST_RUNNER_NTP_SYNC:-} == 1 ]]; then
+  SERVERS+=(
+    "ntp-server|$port_map[ntp-server]|python3 -u $T/serve-ntp-server-fixture.py --port $port_map[ntp-server] --server-port $port_map[server] --publisher-port $port_map[publisher] --run-dir $HUB_RUN $HUB_KEEP"
+  )
+fi
 # The script's own tests (TestSupport/Servers/hub/tests/test_fixtures.py) give their own state folder and servers.
 [ -n "${NTP_FIXTURE_SERVERS:-}" ] && SERVERS=("${(@f)NTP_FIXTURE_SERVERS}")
 
@@ -137,6 +155,8 @@ publish_receipt() {
   python3 - "$RUNS" "$DEVICE" "$NTP_FIXTURE_INVOCATION" "$ROOT" "${#SERVERS}" "$seeded" "$NTP_FIXTURE_INVOKER" <<'PY'
 import json, os, subprocess, sys, tempfile, time
 folder, device, invocation, checkout, servers, seeded, invoker = sys.argv[1:]
+sys.path.insert(0, os.path.join(checkout, "TestSupport", "Servers"))
+from fixture_ports import PORTS
 # The invoking process's start, as the UI test bundle reads it (sysctl's start time, whole seconds since 1970).
 shown = subprocess.run(["ps", "-o", "lstart=", "-o", "comm=", "-p", str(int(invoker))], capture_output=True, text=True,
                        env={**os.environ, "LC_ALL": "C"})
@@ -147,7 +167,7 @@ started = int(time.mktime(time.strptime(" ".join(fields[:5]), "%a %b %d %H:%M:%S
 name = os.path.basename(" ".join(fields[5:]))
 handle, temporary = tempfile.mkstemp(dir=folder, prefix=".receipt-")
 with os.fdopen(handle, "w") as out:
-    json.dump({"invocation": invocation, "device": device, "checkout": checkout, "servers": int(servers),
+    json.dump({"ports": PORTS, "invocation": invocation, "device": device, "checkout": checkout, "servers": int(servers),
                "seeded": seeded == "true", "invoker": {"pid": int(invoker), "started": started, "name": name}},
               out, sort_keys=True)
     out.write("\n")
@@ -246,4 +266,24 @@ seed_files() {
   echo "test-fixtures: Files storage seeded"
 }
 status() { for entry in $SERVERS; do local name=${entry%%|*} rest=${entry#*|}; local port=${rest%%|*}; listening $port && echo "up   $port $name" || echo "DOWN $port $name"; done; }
-case ${1:-} in start) start;; seed) seed_files;; stop) stop;; status) status;; *) echo "usage: $0 start|stop|status|seed [device-udid]" >&2; exit 2;; esac
+# Xcode ignores the scheme pre-action's exit code. Invalidate the previous receipt first,
+# then admit only a new invocation, even if the device moved between lanes.
+pre_action() {
+  local invocation=${TEST_RUNNER_NTP_FIXTURE_RUN:-} used=$ROOT/.work/test-fixtures/runs/$DEVICE.used
+  mkdir -p ${used:h} && void_receipt || return 1
+  if [[ -z $invocation ]]; then
+    print -u2 "test-fixtures: give each xcodebuild test a new TEST_RUNNER_NTP_FIXTURE_RUN"
+    return 1
+  fi
+  if grep -qxF -- "$invocation" "$used" 2>/dev/null || ! print -r -- "$invocation" >> "$used"; then
+    print -u2 "test-fixtures: the run $invocation was used before on this Simulator, or cannot be recorded"
+    return 1
+  fi
+  export NTP_FIXTURE_INVOCATION=$invocation
+  start
+}
+
+case ${1:-} in
+  pre-action) pre_action > "$STATE/pre-action.log" 2>&1;;
+  post-action) stop > "$STATE/post-action.log" 2>&1;;
+  start) start;; seed) seed_files;; stop) stop;; status) status;; *) echo "usage: $0 start|stop|status|seed [device-udid]" >&2; exit 2;; esac

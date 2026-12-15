@@ -7,7 +7,7 @@ final class FeedNewEpisodesTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18769/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("new-episodes") + "/feed.xml?session=\(session)")
         XCTAssertTrue(app.buttons["feedSettings"].waitForExistence(timeout: 5))
         app.buttons["feedSettings"].tap()
         openChoice(app)
@@ -22,7 +22,7 @@ final class FeedNewEpisodesTests: XCTestCase {
         app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["SubscriptionFragment"].waitForExistence(timeout: 10)); app.buttons["SubscriptionFragment"].tap()
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 5)); app.buttons["subscriptionFeed-1"].tap()
-        _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18769/advance?session=\(session)&stage=1")!)
+        _ = try await URLSession.shared.data(from: URL(string: fixtureURL("new-episodes") + "/advance?session=\(session)&stage=1")!)
         app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
         let added = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Action episode 1")).firstMatch
         XCTAssertTrue(added.waitForExistence(timeout: 15))
@@ -37,7 +37,7 @@ final class FeedNewEpisodesTests: XCTestCase {
         XCTAssertTrue(app.buttons["feedNewEpisodes-3"].isSelected)
         app.buttons["feedNewEpisodes-2"].tap()
         app.buttons["toolbarBack"].tap()
-        _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18769/advance?session=\(session)&stage=2")!)
+        _ = try await URLSession.shared.data(from: URL(string: fixtureURL("new-episodes") + "/advance?session=\(session)&stage=2")!)
         app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Action episode 2")).firstMatch.waitForExistence(timeout: 15))
         app.buttons["QueueFragment"].tap()
@@ -51,7 +51,7 @@ final class FeedNewEpisodesTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18769/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("new-episodes") + "/feed.xml?session=\(session)")
         for (stage, raw) in [(1,3), (2,2), (3,1)] {
             app.buttons["navigationMore"].tap(); app.buttons["Settings"].tap(); app.buttons["prefScreenDownloads"].tap()
             app.buttons["prefNewEpisodesAction"].tap()
@@ -71,7 +71,7 @@ final class FeedNewEpisodesTests: XCTestCase {
             app.buttons["feedSettings"].tap(); openChoice(app)
             XCTAssertTrue(app.buttons["feedNewEpisodes-0"].isSelected)
             app.buttons["feedNewEpisodesCancel"].tap(); app.buttons["toolbarBack"].tap()
-            _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18769/advance?session=\(session)&stage=\(stage)")!)
+            _ = try await URLSession.shared.data(from: URL(string: fixtureURL("new-episodes") + "/advance?session=\(session)&stage=\(stage)")!)
             app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
             let fresh = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Action episode \(stage)")).firstMatch
             XCTAssertTrue(fresh.waitForExistence(timeout: 15))

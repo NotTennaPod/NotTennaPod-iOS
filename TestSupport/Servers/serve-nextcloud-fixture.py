@@ -17,6 +17,7 @@ all pending authorizations and failure controls.
 
 from __future__ import annotations
 
+from fixture_ports import PORTS
 import base64
 import copy
 import hmac
@@ -35,7 +36,7 @@ from fixture_range import byte_span, range_spec
 
 
 HOST = "127.0.0.1"
-PORT = 18813
+PORT = PORTS["nextcloud"]
 APP_PASSWORD = "fixture-password"
 INITIAL_CURSOR = 1_800_000_000
 MEDIA_PATH = Path(__file__).resolve().parents[1] / "Media" / "listening" / "sync-60sec.mp3"

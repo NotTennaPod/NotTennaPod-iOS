@@ -41,7 +41,7 @@ public final class PlaybackCoordinator {
     private var playRequests = 0
     /// Playback the engine started by itself, counted the moment its event arrives (before it is handled), readable
     /// from the store's transaction: an adoption is committed and moves the engine only if none began (PROTOCOL §8.6).
-    private let resumptions = PlaybackResumptionFence()
+    private let resumptions = PlaybackRevision()
     /// The library is a server library (read at each load and restore): only there does an episode's device-local play
     /// time measure the rewind after a pause (`lastPlayedHere`).
     private var serverLibrary = false
@@ -235,21 +235,46 @@ public final class PlaybackCoordinator {
             guard let selected = try await self.store.playbackSelectionEpisodeID(),
                   let episode = try await self.store.episode(id: selected) else { return }
             self.session = try await self.store.playbackSession()
-            self.serverLibrary = self.store.isServerLibrary
-            self.episode = episode
-            self.sample = .init(positionMilliseconds: episode.userState.positionMilliseconds,
-                                durationMilliseconds: episode.details.media?.durationMilliseconds ?? 0, status: .paused)
-            self.phase = .stopped
-            self.wantsPlayback = false
-            self.loadedDeletionPolicy = try await self.store.playbackDeletionPolicy(forEpisode: episode.id)
-            self.volumeAdaptation = try await self.store.volumeAdaptation(forEpisode: episode.id)
-            self.speed = try await self.resolvedSpeed(for: episode)
-            self.skipSilence = try await self.resolvedSkipSilence(for: episode)
-            self.publish(.stateChanged)
+            try await self.showRestored(episode)
         }.value
     }
 
-    public private(set) var interactionRevision: UInt64 = 0
+    /// A restored selection shows the player and system controls without loading media.
+    private func showRestored(_ episode: LibraryEpisode) async throws {
+        serverLibrary = store.isServerLibrary
+        self.episode = episode
+        sample = .init(positionMilliseconds: episode.userState.positionMilliseconds,
+                       durationMilliseconds: episode.details.media?.durationMilliseconds ?? 0, status: .paused)
+        phase = .stopped
+        wantsPlayback = false
+        loadedDeletionPolicy = try await store.playbackDeletionPolicy(forEpisode: episode.id)
+        volumeAdaptation = try await store.volumeAdaptation(forEpisode: episode.id)
+        speed = try await resolvedSpeed(for: episode)
+        skipSilence = try await resolvedSkipSilence(for: episode)
+        publish(.stateChanged)
+    }
+
+    /// As with position adoption, the command queue and the live engine must both be idle.
+    func adoptRemoteEpisode(from current: Int64?, interaction: UInt64,
+                            adopt: @escaping @Sendable (@escaping @Sendable () -> Bool) async throws -> LibraryEpisode?) async throws {
+        try await enqueue {
+            guard self.episode?.id == current, self.interactionRevision == interaction,
+                  !self.playsForSynchronization, !self.awaitsInterruptionResumption, !self.engineResumedByItself,
+                  self.pendingStreamingEpisodeID == nil, (self.engine as? RoutedPlaybackEngine)?.isRemote != true else { return }
+            let fence = self.resumptions, before = fence.count, inputs = self.interactions
+            guard let next = try await adopt({ fence.count == before && inputs.count == interaction }), !self.engineResumedByItself else { return }
+            if self.generation != nil {
+                self.generation = nil
+                self.engine.unload()
+            }
+            self.onceAdmittedEpisodeID = nil
+            self.session = nil
+            try await self.showRestored(next)
+        }.value
+    }
+
+    private let interactions = PlaybackRevision()
+    public var interactionRevision: UInt64 { interactions.count }
 
     public var systemSnapshot: PlaybackSystemSnapshot? {
         guard let episode else { return nil }
@@ -312,7 +337,7 @@ public final class PlaybackCoordinator {
             let command = UUID()
             try presentation.selectAudioTrack(id: id, commandID: command)
             self.commandID = command
-            self.interactionRevision &+= 1
+            self.interactions.advance()
             self.publish(.stateChanged)
         }
         try await withTaskCancellationHandler(operation: { try await queued.value }, onCancel: { queued.cancel() })
@@ -333,7 +358,7 @@ public final class PlaybackCoordinator {
         let queued = admitStaged(stage: {
             guard !cancelled.isSet, isCurrent(), self.videoCommandIdentity == identity,
                   let state = self.systemSnapshot, state.canSeek else { refused = true; return .persist(nil) }
-            self.interactionRevision &+= 1
+            self.interactions.advance()
             let record = self.seekStage(to: min(max(0, milliseconds), state.durationMilliseconds ?? 0))
             seekCommand = self.commandID
             return .persist(record)
@@ -386,7 +411,7 @@ public final class PlaybackCoordinator {
             case .play, .next, .stop, .rate: return .opaque
             }
             guard case .persist = staged else { return .opaque }
-            self.interactionRevision &+= 1
+            self.interactions.advance()
             accepted = true
             return staged
         }
@@ -400,7 +425,7 @@ public final class PlaybackCoordinator {
                 guard state.canChangeRate, value.isFinite, (0.5...4).contains(value) else { return }
             case .pause, .stop: break
             }
-            self.interactionRevision &+= 1
+            self.interactions.advance()
             switch command {
             case .play: try await self.playCurrent(residual: true)
             // During an interruption the player shows paused, but its resumption is pending: Pause gives it up.
@@ -422,7 +447,7 @@ public final class PlaybackCoordinator {
     }
 
     public func select(episodeID: Int64, play: Bool = true) async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await (play ? requestPlayback : enqueue) {
             if self.episode?.id == episodeID, self.generation != nil {
                 if play { try await self.resume(residual: true) } else { try await self.pauseCurrent() }
@@ -502,7 +527,7 @@ public final class PlaybackCoordinator {
     /// Direct service Play, including Once/Always dialog callbacks. Row/mini-player
     /// actions use select/toggle to reselect an episode over a confirmation item.
     public func play() async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await requestPlayback { try await self.playCurrent(residual: true) }.value
     }
 
@@ -525,7 +550,7 @@ public final class PlaybackCoordinator {
 
     /// The engine pauses at once, even while an earlier save waits for the store; the pause's own save keeps its place.
     public func pause() async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await admitStaged(stage: { .persist(self.pauseStage()) }, fallback: { try await self.pauseCurrent() }).value
     }
 
@@ -669,7 +694,7 @@ public final class PlaybackCoordinator {
 
     /// The player's Play/Pause button: pausing moves the engine at once, like `pause()`.
     public func toggle(episodeID: Int64? = nil) async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await admitStaged(startsPlayback: true, stage: {
             guard let id = episodeID ?? self.episode?.id else { return .persist(nil) }
             guard self.episode?.id == id, self.generation != nil, self.wantsPlayback else { return .opaque }
@@ -700,7 +725,7 @@ public final class PlaybackCoordinator {
 
     /// The engine seeks at once, even while an earlier save waits for the store; the seek's own record keeps its place.
     public func seek(to positionMilliseconds: Int64) async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await admitStaged(stage: { .persist(self.seekStage(to: positionMilliseconds)) },
                               fallback: { await self.seekCurrent(to: positionMilliseconds) }).value
     }
@@ -709,7 +734,7 @@ public final class PlaybackCoordinator {
     /// Keep the identity check, optional Play and Seek in one queued operation
     /// so a suspended resume cannot seek an episode selected by another action.
     public func seekChapter(episodeID: Int64, to positionMilliseconds: Int64, startPlayback: Bool) async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         guard startPlayback else {
             try await admitStaged(stage: {
                 guard self.episode?.id == episodeID, self.pendingStreamingEpisodeID == nil else { return .persist(nil) }
@@ -821,7 +846,7 @@ public final class PlaybackCoordinator {
     }
 
     public func skip() async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await enqueue {
             guard self.pendingStreamingEpisodeID == nil else { return }
             try await self.finish(.skipped)
@@ -830,7 +855,7 @@ public final class PlaybackCoordinator {
 
     /// A skip that seeks moves the engine at once (see `seek`); one past the end completes the episode in its turn.
     public func skipInterval(seconds: Int32, direction: PlaybackIntervalDirection? = nil) async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await admitStaged(stage: { self.skipIntervalStage(seconds: seconds, direction: direction) }, fallback: {
             try await self.skipCurrentInterval(seconds: seconds, direction: direction)
         }).value
@@ -855,7 +880,7 @@ public final class PlaybackCoordinator {
     }
 
     public func stop() async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await enqueue { try await self.stopCurrent() }.value
     }
 
@@ -874,7 +899,7 @@ public final class PlaybackCoordinator {
     }
 
     public func resetPlaybackPosition(episodeID: Int64) async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await enqueue {
             try await self.stored(.resetPlaybackPosition(episodeID: episodeID)) {
                 try await self.store.resetPlaybackPosition(episodeID: episodeID)
@@ -898,7 +923,7 @@ public final class PlaybackCoordinator {
     }
 
     public func deleteDownloadedMedia(episodeID: Int64, deleteRemovesFromQueue: Bool = false) async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await enqueue {
             try await self.stored(.requestMediaDeletion(episodeID: episodeID)) {
                 try await self.store.requestMediaDeletion(episodeID: episodeID, deleteRemovesFromQueue: deleteRemovesFromQueue)
@@ -927,7 +952,7 @@ public final class PlaybackCoordinator {
                 try await self.store.requestMediaDeletion(target: target, deleteRemovesFromQueue: deleteRemovesFromQueue)
             }
             guard outcome == .deleted else { return }
-            self.interactionRevision &+= 1
+            self.interactions.advance()
             try self.retireDeletedPlayback([target.episodeID])
             self.publish(.libraryChanged); self.publish(.stateChanged)
         }.value
@@ -942,7 +967,7 @@ public final class PlaybackCoordinator {
         try await enqueue {
             outcome = try await operation()
             guard outcome == .deleted else { return }
-            self.interactionRevision &+= 1
+            self.interactions.advance()
             try self.retireDeletedPlayback([target.episodeID])
             self.publish(.libraryChanged); self.publish(.stateChanged)
         }.value
@@ -952,7 +977,7 @@ public final class PlaybackCoordinator {
     /// Feed removal already invalidated persistent selection/session. Retire
     /// matching live media without saving deleted state or completing playback.
     public func retireDeletedEpisodes(_ ids: Set<Int64>) async throws {
-        interactionRevision &+= 1
+        interactions.advance()
         try await enqueue {
             try self.retireDeletedPlayback(ids)
         }.value
@@ -989,7 +1014,7 @@ public final class PlaybackCoordinator {
     /// Returns that stop; calling it again returns the same one.
     @discardableResult public func retire() -> Task<Void, Never> {
         if let retirement { return retirement }
-        interactionRevision &+= 1
+        interactions.advance()
         let stop = admit { try await self.stopCurrent() }
         isRetired = true
         let task = Task { _ = try? await stop.value }
@@ -1726,8 +1751,8 @@ final class PictureSeekCancellation: @unchecked Sendable {
     func set() { lock.withLock { value = true } }
 }
 
-/// Counts playback an engine started by itself, from any thread (the store's adoption transaction reads it).
-final class PlaybackResumptionFence: @unchecked Sendable {
+/// An input or engine resumption counter the store can check before committing adoption.
+final class PlaybackRevision: @unchecked Sendable {
     private let lock = NSLock()
     private var value: UInt64 = 0
 

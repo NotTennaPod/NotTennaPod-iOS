@@ -61,7 +61,9 @@ extension ServerSyncEngine {
         try await store.serverDurabilityBarrier()
         try crash("push.barrier")
         let bounds = state.bounds
-        let limit = min(operationLimit ?? bounds.maxOperations, bounds.maxOperations)
+        // The first push of an exchange is small in operations too (PROTOCOL §17.20, "A small first request").
+        let limit = min(operationLimit ?? bounds.maxOperations, bounds.maxOperations,
+                        firstPushOfExchange ? ServerProtocol2.smallRequestOperations : .max)
         let window = min(pushWindow ?? bounds.maxRequestBytes, bounds.maxRequestBytes)
         let entries = try await store.serverOutbox(after: state.acked, limit: limit)
         guard !entries.isEmpty else { return false }
@@ -70,7 +72,11 @@ extension ServerSyncEngine {
         var bytes = 1_024
         /// The framed fact this request sends a part of: its framing transaction.
         var framed: (seq: Int64, op: String, transaction: String)?
+        // A push sends a front run of changes with the same decision (PROTOCOL §17.7: `stale` covers every operation of the push
+        // up to its `through_install_seq`), so no change goes under another's.
+        let consent = try archive.staleConsent()
         for entry in entries {
+            if let consent, let first = included.first, consent.decision(for: first.opID) != consent.decision(for: entry.opID) { break }
             if entry.bytes.count > bounds.factBound {
                 guard operations.isEmpty else { break }
                 // Larger than the server accepts (the bound fell after it was numbered): never sent. It is kept, and the
@@ -115,6 +121,12 @@ extension ServerSyncEngine {
         var body: ContractObject = ["cursor": .string(cursor.encoded), "install_id": .string(state.installID),
                                     "acked_install_seq": .integer(state.acked), "operations": .array(operations)]
         if !secrets.isEmpty { body["secrets"] = .array(secrets) }
+        // Consent for what the server has kept past its window (PROTOCOL §17.7): a merge covers what this push sends.
+        let decision = included.first.flatMap { consent?.decision(for: $0.opID) }
+        if let decision, let last = included.last?.installSeq {
+            body["stale"] = ["decision": .string(decision.rawValue), "through_install_seq": .integer(last)]
+        }
+        try stampMember(&body)
         let answer: ContractJSON
         let timer = ContinuousClock(), started = timer.now
         do {
@@ -146,9 +158,12 @@ extension ServerSyncEngine {
             }
             return false
         }
-        // A quick answer to a push that filled most of the window lets the next one carry more, up to what the server's
-        // bounds allow: twice as much below the ceiling, an eighth more from there on, never as much as a push that stalled.
-        if let current = pushWindow, bytes * 4 >= current * 3, started.duration(to: timer.now) < Self.pushQuickAnswer {
+        // A quick answer to a push that filled most of the window (or the small first request's operations) lets the next one
+        // carry more, up to what the server's bounds allow: twice as much below the ceiling, an eighth more from there on, never
+        // as much as a push that stalled.
+        let filled = firstPushOfExchange && operations.count >= ServerProtocol2.smallRequestOperations
+        firstPushOfExchange = false
+        if let current = pushWindow, bytes * 4 >= current * 3 || filled, started.duration(to: timer.now) < Self.pushQuickAnswer {
             var next = current * 2
             if let ceiling = pushCeiling { next = current >= ceiling ? current + max(4 << 10, current / 8) : min(next, ceiling) }
             if let stall = pushStall { next = max(current, min(next, stall - stall / 8)) }
@@ -165,6 +180,8 @@ extension ServerSyncEngine {
         var progressed = false
         var conflict = false
         var refusals: [(op: String, transaction: String)] = []
+        /// Operations the server answered `late` (PROTOCOL §17.7): pushed again at once with `merge` consent.
+        var late: [Int64] = []
         /// Nodes a caught-up recovery cannot supply: what waits for them is parked once this answer is recorded (PROTOCOL §6.11).
         var parkBehind = Set<String>()
         for result in answer["results"]?.arrayValue ?? [] {
@@ -172,7 +189,12 @@ extension ServerSyncEngine {
             let entry = included.first { $0.installSeq == seq }
             switch status {
             case "accepted", "duplicate":
-                guard let receipt = result["receipt"] else { continue }
+                guard let receipt = result["receipt"] else {
+                    // A slot consumed so long ago that its body left the server's window (PROTOCOL §17.7): consumed, with no
+                    // receipt to keep.
+                    if result["receipt_expired"]?.boolValue == true { record.consumedWithoutReceipt.append(seq); progressed = true }
+                    continue
+                }
                 record.receipts.append((seq, receipt))
                 progressed = true
                 let outcome = receipt["outcome"]?.stringValue ?? "?"
@@ -220,6 +242,8 @@ extension ServerSyncEngine {
                 log("gap", "watermark \(record.watermark ?? -1)")
             case "installation_conflict":
                 conflict = true
+            case "late":
+                late.append(seq)
             case "op_id_conflict":
                 // A phone bug: logged; the slot is consumed and the entry retires with its commit.
                 record.consumedWithoutReceipt.append(seq)
@@ -237,6 +261,7 @@ extension ServerSyncEngine {
         }
         try await store.recordServerPush(record)
         try crash("push.recorded")
+        if decision == .merge { try noteReconnectionMerged(record.receipts.count) }
         for refusal in refusals {
             let (count, delay) = try await store.noteServerPushRefusal(opID: refusal.op, transactionID: refusal.transaction, now: now())
             if count >= FeedLibraryStore.pushRefusalLimit {
@@ -256,6 +281,7 @@ extension ServerSyncEngine {
                                                             between: betweenSteps)
             log("recovery", "\(parked.count) changes wait for \(parkBehind.count) changes another device may restore")
         }
+        if try await noteConsent(late: Set(late.compactMap { seq in included.first { $0.installSeq == seq }?.opID })) { progressed = true }
         report.acknowledged += record.receipts.count
         if conflict {
             try await store.setServerPause(.transportConflict)
@@ -274,5 +300,45 @@ extension ServerSyncEngine {
               let credentials = try? JSONDecoder().decode(FeedCredentials.self, from: Data(value.utf8)) else { return nil }
         return ["secret_id": .string(id), "username": .string(credentials.username ?? ""), "password": .string(credentials.password ?? ""),
                 "approved_origins": .array(mapped.approvedOrigins.map(ContractJSON.string))]
+    }
+}
+
+extension ServerSyncEngine {
+    /// After a push: a change answered `late` with no decision gets `merge` (PROTOCOL §17.9) and is pushed again at once; one
+    /// that already had a decision changes nothing, so no push is repeated. Each decision ends when its change is no longer
+    /// unsent (`ServerUnsent`), the late merges then logged. Returns whether a change got a decision.
+    func noteConsent(late: Set<String>) async throws -> Bool {
+        let stored = try archive.staleConsent()
+        var consent = stored ?? ServerStaleConsent()
+        let fresh = late.filter { consent.decision(for: $0) == nil }
+        if late.count > fresh.count { log("late", "\(late.count - fresh.count) changes answered late although their push carried consent") }
+        if !fresh.isEmpty {
+            consent.merge.formUnion(fresh)
+            consent.late += fresh.count
+            try archive.setStaleConsent(consent)
+            return true
+        }
+        guard stored != nil else { return false }
+        let unsent = try await store.serverUnsentOps()
+        consent.discard.formIntersection(unsent)
+        consent.merge.formIntersection(unsent)
+        if consent.merge.isEmpty, consent.late > 0 {
+            log("late", ServerReconnection.lateLogLine(merged: consent.late))
+            consent.late = 0
+        }
+        if consent != stored { try archive.setStaleConsent(consent) }
+        return false
+    }
+
+    /// Use the server's library, confirmed (PROTOCOL §17.9): exactly the changes the confirmation listed get `discard`, and are
+    /// kept in the Synchronization log. Changes made after the confirmation keep their own decisions.
+    public func useServerLibrary(_ summary: ServerDiscardSummary) async {
+        guard !summary.ops.isEmpty else { return }
+        do {
+            var consent = try archive.staleConsent() ?? ServerStaleConsent()
+            consent.discard.formUnion(summary.ops)
+            try archive.setStaleConsent(consent)
+            log("discard", summary.logEntry(device: installations?.device.model ?? "iPhone"))
+        } catch { log("error", "use the server's library: \(ServerLogValue.failure(error))") }
     }
 }

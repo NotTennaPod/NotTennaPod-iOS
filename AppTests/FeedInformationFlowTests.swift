@@ -19,6 +19,13 @@ struct FeedInformationFlowTests {
         let button: UIControl = try #require(element(id, in: controller.view))
         button.sendActions(for: .touchUpInside); controller.view.layoutIfNeeded()
     }
+    private func copiedURL(in controller: UIViewController) throws -> String? {
+        let information: FeedInformationScreenView = try #require(element("feedInformationScreen", in: controller.view))
+        var copied: String?
+        information.copyText = { copied = $0 }
+        try tap("urlLabel", in: controller)
+        return copied
+    }
     private func run(local: Bool = false, server: Bool = false, defaultAfterOpening: String? = nil, speedPreferences: PlaybackSpeedPreferenceStore? = nil,
                      automaticDownloadPreferences: AutomaticDownloadPreferenceStore? = nil,
                      downloadPreferences: DownloadPreferenceStore? = nil,
@@ -130,10 +137,7 @@ struct FeedInformationFlowTests {
             #expect(title.text == feed.title && title.numberOfLines == 6)
             let filter: UIButton = try #require(element("feedFilter", in: information))
             #expect(filter.isHidden, "Information screen hides the episode filter")
-            let previous = UIPasteboard.general.string
-            defer { UIPasteboard.general.string = previous }
-            try tap("urlLabel", in: controller)
-            #expect(UIPasteboard.general.string == feed.source)
+            #expect(try copiedURL(in: controller) == feed.source)
             for width in [800.0, 320, 402] {
                 controller.view.frame.size.width = width
                 controller.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 13, bottom: 0, right: 31)
@@ -969,10 +973,7 @@ struct FeedInformationFlowTests {
             #expect(stored.id == feed.id && stored.title == feed.title && stored.episodes == feed.episodes)
             #expect(try await library.logs(feedID: feed.id).isEmpty)
             await controller.reloadLibrary()?.value
-            let previous = UIPasteboard.general.string
-            defer { UIPasteboard.general.string = previous }
-            try tap("urlLabel", in: controller)
-            #expect(UIPasteboard.general.string == stored.source)
+            #expect(try copiedURL(in: controller) == stored.source)
         }
     }
 

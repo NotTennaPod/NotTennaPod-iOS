@@ -7,6 +7,7 @@ does for episodes newer than the prior most recent one. `/media/<name>.mp3?run=<
 full files (no ranges). Each run id is isolated. Media: docs/TESTING.md.
 Run from the repository root (Tools/test-fixtures.sh does).
 """
+from fixture_ports import PORTS
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,7 +15,7 @@ from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape
 
-PORT = 18778
+PORT = PORTS["playback-end"]
 ROOT = Path(__file__).resolve().parents[2]
 MEDIA = {
     "tone-8sec": ROOT / "TestSupport/Media/playback-end/tone-8sec.mp3",

@@ -19,12 +19,21 @@ enum FixtureRunGate {
     /// The checkout this bundle was built from (this file is `<checkout>/AppUITests/FixtureRunGate.swift`).
     static let checkout = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 
+    private static let state: URL = {
+        let lane = ProcessInfo.processInfo.environment["NTP_FIXTURE_LANE"] ?? "1"
+        let root = checkout.appendingPathComponent(".work/test-fixtures")
+        return lane == "1" ? root : root.appendingPathComponent("lane-\(lane)")
+    }()
+    private static let device = ProcessInfo.processInfo.environment["SIMULATOR_UDID"]
+    private static let receipt = device.flatMap { try? Data(contentsOf: state.appendingPathComponent("runs/\($0).receipt.json")) }
+    static let ports: [String: Int] = {
+        guard let receipt, let fields = try? JSONSerialization.jsonObject(with: receipt) as? [String: Any],
+              let ports = fields["ports"] as? [String: Int] else { return [:] }
+        return ports
+    }()
+
     /// Why this run must not start, or nil.
     static let problem: String? = {
-        let state = checkout.appendingPathComponent(".work/test-fixtures")
-        let device = ProcessInfo.processInfo.environment["SIMULATOR_UDID"]
-        let runs = state.appendingPathComponent("runs")
-        let receipt = device.flatMap { try? Data(contentsOf: runs.appendingPathComponent("\($0).receipt.json")) }
         let run = ProcessInfo.processInfo.environment["NTP_FIXTURE_RUN"]
         guard let reason = verdict(receipt: receipt, run: run, device: device, checkout: checkout.path,
                                    startOfProcess: startOfProcess) else {
@@ -32,7 +41,7 @@ enum FixtureRunGate {
         }
         let log = (try? String(contentsOf: state.appendingPathComponent("pre-action.log"), encoding: .utf8)) ?? ""
         let lines = log.split(separator: "\n").filter { !$0.hasPrefix("Warning: unknown environment variable") }.suffix(8)
-        return reason + (lines.isEmpty ? "" : "\nThe pre-action's log (.work/test-fixtures/pre-action.log) ends:\n" + lines.joined(separator: "\n"))
+        return reason + (lines.isEmpty ? "" : "\nThe pre-action's log ends:\n" + lines.joined(separator: "\n"))
     }()
 
     /// When the host process `pid` started (whole seconds since 1970), or nil when no such process runs. The UI test
@@ -97,3 +106,15 @@ extension XCTestCase {
         record(XCTIssue(type: .system, compactDescription: "No journey runs: " + problem))
     }
 }
+
+/// The launcher publishes only the endpoints it started for this lane. A missing receipt gates
+/// the run before any test body executes, including tests whose initializers construct URLs.
+func fixturePort(_ name: String) -> Int {
+    guard let port = FixtureRunGate.ports[name] else {
+        XCTFail("No fixture port for \(name)")
+        return 0
+    }
+    return port
+}
+
+func fixtureURL(_ name: String) -> String { "http://127.0.0.1:\(fixturePort(name))" }

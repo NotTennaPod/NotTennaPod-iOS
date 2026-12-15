@@ -34,7 +34,7 @@ public struct ServerQueueSafeguard: Equatable, Sendable {
 enum ServerLogValue {
     static let errors: Set<String> = [
         "unauthorized", "forbidden", "lineage_unknown", "lineage_mismatch", "cursor_expired", "version_unsupported", "rate_limited",
-        "server_busy", "dependency_missing", "payload_too_large", "invalid_request", "view_expired", "installation_conflict",
+        "server_busy", "server_busy_deriving", "dependency_missing", "payload_too_large", "invalid_request", "view_expired", "installation_conflict",
         "installation_superseded", "not_found", "method_not_allowed", "misdirected_request", "unsupported_media_type",
         "insufficient_space", "backup_running", "account_changed",
     ]
@@ -53,6 +53,8 @@ enum ServerLogValue {
         "episode_podcast_mismatch", "explicit_state", "foreign_session", "generation_closed", "generation_merged", "ineligible",
         "no_guid_no_enclosure", "not_playable", "not_subscribed", "refused", "session_finalized", "session_ordinal_conflict",
         "session_sealed", "unknown_generation", "unknown_podcast", "suspended", "cleared",
+        // Use the server's library (PROTOCOL §17.7): the person's choice.
+        "discarded",
     ]
 
     static func error(_ code: String?) -> String { code.flatMap { errors.contains($0) ? $0 : nil } ?? "an unrecognized error" }
@@ -133,6 +135,16 @@ public enum ServerSyncLog {
         return try database.rows("SELECT time, kind, detail FROM sync_log ORDER BY id DESC").map {
             ServerSyncLogEntry(time: $0[0].integer ?? 0, kind: $0[1].text ?? "", detail: $0[2].text ?? "")
         }
+    }
+
+    /// The person has seen the log: the status line's note of changes a restore couldn't recover goes (PROTOCOL §17.14). Their
+    /// lines stay in the log.
+    public static func noteSeen(syncDatabase url: URL) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let database = try SyncSQLite(url: url)
+        defer { try? database.close() }
+        guard try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'protocol2_state'") > 0 else { return }
+        try database.execute("DELETE FROM protocol2_state WHERE key = ?", [.text(ServerArchive.Protocol2Key.unrecovered.rawValue)])
     }
 
     /// The queue copies kept in the last 30 days (`ServerArchive.logAge`), newest first, with their titles only. Each is

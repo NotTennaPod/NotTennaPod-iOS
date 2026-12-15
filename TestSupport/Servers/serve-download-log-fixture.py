@@ -1,4 +1,5 @@
 """Per-session feed/media failures and recovery for the real Download log journey."""
+from fixture_ports import PORTS
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlsplit, parse_qs
 from threading import Lock
@@ -34,4 +35,4 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body))); self.send_header('Cache-Control', 'no-store')
         self.end_headers(); self.wfile.write(body)
 # own port: 18770 is the authenticated feed
-ThreadingHTTPServer(('127.0.0.1', 18776), Handler).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', PORTS["download-log"]), Handler).serve_forever()

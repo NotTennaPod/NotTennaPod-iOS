@@ -8,7 +8,7 @@ final class FeedNavigationTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/navigation.xml")
+        app.subscribe(to: fixtureURL("listening") + "/navigation.xml")
         XCTAssertTrue(app.buttons["episode-1"].waitForExistence(timeout: 10))
         let list = app.scrollViews["libraryContent"]
         for _ in 0..<3 { list.swipeUp() }
@@ -49,7 +49,7 @@ final class FeedNavigationTests: XCTestCase {
         app.buttons["navigationMore"].tapWhenSettled(); app.buttons["Add podcast"].tapWhenSettled(); app.buttons["addRSS"].tapWhenSettled()
         let address = app.textFields["rssAddress"]
         XCTAssertTrue(address.waitUntilExists(timeout: 3))
-        address.tapWhenSettled(); address.typeTextSettled("http://127.0.0.1:18765/episode-header.xml"); app.buttons["Confirm"].tapWhenSettled()
+        address.tapWhenSettled(); address.typeTextSettled(fixtureURL("listening") + "/episode-header.xml"); app.buttons["Confirm"].tapWhenSettled()
         XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 35)); app.buttons["subscribeFeed"].tapWhenSettled()
         XCTAssertTrue(app.buttons["episode-1"].waitUntilExists(timeout: 10)); app.buttons["episode-1"].tapWhenSettled()
         let primary = app.buttons["episodePrimaryAction"]

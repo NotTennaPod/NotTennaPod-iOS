@@ -7,7 +7,7 @@ final class PlaybackIntervalSettingsTests: XCTestCase {
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18765/feed.xml")
+        app.subscribe(to: fixtureURL("listening") + "/feed.xml")
         let episode = app.buttons["episode-action-1"]
         XCTAssertTrue(episode.waitForExistence(timeout: 5)); episode.tap(); waitLabel(episode, "Play")
         episode.tap(); waitLabel(app.buttons["miniPlayerPlay"], "Pause")

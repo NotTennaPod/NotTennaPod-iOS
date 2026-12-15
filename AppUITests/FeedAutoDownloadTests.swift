@@ -7,7 +7,7 @@ final class FeedAutoDownloadTests: XCTestCase {
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch()
         XCTAssertTrue(app.staticTexts["welcomeTitle"].waitForExistence(timeout: 10))
-        app.subscribe(to: "http://127.0.0.1:18775/feed.xml?session=\(session)")
+        app.subscribe(to: fixtureURL("auto-download") + "/feed.xml?session=\(session)")
         XCTAssertTrue(app.buttons["feedSettings"].waitForExistence(timeout: 5)); app.buttons["feedSettings"].tap()
         tapRow("feedSettingsAutoDownload", app)
         XCTAssertTrue(app.buttons["feedAutoDownload-1"].waitForExistence(timeout: 5))
@@ -32,7 +32,7 @@ final class FeedAutoDownloadTests: XCTestCase {
         app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["SubscriptionFragment"].waitForExistence(timeout: 10)); app.buttons["SubscriptionFragment"].tap()
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 5)); app.buttons["subscriptionFeed-1"].tap()
-        _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18775/arm?session=\(session)")!)
+        _ = try await URLSession.shared.data(from: URL(string: fixtureURL("auto-download") + "/arm?session=\(session)")!)
         app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Keep episode")).firstMatch.waitUntilExists(timeout: 15))
         // IDs follow the response order: existing1, Keep2, Skip3.

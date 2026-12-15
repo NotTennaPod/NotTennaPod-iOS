@@ -86,6 +86,11 @@ public final class DownloadCoordinator {
         }
     }
 
+    /// The last scene left the foreground, or a scene is active again.
+    public func setForeground(_ foreground: Bool) {
+        worker.setForeground(foreground)
+    }
+
     public func start() async throws {
         guard !stopping else { throw FeedLibraryError.invalidMutation }
         let generation = generation
@@ -183,8 +188,7 @@ public final class DownloadCoordinator {
         guard let episode = try await store.episode(id: episodeID) else { throw FeedLibraryError.missingEpisode(episodeID) }
         try await refresh()
         guard let job = activeJob(source: episode.details.media?.url) else { return }
-        _ = try await worker.cancel(id: job.id, callerEpisodeID: episodeID,
-                                    deleteRemovesFromQueue: preferences().deleteRemovesFromQueue)
+        _ = try await worker.cancel(id: job.id, callerEpisodeID: episodeID)
         try await refresh()
         publish(.libraryChanged)
     }
@@ -254,9 +258,10 @@ public final class DownloadCoordinator {
 
     /// The poll reads only active rows (job history grows with every download ever made) and
     /// rereads everything only when an active job changed, so `jobs` stays complete.
-    private func refreshActive() async throws {
+    private func refreshActive() async throws -> [LibraryDownloadJob] {
         let active = try await store.downloadJobs(activeOnly: true)
         if active != jobs.filter({ $0.state.isActive }) { try await refresh() }
+        return active
     }
 
     private func enqueue(_ episodeID: Int64, ignoreConstraints: Bool, automatic: Bool = false) async throws {
@@ -292,12 +297,17 @@ public final class DownloadCoordinator {
                     if pollWake.take() { wakePolling() }
                 },
                     attemptFailed: { [weak self] job, failure in
+                        await self?.refreshAfterAttempt(job.id)
                         // The request title: the episode title, or the download URL without one.
                         let title = (try? await store.episode(id: job.episodeID))??.details.title
                         let report = DownloadFailureReport(jobID: job.id, episodeID: job.episodeID, title: title ?? job.source,
                                                            failure: failure, retrying: job.state != .failed)
                         await self?.publish(.attemptFailed(report))
-                    }, accessDenied: { denial.at.withLock { $0 = accessEvents.count.withLock { $0 } } })
+                    }, accessDenied: { denial.at.withLock { $0 = accessEvents.count.withLock { $0 } } },
+                    mediaReady: { [weak self] in
+                        await self?.refreshAfterAttempt(id)
+                        await self?.publish(.libraryChanged)
+                    })
                 guard let self else { return }
                 try await self.refresh()
                 self.finish(id)
@@ -320,6 +330,12 @@ public final class DownloadCoordinator {
         startPolling()
     }
 
+    private func refreshAfterAttempt(_ id: Int64) async {
+        progressBuffers[id]?.value.withLock { $0 = nil }
+        progress[id] = nil
+        do { try await refresh() } catch { publish(.storageError) }
+    }
+
     /// 1 Hz while a transfer runs. Jobs that only wait (for Wi-Fi or a retry time) change nothing
     /// a person sees until bytes flow, so polling stops and their first progress report restarts it.
     private func startPolling() {
@@ -329,11 +345,15 @@ public final class DownloadCoordinator {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, !self.tasks.isEmpty else { return }
-                do { try await self.refreshActive() } catch { self.publish(.storageError) }
-                let latest = self.progressBuffers.compactMapValues { $0.value.withLock { $0 } }
+                let active: [LibraryDownloadJob]
+                do { active = try await self.refreshActive() } catch { self.publish(.storageError); continue }
+                var latest: [Int64: MediaDownloadProgress] = [:]
+                for job in active where job.state == .transferring {
+                    latest[job.id] = self.progressBuffers[job.id]?.value.withLock { $0 }
+                }
                 let moved = self.progress != latest
                 if moved { self.progress = latest; self.publish(.stateChanged) }
-                if !moved, !Task.isCancelled, !self.jobs.contains(where: { $0.state == .transferring }) {
+                if !moved, !Task.isCancelled, !active.contains(where: { $0.state == .transferring }) {
                     self.pollWake.dormant.withLock { $0 = true }
                     self.polling = nil
                     return

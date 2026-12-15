@@ -87,7 +87,7 @@ struct SynchronizationSettingsViewTests {
                     case .synchronize: actions.append("sync")
                     case .full: actions.append("full")
                     case .logout: actions.append("logout")
-                    case .serverPassword, .startOver, .log, .attention, .keptLibraries, .previousLibrary, .stopPlayback: actions.append("server")
+                    case .serverPassword, .startOver, .log, .attention, .keptLibraries, .previousLibrary, .stopPlayback, .useServerLibrary: actions.append("server")
                     }
                 }
                 let expected = ["preference_synchronization_description"]

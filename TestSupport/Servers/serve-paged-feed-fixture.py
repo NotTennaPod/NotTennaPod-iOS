@@ -1,4 +1,5 @@
 """Deterministic three-page feed. Logs requests for original/native comparisons."""
+from fixture_ports import PORTS
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 import json
@@ -17,4 +18,4 @@ class Handler(BaseHTTPRequestHandler):
         body = f'<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Pagination Lab</title><description>Controlled paged feed</description>{next_link}{items}</channel></rss>'.encode()
         print(json.dumps({'path':path,'host':self.headers['Host']}), flush=True)
         self.send_response(200); self.send_header('Content-Type','application/rss+xml');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
-ThreadingHTTPServer(('0.0.0.0',18766),Handler).serve_forever()
+ThreadingHTTPServer(('0.0.0.0',PORTS["paged-feed"]),Handler).serve_forever()

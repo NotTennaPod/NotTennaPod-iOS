@@ -336,17 +336,8 @@ extension FeedLibraryStore {
             let created = Int64(Date().timeIntervalSince1970 * 1_000)
             for op in batch {
                 guard let entry = rows[op] else { continue }
-                let bytes = try entry.fact.canonicalBytes()
-                try database.execute("INSERT INTO ntp_outbox(install_seq, op_id, author_id, author_seq, type, fact, content_hash, secret_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                     [.integer(slot), .text(op), .text(entry.fact["author_id"]?.stringValue ?? ""),
-                                      .integer(entry.fact["author_seq"]?.integerValue ?? 0), .text(entry.fact["type"]?.stringValue ?? ""),
-                                      .blob(Data(bytes)), .text(ContractIdentity.sha256Hex(bytes)), entry.secrets.map(LibrarySQLValue.text) ?? .null,
-                                      .integer(created)])
+                try Self.insertOutbox(entry.fact, op: op, slot: slot, secrets: entry.secrets, created: created, database)
                 slot += 1
-                // Known again, it covers what it names (the frontier the repair gave back included those).
-                let named = ContractJSON.array(Self.named(entry.fact).map(ContractJSON.string)).canonicalText
-                try database.execute("UPDATE ntp_nodes SET frontier = 0 WHERE frontier != 0 AND node_id IN (SELECT value FROM json_each(?))", [.text(named)])
-                try database.execute("UPDATE ntp_nodes SET frontier = 1 WHERE node_id = ?", [.text(op)])
                 released.append(op)
             }
             try database.execute("UPDATE ntp_library SET next_install_seq = ? WHERE id = 1", [.integer(slot)])
@@ -354,6 +345,69 @@ extension FeedLibraryStore {
                                  [.text(ContractJSON.array(released.map(ContractJSON.string)).canonicalText)])
             return released
         }
+    }
+
+    /// This library's own changes a restored server can't join at their place, sent again (PROTOCOL §17.14, "Merging after a
+    /// restore"): each the same fact, in receipt order, in the slots right after the acknowledged prefix; the outbox entries
+    /// still unsent, which may depend on them, are numbered after them (a framing's parts are sent again under the new
+    /// slot). Each joins the known frontier (`insertOutbox`). A retained entry sent again leaves `ntp_retained`; a fact
+    /// already in the outbox stays where it is. One transaction. Returns how many went to the outbox.
+    @discardableResult
+    func sendServerFactsAgain(_ facts: [(op: String, fact: ContractJSON, secretIDs: [String])]) throws -> Int {
+        try database.transaction { () throws -> Int in
+            var going: [(op: String, fact: ContractJSON, secretIDs: [String])] = []
+            for fact in facts {
+                guard try database.scalar("SELECT count(*) FROM ntp_outbox WHERE op_id = ?", [.text(fact.op)]) == 0,
+                      !going.contains(where: { $0.op == fact.op }) else { continue }
+                going.append(fact)
+            }
+            guard !going.isEmpty else { return 0 }
+            let acked = try database.scalar("SELECT acked_install_seq FROM ntp_library WHERE id = 1")
+            let shift = Int64(going.count)
+            // Through negative slots, so no two entries share one on the way.
+            try database.execute("UPDATE ntp_outbox SET install_seq = -(install_seq + ?), waiting = NULL WHERE install_seq > ?", [.integer(shift), .integer(acked)])
+            try database.execute("UPDATE ntp_outbox SET install_seq = -install_seq WHERE install_seq < 0")
+            for row in try database.rows("SELECT install_seq, framing FROM ntp_outbox WHERE install_seq > ? AND framing IS NOT NULL", [.integer(acked + shift)]) {
+                guard let slot = row[0].integer, let data = row[1].data, var framing = try? JSONDecoder().decode(ServerFraming.self, from: data) else { continue }
+                framing.present = []
+                try database.execute("UPDATE ntp_outbox SET framing = ? WHERE install_seq = ?", [.blob(try JSONEncoder().encode(framing)), .integer(slot)])
+            }
+            let created = Int64(Date().timeIntervalSince1970 * 1_000)
+            for (offset, entry) in going.enumerated() {
+                let secrets = entry.secretIDs.isEmpty ? nil : String(decoding: try JSONEncoder().encode(Array(Set(entry.secretIDs)).sorted()), as: UTF8.self)
+                try Self.insertOutbox(entry.fact, op: entry.op, slot: acked + 1 + Int64(offset), secrets: secrets, created: created, database)
+            }
+            // The unsent entries numbered after them still cover what they name.
+            for row in try database.rows("SELECT fact FROM ntp_outbox WHERE install_seq > ?", [.integer(acked + shift)]) {
+                guard let data = row[0].data else { continue }
+                try Self.coverNamed(try ContractJSON.decode(data), database)
+            }
+            let next = max(acked, try database.scalar("SELECT coalesce(max(install_seq), 0) FROM ntp_outbox")) + 1
+            try database.execute("UPDATE ntp_library SET next_install_seq = ? WHERE id = 1", [.integer(next)])
+            try database.execute("DELETE FROM ntp_retained WHERE op_id IN (SELECT value FROM json_each(?))",
+                                 [.text(ContractJSON.array(going.map { .string($0.op) }).canonicalText)])
+            return going.count
+        }
+    }
+
+    /// An outbox entry for `fact`, unchanged, at `slot`. Unsent again, it is on the known frontier and covers what it names, as a
+    /// fact this library writes is (a state snapshot's frontier keeps what the outbox holds, PROTOCOL §17.11): what this library
+    /// writes next depends on it.
+    private static func insertOutbox(_ fact: ContractJSON, op: String, slot: Int64, secrets: String?, created: Int64, _ database: LibrarySQLite) throws {
+        let bytes = try fact.canonicalBytes()
+        try database.execute("INSERT INTO ntp_outbox(install_seq, op_id, author_id, author_seq, type, fact, content_hash, secret_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             [.integer(slot), .text(op), .text(fact["author_id"]?.stringValue ?? ""),
+                              .integer(fact["author_seq"]?.integerValue ?? 0), .text(fact["type"]?.stringValue ?? ""),
+                              .blob(Data(bytes)), .text(ContractIdentity.sha256Hex(bytes)), secrets.map(LibrarySQLValue.text) ?? .null,
+                              .integer(created)])
+        try coverNamed(fact, database)
+        try database.execute("UPDATE ntp_nodes SET frontier = 1 WHERE node_id = ?", [.text(op)])
+    }
+
+    /// What an unsent fact names leaves the frontier: the fact covers it.
+    private static func coverNamed(_ fact: ContractJSON, _ database: LibrarySQLite) throws {
+        let named = ContractJSON.array(Self.named(fact).map(ContractJSON.string)).canonicalText
+        try database.execute("UPDATE ntp_nodes SET frontier = 0 WHERE frontier != 0 AND node_id IN (SELECT value FROM json_each(?))", [.text(named)])
     }
 
     /// One step of renumbering: unacknowledged slots stay contiguous after entries left the outbox (none of them was

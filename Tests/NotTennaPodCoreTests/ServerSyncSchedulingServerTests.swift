@@ -30,7 +30,7 @@ import Testing
             let (a, c, _, ids, _) = try await Concurrency.twoPhones(world)
             await a.exchange()
             let box = a.tokenBox
-            var events = ServerEventStream(base: world.server.base, token: { box.value }).hints().makeAsyncIterator()
+            var events = ServerEventStream(base: world.server.base, protocolVersion: { 2 }, token: { box.value }).hints().makeAsyncIterator()
             let first = try await events.next()
             let live = await a.engine.liveHead()
             #expect(first != nil && first == live, "the current head at once: \(String(describing: first))")
@@ -39,15 +39,38 @@ import Testing
             let next = try await events.next()
             #expect((next?.seq ?? 0) > (first?.seq ?? .max), "C's commit is named")
             // A refused token: the stream says so.
-            var refused = ServerEventStream(base: world.server.base, token: { "not-a-token" }).hints().makeAsyncIterator()
+            var refused = ServerEventStream(base: world.server.base, protocolVersion: { 2 }, token: { "not-a-token" }).hints().makeAsyncIterator()
             await #expect(throws: ServerChangeHintError.rejected) { _ = try await refused.next() }
         }
+    }
+
+    @Test func namedHeartbeatsKeepTheStreamAliveWithoutYieldingHeads() async throws {
+        // Scale the server's 25 s heartbeat and the phone's 75 s idle limit together.
+        let heartbeat = "event: heartbeat\ndata: {}\n\n"
+        let logID = "00000000-0000-4000-8000-000000000001"
+        func event(_ name: String, sequence: Int) -> String {
+            let head = #"{"log_id":"\#(logID)","epoch":1,"seq":\#(sequence)}"#
+            return "event: \(name)\ndata: \(head)\n\n"
+        }
+        // Even a heartbeat carrying a head is not a change hint.
+        let body = String(repeating: heartbeat, count: 5) + event("heartbeat", sequence: 6) + event("changed", sequence: 7)
+        let server = try await LoopbackHTTPServer.start { _ in
+            .init(headers: ["Content-Type": "text/event-stream"], body: Data(body.utf8),
+                  pace: heartbeat.utf8.count, paceIntervalMilliseconds: 250)
+        }
+        defer { server.stop() }
+        let stream = ServerEventStream(base: server.url.deletingLastPathComponent(), idleTimeout: 0.75,
+                                       protocolVersion: { 2 }, token: { "token" })
+        var heads: [ServerHead] = []
+        for try await hint in stream.hints() { heads.append(hint) }
+        #expect(heads == [ServerHead(logID: logID, epoch: 1, seq: 7)])
+        #expect(server.requests.count == 1)
     }
 
     @Test func aServerWithoutEventsIsTold() async throws {
         let older = try await LoopbackHTTPServer.start { _ in .init(status: 404, body: Data("{\"error\":\"not_found\",\"message\":\"\"}".utf8)) }
         defer { older.stop() }
-        var events = ServerEventStream(base: URL(string: "http://127.0.0.1:\(older.url.port!)")!, token: { "token" }).hints().makeAsyncIterator()
+        var events = ServerEventStream(base: URL(string: "http://127.0.0.1:\(older.url.port!)")!, protocolVersion: { 1 }, token: { "token" }).hints().makeAsyncIterator()
         await #expect(throws: ServerChangeHintError.unsupported) { _ = try await events.next() }
     }
 
@@ -58,6 +81,50 @@ import Testing
         await world.stop()
     }
 
+    /// A pull cut off after spooling leaves the phone behind the repair snapshot. After playback pauses,
+    /// the repair has to retry on its own before the phone can show releases beyond that snapshot.
+    @MainActor @Test func anInterruptedPullAndAPauseDoNotStrandARepair() async throws {
+        try await Self.inWorld { world in
+            let (a, b, _, ids, podcast) = try await Concurrency.twoPhones(world)
+            await a.engine.setCrashPoint(ServerExchangePushPullTests.crashOnce(at: "pull.spooled"))
+            try #require(await a.engine.exchange().error == "InjectedCrash()")
+            try await a.relaunch()
+            await a.engine.setSnapshotTesting(stagingWhilePlaying: 0)
+            a.playing.value = true
+            // Launch offline so the launch exchange cannot finish the pull before the request.
+            let network = ServerSyncSchedulerTests.Network()
+            network.setWithoutPathChange(false)
+            var timing = ServerSyncScheduler.Timing()
+            timing.polling = .milliseconds(150)
+            let scheduler = ServerSyncScheduler(engine: a.engine, hints: nil, outbox: nil, network: network, timing: timing)
+            scheduler.start()
+            scheduler.setForeground(true)
+            scheduler.playbackChanged(playing: true)
+            #expect(try await Self.waitFor { scheduler.networkWait == .offline && !scheduler.hasPendingWork })
+            network.setWithoutPathChange(true)
+            #expect(await scheduler.forceFullSynchronization()?.waitingForPause == true)
+            try await a.store.setFavorite(episodeID: ids[0], favorite: true)
+            a.playing.value = false
+            scheduler.playbackChanged(playing: false)
+            #expect(try await Self.waitFor { scheduler.lastReport?.retryAfter != nil })
+            #expect(await a.engine.fullSynchronizationRequested())
+
+            // Ordinary polls compete with the retry. Nobody requests another sync.
+            network.permittedNow = true
+            world.setFeed("/one.xml", ("One", "one", 6))
+            _ = try await b.transport.server.send("POST", "v1/refresh", body: ["podcast_id": .string(podcast)])
+            try await Concurrency.waitForInbox(b, count: 1)
+            let recovered = try await Self.waitFor {
+                let titles = try await a.store.feeds().flatMap(\.episodes).map(\.details.title)
+                return titles.contains("One 6")
+            }
+            await scheduler.stop()
+            #expect(recovered)
+            #expect(!(await a.engine.fullSynchronizationRequested()))
+            #expect(try await a.store.episode(id: ids[0])?.userState.isFavorite == true)
+        }
+    }
+
     @MainActor @Test func anotherPhonesChangeArrivesByAChangeHintAndALocalActionIsPushed() async throws {
         try await Self.inWorld { world in
             let (a, c, _, ids, _) = try await Concurrency.twoPhones(world)
@@ -65,7 +132,7 @@ import Testing
             timing.polling = .seconds(3_600)
             timing.debounce = .milliseconds(200)
             let box = a.tokenBox
-            let scheduler = ServerSyncScheduler(engine: a.engine, hints: ServerEventStream(base: world.server.base, token: { box.value }),
+            let scheduler = ServerSyncScheduler(engine: a.engine, hints: ServerEventStream(base: world.server.base, protocolVersion: { 2 }, token: { box.value }),
                                                 outbox: { [store = a.store] in await store.serverOutboxChanges() }, network: Permitted(), timing: timing)
             scheduler.start()
             scheduler.setForeground(true)
@@ -98,7 +165,7 @@ import Testing
             // The server's event stream is gone (an older server): the proxy answers it with 404.
             let older = try await LoopbackHTTPServer.start { _ in .init(status: 404, body: Data()) }
             defer { older.stop() }
-            let scheduler = ServerSyncScheduler(engine: a.engine, hints: ServerEventStream(base: URL(string: "http://127.0.0.1:\(older.url.port!)")!, token: { "t" }),
+            let scheduler = ServerSyncScheduler(engine: a.engine, hints: ServerEventStream(base: URL(string: "http://127.0.0.1:\(older.url.port!)")!, protocolVersion: { 1 }, token: { "t" }),
                                                 outbox: nil, network: Permitted(), timing: timing)
             scheduler.start()
             scheduler.setForeground(true)

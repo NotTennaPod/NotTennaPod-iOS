@@ -92,6 +92,8 @@ import NotTennaPodCore
         case choose, password, synchronize, full, logout
         // NotTennaPod server rows (PROTOCOL §15.5).
         case serverPassword, startOver, log, attention, keptLibraries
+        /// "Use the server's library" (PROTOCOL §17.9).
+        case useServerLibrary
         /// "Library from before %1$@" (PROTOCOL §15.4).
         case previousLibrary(String)
         /// "Stop playback and continue": a switch or Keep waiting for playback goes ahead.
@@ -182,6 +184,12 @@ import NotTennaPodCore
             case .fullSynchronization:
                 addRow(.full, id: "pref_synchronization_force_full_sync", title: Appearance.text("synchronization_full_sync_title"),
                        summary: Appearance.text("synchronization_force_sync_summary"), enabled: true)
+            case .useServerLibrary:
+                // Offered while there are unsent changes; otherwise shown disabled with "Nothing waiting to be sent".
+                let unsent = page.unsentChanges
+                addRow(.useServerLibrary, id: "ntp_server_use_server_library", title: Appearance.text("ntp_server_use_server_library_title"),
+                       summary: unsent > 0 ? Appearance.plural("ntp_server_unsent_changes", unsent) : Appearance.text("ntp_server_nothing_unsent"),
+                       enabled: unsent > 0)
             case .log:
                 addRow(.log, id: "ntp_server_log", title: Appearance.text("ntp_server_log_title"),
                        summary: Appearance.text("ntp_server_log_sum"), enabled: true)
@@ -204,7 +212,10 @@ import NotTennaPodCore
         let text = ServerSynchronizationText.status(condition, hold: page.playbackHold)
         // "Sign in again" opens the password dialog, "See the synchronization log" (a recovery that could not restore
         // everything, or waits for another device) the log; the other statuses only explain.
-        let opensLog = condition == .recoveryIncomplete || condition == .recoveryWaiting
+        let opensLog: Bool = switch condition {
+        case .recoveryIncomplete, .recoveryWaiting, .unrecovered: true
+        default: false
+        }
         addRow(opensLog ? .log : .serverPassword, id: "ntp_server_status", title: text.title, summary: text.summary,
                enabled: true, actionable: condition == .needsSignIn || opensLog, at: index)
     }
@@ -380,6 +391,9 @@ import NotTennaPodCore
         case .serverNeedsUpdate: return text("ntp_server_status_server_update_title", "ntp_server_status_update_sum")
         case .appNeedsUpdate: return text("ntp_server_status_app_update_title", "ntp_server_status_update_sum")
         case .lineageUnknown: return text("ntp_server_status_paused_title", "ntp_server_status_lineage_sum")
+        case .libraryReplaced(let date):
+            return (Appearance.text("ntp_server_status_paused_title"),
+                    String(format: Appearance.text("ntp_server_status_replaced_sum"), date.formatted(date: .long, time: .omitted)))
         case .serverRestored: return text("ntp_server_status_paused_title", "ntp_server_status_restored_backup_sum")
         case .sharedInstallation: return text("ntp_server_status_paused_title", "ntp_server_status_shared_login_sum")
         case .serverLostChanges: return text("ntp_server_status_paused_title", "ntp_server_status_lost_changes_sum")
@@ -399,6 +413,8 @@ import NotTennaPodCore
         case .fullSynchronizationWaitsForNetwork(.offline): return text("synchronization_full_sync_title", "ntp_server_status_full_offline_sum")
         case .recoveryWaitsForNetwork(.mobileDataOff): return text("ntp_server_status_restoring_title", "ntp_server_status_restoring_wifi_sum")
         case .recoveryWaitsForNetwork(.offline): return text("ntp_server_status_restoring_title", "ntp_server_status_full_offline_sum")
+        case .unrecovered(let count):
+            return (Appearance.plural("ntp_server_status_unrecovered_title", count), Appearance.text("ntp_server_status_unrecovered_sum"))
         }
     }
 
@@ -436,6 +452,17 @@ import NotTennaPodCore
             case .busy: return Appearance.text("ntp_server_error_busy")
             case .installationConflict, .installationSuperseded, .viewExpired, .server:
                 return Appearance.text("sync_status_error")
+            }
+        // A first attachment's snapshot and catch-up are sync requests: the same words for the same answers.
+        case let error as ServerExchangeError:
+            switch error {
+            case .unreachable, .timedOut, .networkNotPermitted: return Appearance.text("ntp_server_error_unreachable")
+            case .notAServer: return Appearance.text("ntp_server_error_not_server")
+            case .server(401, _, _), .noToken: return Appearance.text("ntp_server_error_credentials")
+            case .server(403, _, _): return Appearance.text("ntp_server_error_disabled")
+            case .server(426, _, _), .server(_, "version_unsupported", _): return Appearance.text("ntp_server_status_app_update_title")
+            case .server(503, _, _): return Appearance.text("ntp_server_error_busy")
+            default: return Appearance.text("sync_status_error")
             }
         case ServerAccountError.differentAccount: return Appearance.text("ntp_server_error_other_account")
         default: return Appearance.text("sync_status_error")

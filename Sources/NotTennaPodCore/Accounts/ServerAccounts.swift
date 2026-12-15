@@ -175,6 +175,8 @@ public enum ServerAccountQuestion: Equatable, Sendable {
     private var attachTasks: [String: Task<Void, Never>] = [:]
     /// Libraries `beginAttachment` is still creating: a graph start must not take them for interrupted ones.
     private var preparing: Set<String> = []
+    /// A hand-over to a kept library is running (`handOver(to:)`).
+    private var handingOver = false
     private var pendingSnapshots: [String: ServerAttachSnapshot] = [:]
     private var emptyConfirmed: Set<String> = []
     private var lastCheck: Date?
@@ -269,9 +271,10 @@ public enum ServerAccountQuestion: Equatable, Sendable {
                 let location = LibraryLocation(root: root, reference: .server(entry.id))
                 let install = (try? provisioning.installID(of: location)) ?? (try? secrets.installIDs(of: entry.id))?.first
                 let credential = install.flatMap { try? secrets.installation(library: entry.id, install: $0) }
-                result[entry.id] = ServerLibrarySummary(entry: entry, unsentChanges: (try? provisioning.unsentChanges(of: location)) ?? 0,
+                var summary = ServerLibrarySummary(entry: entry, unsentChanges: (try? provisioning.unsentChanges(of: location)) ?? 0,
                     lastSynchronization: ServerLibraryStatusFile(location: location).read(),
                     hasUsableToken: credential?.usableToken != nil)
+                result[entry.id] = summary
             }
             return result
         }.value
@@ -287,10 +290,12 @@ public enum ServerAccountQuestion: Equatable, Sendable {
 
     /// Steps 2–4. A kept library of this address and username lends its installation and transport nonce; signing in
     /// with them resumes it. Otherwise a fresh installation; one `installation_conflict` takes another fresh one.
-    /// Several kept libraries may share the address and username (Start over keeps the older lineage, PROTOCOL §6.11): the one
-    /// `library` names (its own "Log in"), else the newest, signs in first; the one that resumes is the kept library of
-    /// the authenticated server and account, under its own installation, signing in again with it when another
-    /// candidate's authenticated. An older lineage stays inactive.
+    /// Several kept libraries may share the address and username (Start over and Replace library keep the older lineage,
+    /// PROTOCOL §6.11, §17.16): the one `library` names (its own "Log in"), else the newest, signs in first; the one that resumes
+    /// is the kept library of the authenticated server and account, and of the account's current library when the server
+    /// names it (protocol 2: kept libraries are told apart by their log), under its own installation, signing in again with
+    /// it when another candidate's authenticated. An older lineage stays inactive, and never lends its installation to a
+    /// new library.
     public func signIn(_ address: ServerAddress, info: ServerInfo, username: String, password: String,
                        library: String? = nil) async throws -> ServerPendingSignIn {
         await refresh()
@@ -310,22 +315,31 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         func signIn(_ install: (install: String, nonce: String)) async throws -> (ServerSignIn, String) {
             do {
                 return (try await client.signIn(username: username, password: password, installID: install.install,
-                                                transportNonce: install.nonce, device: dependencies.device), install.nonce)
+                                                transportNonce: install.nonce, device: dependencies.device,
+                                                protocolVersion: info.protocolVersion), install.nonce)
             } catch ServerClientError.installationConflict {
                 // The ID is held by another physical install (a copy): a fresh installation, once (PROTOCOL §5).
                 let fresh = ContractIdentity.randomUUID()
                 return (try await client.signIn(username: username, password: password, installID: ContractIdentity.randomUUID(),
-                                                transportNonce: fresh, device: dependencies.device), fresh)
+                                                transportNonce: fresh, device: dependencies.device,
+                                                protocolVersion: info.protocolVersion), fresh)
             }
         }
-        var (answer, nonce) = try await signIn(installation(candidates.first))
-        // The kept library of the server and account that signed in, if any.
-        let kept = candidates.first { $0.serverID == info.serverID && $0.accountID == answer.accountID }
+        let first = candidates.first.map(installation)
+        var (answer, nonce) = try await signIn(first ?? installation(nil))
+        // The kept library of the server and account that signed in, and of its current library when the server names it.
+        let account = candidates.filter { $0.serverID == info.serverID && $0.accountID == answer.accountID }
+        let kept = account.first { answer.library == nil || logID(of: $0.id) == answer.library?.logID }
         let own = kept.map(installation)
         if let kept, let own, kept.id != candidates.first?.id, own.install != answer.installID {
             // Another candidate's installation authenticated: that sign-in goes, the matching library signs in with its own.
             await signOutQuietly(client, token: answer.token)
             (answer, nonce) = try await signIn(own)
+        } else if kept == nil, let first, answer.installID == first.install {
+            // A kept library's installation authenticated, and none resumes (another lineage, account or server): the
+            // account's library attaches under a fresh one.
+            await signOutQuietly(client, token: answer.token)
+            (answer, nonce) = try await signIn(installation(nil))
         }
         let resume = kept.flatMap { kept in answer.installID == own?.install ? kept.id : nil }
         return ServerPendingSignIn(kind: resume.map { .resume(libraryID: $0) } ?? .firstAttachment, address: address,
@@ -444,7 +458,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             spaceNeeded[id] = nil
         }
         do {
-            guard let token = credential.usableToken, let staging = location.staging else { throw ServerClientError.unauthorized }
+            guard let token = credential.usableToken, let staging = location.staging else { throw ServerExchangeError.noToken }
             var download = ServerAttachSnapshotDownload(client: dependencies.makeClient(address), token: token,
                 installID: install, folder: staging.appendingPathComponent("attach", isDirectory: true))
             download.network = dependencies.bulkNetwork
@@ -477,7 +491,9 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             // The pages so far stay; the page opening or the next graph start tries again once space grew.
             waitForSpace(id, space, location: location)
         } catch {
-            if (error as? ServerClientError)?.rejectsCredentials == true { markRejected(id, install: install) }
+            if let failure = error as? ServerExchangeError, failure == .noToken || [401, 403].contains(failure.status) {
+                markRejected(id, install: install)
+            }
             if scene != nil { onFailure?(error) }
             await refresh()
         }
@@ -667,6 +683,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         var targets = try dependencies.provisioning.signInInstallations(of: location)
         guard !targets.isEmpty else { throw ServerAccountError.noServerLibrary }
         let client = dependencies.makeClient(address)
+        let version = try await client.info().protocolVersion
         var signedIn: (answer: ServerSignIn, install: String, nonce: String)?
         var index = 0
         while signedIn == nil, index < targets.count {
@@ -676,7 +693,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
                 ?? ContractIdentity.randomUUID()
             do {
                 let answer = try await client.signIn(username: entry.username, password: password, installID: target.installID,
-                                                     transportNonce: nonce, device: dependencies.device)
+                                                     transportNonce: nonce, device: dependencies.device, protocolVersion: version)
                 signedIn = (answer, target.installID, nonce)
             } catch let error as ServerClientError where error == .installationSuperseded || error == .installationConflict {
                 // The installation was replaced (an already-superseded predecessor, PROTOCOL §6.10): its planned successor, or a
@@ -709,8 +726,10 @@ public enum ServerAccountQuestion: Equatable, Sendable {
     /// lineage: this library becomes `inactive`, kept with its unsent changes (never discarded, PROTOCOL §5), and a first
     /// attachment begins (PROTOCOL §15.4), reusing downloads; nothing of the old lineage is replayed. The switch to the new
     /// library follows under the activation rule once it is ready.
+    /// When the account's library is one this device keeps (signing in resumes it), that library is resumed instead, this one
+    /// stepping aside as for any resume.
     public func startOver(_ pending: ServerPendingSignIn, scene: String?) async throws {
-        guard pending.kind == .firstAttachment, let entry = currentLibrary(), entry.state == .active, opened(entry.id) else {
+        guard let entry = currentLibrary(), entry.state == .active, opened(entry.id) else {
             throw ServerAccountError.noServerLibrary
         }
         try updateRegistry { registry in
@@ -720,7 +739,64 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         await dependencies.stopSync()
         exchange = ServerSynchronizationSignals()
         endPersonNeeded()
-        try await beginAttachment(pending, scene: scene)
+        if case .resume = pending.kind { try await confirmResume(pending, scene: scene) }
+        else { try await beginAttachment(pending, scene: scene) }
+    }
+
+    // MARK: - Handing over to a kept library (PROTOCOL §17.16)
+
+    /// The inactive library this device keeps of `library`: same server and account as `entry`, and the same log.
+    private func keptLibrary(of library: ServerAccountLibrary, besides entry: LibraryRegistry.ServerLibrary) -> LibraryRegistry.ServerLibrary? {
+        registry.libraries.first {
+            $0.id != entry.id && $0.state == .inactive && $0.serverID == entry.serverID && $0.accountID == entry.accountID
+                && logID(of: $0.id) == library.logID
+        }
+    }
+
+    /// The server log library `id` belongs to, read where it lives (its cursor): kept libraries of one account are told apart by
+    /// it (PROTOCOL §17.16), at any moment, also before the summaries are read.
+    private func logID(of id: String) -> String? {
+        try? dependencies.provisioning.logID(of: LibraryLocation(root: dependencies.root, reference: .server(id)))
+    }
+
+    /// The open library met `lineage_unknown` naming the account's library, and this device keeps a library of it: Replace
+    /// library was undone by restoring the backup taken before it (PROTOCOL §17.16). That library takes the open library's
+    /// installation and its credential, and recovers on it before it sends anything (a successor of that installation
+    /// carries its outbox, PROTOCOL §6.10, §6.11); the open library is kept, inactive, with what it has not sent; the switch
+    /// follows under the activation rule. Nobody signs in. Each step can be repeated: an interruption before the registry
+    /// records the switch leaves the open library active, and its next report hands over again.
+    func handOver(to library: ServerAccountLibrary) async {
+        guard !handingOver else { return }
+        handingOver = true
+        defer { handingOver = false }
+        await refresh()
+        guard case .server(let id) = dependencies.openLibrary(), let entry = registry.library(id), entry.state == .active,
+              let target = keptLibrary(of: library, besides: entry) else { return }
+        do {
+            let location = LibraryLocation(root: dependencies.root, reference: .server(id))
+            guard let install = try dependencies.provisioning.installID(of: location),
+                  let credential = try dependencies.secrets.installation(library: id, install: install), credential.usableToken != nil else { return }
+            try dependencies.secrets.saveInstallation(credential, library: target.id, install: install)
+            try await dependencies.provisioning.handOver(LibraryLocation(root: dependencies.root, reference: .server(target.id)), installID: install)
+            let time = Int64((dependencies.clock().timeIntervalSince1970 * 1_000).rounded(.down))
+            try updateRegistry { registry in
+                for index in registry.libraries.indices {
+                    if registry.libraries[index].id == id { registry.libraries[index].state = .inactive }
+                    if registry.libraries[index].id == target.id { registry.libraries[index].state = .ready }
+                }
+                try registry.recordSwitch(to: .server(target.id), reason: .resume, at: time)
+            }
+            await dependencies.stopSync()
+            exchange = ServerSynchronizationSignals()
+            endPersonNeeded()
+            // The installation is the other library's now.
+            try? dependencies.secrets.removeInstallation(library: id, install: install)
+            await refresh()
+            try await requestSwitch(.server(target.id), reason: .resume, scene: nil)
+        } catch {
+            onFailure?(error)
+            await refresh()
+        }
     }
 
     // MARK: - The account check
@@ -764,6 +840,14 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         changed()
     }
 
+    /// The person opened the Synchronization log: the status line's note of changes a restore couldn't recover goes
+    /// (PROTOCOL §17.14). The caller has cleared the library's own note (`ServerSyncLog.noteSeen`).
+    public func synchronizationLogSeen() {
+        guard exchange.unrecoveredChanges > 0 else { return }
+        exchange.unrecoveredChanges = 0
+        changed()
+    }
+
     /// Why the open library's exchange cannot run now, or nil once it can (`ServerSyncScheduler.networkWait`). Only the
     /// page's waiting status changes: never a pause, the last synchronization or the unsent changes.
     public func networkWaitChanged(_ wait: ServerNetworkWait?) {
@@ -795,12 +879,14 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             signals.recoveryNetworkWait = report.recoveryWaitsForNetwork
         }
         signals.attentionItems = report.attentionItems
+        signals.unrecoveredChanges = report.unrecoveredChanges
         signals.recovery = switch report.recovery {
         case .running?: .running
         case .waiting?: .waiting
         case .incomplete?: .incomplete
         case nil: nil
         }
+        signals.libraryReplacedAt = report.accountLibrary?.replacedDate
         switch report.pause {
         case .versionUnsupported?: signals.pause = report.appNeedsUpdate ? .appNeedsUpdate : .serverNeedsUpdate
         case .lineageUnknown?: signals.pause = .lineageUnknown
@@ -813,6 +899,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         }
         var summary = summaries[id] ?? ServerLibrarySummary(entry: entry)
         summary.unsentChanges = report.unsentChanges
+        summary.speaksProtocol2 = report.speaksProtocol2
         if report.pause == .signIn {
             if let install = try? dependencies.provisioning.installID(of: location) { markRejected(id, install: install) }
             summary.hasUsableToken = false
@@ -832,16 +919,26 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         summaries[id] = summary
         exchange = signals
         changed()
+        // The account's library is one this device keeps (Replace library undone): that library takes over, nobody signs in.
+        if let library = report.accountLibrary, keptLibrary(of: library, besides: entry) != nil {
+            Task { await handOver(to: library) }
+            return
+        }
         notePersonNeeded(fromExchange: !report.stateOnly)
     }
 
-    /// The conditions only the person can end, which `onPersonNeeded` reports.
-    static let needsPerson: [ServerSynchronizationPage.Condition] = [.needsSignIn, .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown]
+    /// Whether only the person can end `condition`, which `onPersonNeeded` reports.
+    static func needsPerson(_ condition: ServerSynchronizationPage.Condition) -> Bool {
+        switch condition {
+        case .needsSignIn, .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .libraryReplaced: true
+        default: false
+        }
+    }
 
     /// Tells `onPersonNeeded` when what only the person can do starts (found by an exchange) or ends. One the person
     /// met on the page (signing in again found the account's history gone) is not news, but what was told before it ended.
     private func notePersonNeeded(fromExchange: Bool) {
-        let need = page(otherProvider: false).condition.flatMap { Self.needsPerson.contains($0) ? $0 : nil }
+        let need = page(otherProvider: false).condition.flatMap { Self.needsPerson($0) ? $0 : nil }
         guard need != personNeeded else { return }
         let told = personNeeded
         personNeeded = need

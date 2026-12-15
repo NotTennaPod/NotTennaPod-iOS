@@ -118,7 +118,7 @@ struct MediaDownloadWorkerTests {
         }
     }
 
-    @Test func cancellingWhileTranscriptDownloadsRetiresWriterBeforeCleanup() async throws {
+    @Test func downloadedAudioCanBeDeletedWhileItsTranscriptIsStillArriving() async throws {
         let server = try await LoopbackHTTPServer.start { request in
             if request.path.contains("transcript") {
                 return .init(body: Data("unfinished".utf8), keepConnectionOpen: true, includeAutomaticContentLength: false)
@@ -132,15 +132,71 @@ struct MediaDownloadWorkerTests {
             let runner = MediaDownloadWorker(store: store, network: allowedNetwork(), transcriptLoader: loader,
                 duration: { _ in 30_000 }, artwork: { _ in false })
             let running = Task { try await runner.run(id: job.id) }
+            defer { running.cancel() }
             let end = ContinuousClock.now + .seconds(5)
             while !server.requests.contains(where: { $0.path.contains("transcript") }), ContinuousClock.now < end {
                 try await Task.sleep(for: .milliseconds(1))
             }
             try #require(server.requests.contains(where: { $0.path.contains("transcript") }))
-            #expect(try await runner.cancel(id: job.id))
-            #expect(try await running.value == .interrupted)
+            try #require(try await store.episode(id: job.episodeID)?.userState.isDownloaded == true)
+            try await store.requestMediaDeletion(episodeID: job.episodeID)
+            try await runner.cleanCancelledFiles()
+            try await server.appendResponseBody(Data(" transcript".utf8), toLatestRequestFor: "/feed/transcript", isFinal: true)
+            #expect(try await running.value == .completed)
             #expect(!FileManager.default.fileExists(atPath: job.destination.path))
             #expect(!FileManager.default.fileExists(atPath: job.destination.path + ".transcript"))
+        }
+    }
+
+    private final class InterruptedOnce: MediaTransferring {
+        let interruption: @Sendable () throws -> Void
+        let first = Mutex(true)
+        init(_ interruption: @escaping @Sendable () throws -> Void) { self.interruption = interruption }
+
+        func download(_ input: MediaDownloadRequest,
+                      progress: @escaping @Sendable (MediaDownloadProgress) -> Void) async throws -> MediaDownloadResult {
+            if first.withLock({ first in defer { first = false }; return first }) { try interruption() }
+            try Task.checkCancellation()
+            try Data([1, 2, 3]).write(to: input.destination)
+            return .init(destination: input.destination, size: 3, validator: nil)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func aSystemCancellationFailsAnAttemptAndRetriesWithoutAnotherTap(urlError: Bool) async throws {
+        try await withJob(source: "https://example.test/media") { store, job, _ in
+            let clock = Clock()
+            let transfer = InterruptedOnce {
+                if urlError { throw URLError(.cancelled) }
+                throw CancellationError()
+            }
+            let worker = MediaDownloadWorker(store: store, transfer: transfer, clock: { clock.now }, wait: { clock.advance($0) },
+                                             network: allowedNetwork(), duration: { _ in nil }, artwork: { _ in false })
+            let reports = Mutex<[DownloadAttemptLog]>([])
+            let outcome = try await worker.run(id: job.id, attemptFailed: { failed, _ in
+                reports.withLock { $0 = failed.logs ?? [] }
+            })
+            #expect(outcome == .completed)
+            #expect(clock.waits == [30])
+            #expect(reports.withLock { $0.count == 1 && $0.first?.failure != nil })
+            #expect(try await store.episode(id: 1)?.userState.isDownloaded == true)
+        }
+    }
+
+    @Test(arguments: [DownloadNetworkConstraint.unmetered, .connected])
+    func aBriefDisconnectionLeavesAnActiveTransferRunning(constraint: DownloadNetworkConstraint) async throws {
+        try await withJob(source: "https://example.test/media", networkConstraint: constraint) { store, job, _ in
+            let network = allowedNetwork()
+            let transfer = InterruptedOnce {
+                network.update(.init(connected: false, metered: true, cellular: false))
+                network.update(.init(connected: true, metered: false, cellular: false))
+            }
+            let worker = MediaDownloadWorker(store: store, transfer: transfer, network: network,
+                                             duration: { _ in nil }, artwork: { _ in false })
+            let outcome = try await worker.run(id: job.id)
+            let saved = try await store.downloadJob(id: job.id)
+            #expect(outcome == .completed)
+            #expect(saved?.attempts == 1)
         }
     }
 
@@ -309,7 +365,7 @@ struct MediaDownloadWorkerTests {
             #expect(try await task.value == .interrupted)
             #expect(try await store.downloadJob(id: job.id)?.state == .cancelled)
             #expect(!FileManager.default.fileExists(atPath: job.destination.path))
-            #expect(try await store.queue().isEmpty)
+            #expect(try await store.queue().map(\.id) == [1])
             #expect(try await store.episode(id: 1)?.userState.autoDownloadEnabled == false)
             // The deleted file's DELETE action is in the account's outbox; the deletion work is done.
             let effects = try await store.pendingEffects()
@@ -400,7 +456,7 @@ struct MediaDownloadWorkerTests {
             #expect(saved.state == .waiting && saved.attempts == 1 && saved.retryAt == clock.now + 30)
             #expect(server.requests.count == 1)
             #expect(try await runner.cancel(id: job.id))
-            #expect(try await store.queue().isEmpty)
+            #expect(try await store.queue().map(\.id) == [1])
             #expect(!FileManager.default.fileExists(atPath: job.destination.path))
         }
     }
@@ -520,7 +576,7 @@ struct MediaDownloadWorkerTests {
             let saved = try #require(try await store.downloadJob(id: job.id))
             #expect(saved.state == .cancelled && saved.attempts == 0 && saved.logs == nil)
             #expect(!FileManager.default.fileExists(atPath: job.destination.path))
-            #expect(try await store.queue().isEmpty)
+            #expect(try await store.queue().map(\.id) == [1])
         }
     }
 
@@ -565,7 +621,7 @@ struct MediaDownloadWorkerTests {
                 #expect(try await task.value == .interrupted)
                 #expect(try await store.downloadJob(id: job.id)?.state == .cancelled)
                 #expect(try await store.downloadJob(id: job.id)?.logs == nil)
-                #expect(try await store.queue().isEmpty)
+                #expect(try await store.queue().map(\.id) == [1])
                 #expect(!FileManager.default.fileExists(atPath: job.destination.path))
                 return
             }

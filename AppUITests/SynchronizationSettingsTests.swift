@@ -56,7 +56,7 @@ final class SynchronizationSettingsTests: XCTestCase {
     @MainActor private func beginLogin(_ app: XCUIApplication, username: String, password: String) {
         tap("preference_synchronization_description", app)
         tap("syncProvider-gpodder", app)
-        fill("gpodderHost", "http://127.0.0.1:18812", app)
+        fill("gpodderHost", fixtureURL("synchronization"), app)
         tap("gpodderProceed", app)
         fill("gpodderUsername", username, app)
         fill("gpodderPassword", password, app, secure: true)
@@ -68,7 +68,7 @@ final class SynchronizationSettingsTests: XCTestCase {
             predicate: NSPredicate(format: "label BEGINSWITH %@", prefix), object: value)], timeout: 40), .completed)
     }
     @MainActor private func inspect(_ username: String) async throws -> [String: Any] {
-        let (data, response) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18812/inspect/" + username)!)
+        let (data, response) = try await URLSession.shared.data(from: URL(string: fixtureURL("synchronization") + "/inspect/" + username)!)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
@@ -181,7 +181,7 @@ final class SynchronizationSettingsTests: XCTestCase {
         XCTAssertTrue(app.buttons["pref_synchronization_sync"].isEnabled)
         XCTAssertTrue((app.buttons["pref_synchronization_logout"].value as? String)?.contains(username) == true)
         XCTAssertEqual(app.buttons["pref_synchronization_logout"].value as? String,
-            "Logged in as \(username) on http://127.0.0.1:18812. You can choose your synchronization provider again once you have logged out.")
+            "Logged in as \(username) on \(fixtureURL("synchronization")). You can choose your synchronization provider again once you have logged out.")
         let report = try await inspect(username)
         XCTAssertTrue((report["since"] as? [[String: Any]])?.isEmpty == true)
         XCTAssertTrue((report["episode_uploads"] as? [[String: Any]])?.isEmpty == true)

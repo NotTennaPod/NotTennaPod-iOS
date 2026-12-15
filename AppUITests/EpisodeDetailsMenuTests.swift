@@ -25,7 +25,7 @@ final class EpisodeDetailsMenuTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
         app.launch(); defer { app.terminate() }
-        subscribe(app, address: "http://127.0.0.1:18765/feed.xml")
+        subscribe(app, address: fixtureURL("listening") + "/feed.xml")
         for id in [1, 2] {
             let action = app.buttons["episode-action-\(id)"]
             XCTAssertTrue(action.waitForExistence(timeout: 5)); action.tap(); label(action, "Play")
@@ -99,12 +99,12 @@ final class EpisodeDetailsMenuTests: XCTestCase {
         let app = XCUIApplication(), session = UUID().uuidString
         app.launchArguments = ["-test-library-id", session, "-test-muted-playback"]
         app.launch(); defer { app.terminate() }
-        subscribe(app, address: "http://127.0.0.1:18769/feed.xml?session=\(session)")
+        subscribe(app, address: fixtureURL("new-episodes") + "/feed.xml?session=\(session)")
         // Relaunch ends the source refresh cooldown before adding a new arrival.
         app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["SubscriptionFragment"].waitForExistence(timeout: 10)); app.buttons["SubscriptionFragment"].tap()
         XCTAssertTrue(app.buttons["subscriptionFeed-1"].waitForExistence(timeout: 5)); app.buttons["subscriptionFeed-1"].tap()
-        _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:18769/advance?session=\(session)&stage=1")!)
+        _ = try await URLSession.shared.data(from: URL(string: fixtureURL("new-episodes") + "/advance?session=\(session)&stage=1")!)
         app.buttons["feedListMore"].tap(); app.buttons["refreshFeed"].tap()
         let fresh = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Action episode 1")).firstMatch
         XCTAssertTrue(fresh.waitForExistence(timeout: 15))

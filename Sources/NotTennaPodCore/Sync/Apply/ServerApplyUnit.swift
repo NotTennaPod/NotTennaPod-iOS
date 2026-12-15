@@ -233,12 +233,18 @@ enum ServerExchangeTables {
     /// exchange while nothing plays (`ensureServerIndexes`), never while it opens: on a large library the build takes
     /// tens of milliseconds, and the queries are correct, only slower, without them.
     static let indexes = [
+        // The last listen across episodes, and any local listening still waiting for the server.
+        "CREATE INDEX IF NOT EXISTS ntp_latest_listening ON ntp_records(json_extract(CAST(value AS TEXT), '$.time'), id) WHERE entity = 'episode' AND field_group = 'last_played'",
+        "CREATE INDEX IF NOT EXISTS ntp_pending_listening ON ntp_overlays(id) WHERE property = 'last_played'",
         // The queue's projection reads the queue membership records that queue their episode inside a unit: these, never
         // every episode record nor every membership an episode ever had.
         "CREATE INDEX IF NOT EXISTS ntp_records_in_queue ON ntp_records(id) WHERE entity = 'episode' AND field_group = 'queue_membership' AND CAST(value AS TEXT) LIKE '%\"in_queue\":true%'",
         // A podcast's episodes by wire ID (a podcast created, merged or estimated inside or before a unit), never a scan
         // of every mapping.
         "CREATE INDEX IF NOT EXISTS ntp_episodes_by_podcast ON ntp_episodes(podcast_id)",
+        // Pruning (PROTOCOL §17.18) reads the nodes it has not passed yet, in publication order: a pruned node's publication
+        // is cleared, so the day's pruning reads what crossed the floor since the last one, never every node ever known.
+        "CREATE INDEX IF NOT EXISTS ntp_nodes_by_publication ON ntp_nodes(publication_seq, knowledge_clock, node_id) WHERE publication_seq IS NOT NULL",
     ]
 
     /// A write to a server table that a feed's refresh merge or its observation reads per episode retires the
@@ -325,7 +331,7 @@ extension FeedLibraryStore {
     /// Builds `ServerExchangeTables.indexes` a library from before them lacks. Returns whether it built any.
     @discardableResult
     func ensureServerIndexes() throws -> Bool {
-        let names = ["ntp_records_in_queue", "ntp_episodes_by_podcast"]
+        let names = ["ntp_latest_listening", "ntp_pending_listening", "ntp_records_in_queue", "ntp_episodes_by_podcast", "ntp_nodes_by_publication"]
         let missing = try names.filter { try database.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?", [.text($0)]) == 0 }
         guard !missing.isEmpty else { return false }
         try database.transaction { for statement in ServerExchangeTables.indexes { try database.execute(statement) } }
@@ -435,11 +441,12 @@ extension FeedLibraryStore {
         Double(duration.components.seconds) * 1_000 + Double(duration.components.attoseconds) / 1e15
     }
 
-    /// The live cursor must be the commit's predecessor; a commit at or below it was applied already.
+    /// The live cursor must be the commit's predecessor (the one before it, or a delta's `since`); a commit at or below it was
+    /// applied already.
     private func checkUnitOrder(_ input: ServerUnitInput, _ result: inout ServerUnitResult) throws -> Bool {
         let live = try serverExchangeState().cursor
         if let live, live.logID == input.cursor.logID, input.commit.seq <= live.seq { result.alreadyApplied = true; return false }
-        if let live, live.logID == input.cursor.logID, input.commit.seq == live.seq + 1 { return true }
+        if let live, live.logID == input.cursor.logID, input.commit.predecessor == live.seq { return true }
         throw ServerApplyError.outOfOrder(live: live?.seq, commit: input.commit.seq)
     }
 
@@ -644,6 +651,8 @@ extension FeedLibraryStore {
     private func noteAttention(_ retired: ServerUnitResult.Retired, now: Int64) throws {
         let kind: String
         switch (retired.outcome, retired.reason) {
+        // A change discarded by Use the server's library is the person's choice, never a refusal (PROTOCOL §17.19).
+        case ("rejected", "discarded"): return
         case ("rejected", _), ("op_id_conflict", _): kind = "rejected"
         case ("not_applied", "stale_subscribe"): kind = "stale_subscribe"
         case ("not_applied", "alias_conflict"): kind = "alias_conflict"

@@ -40,9 +40,15 @@ extension LibraryViewController {
         share.accessibilityIdentifier = "serverSyncLogShare"; share.frame = layout.primaryAction
         toolbar.addSubview(share)
         let url = openServerLibrary.flatMap { LibraryLocation(root: $0.accounts.root, reference: .server($0.library.entry.id)).syncDatabase }
+        // Seen: the status line's note of changes a restore couldn't recover goes.
+        openServerLibrary?.accounts.synchronizationLogSeen()
         state.logRead?.cancel()
         state.logRead = Task { [weak list] in
-            let entries = await Task.detached(priority: .userInitiated) { url.flatMap { try? ServerSyncLog.entries(syncDatabase: $0) } ?? [] }.value
+            let entries = await Task.detached(priority: .userInitiated) { () -> [ServerSyncLogEntry] in
+                guard let url else { return [] }
+                try? ServerSyncLog.noteSeen(syncDatabase: url)
+                return (try? ServerSyncLog.entries(syncDatabase: url)) ?? []
+            }.value
             guard !Task.isCancelled else { return }
             list?.update(entries)
         }
