@@ -142,7 +142,7 @@ import Testing
             try EpisodeListKeysTests.expectExact(a.location.database, "corrupted live rows")
             let episodes = Int(try RawLibrary.rows(a.location.database, "SELECT count(*) FROM episodes")[0][0] ?? "0") ?? 0
             try await DerivedWriteBudgetTests.install(a.store)
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && report.error == nil, "\(String(describing: report.error))")
             try EpisodeListKeysTests.expectExact(a.location.database, "re-projected")
             let log = try await DerivedWriteBudgetTests.take(a.store)

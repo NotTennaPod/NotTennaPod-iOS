@@ -54,16 +54,17 @@ import Testing
                 if report.head == nil { report.head = currentHead }
                 if kind == "full", report.pause == nil, report.retryAfter == nil, report.error == nil, !report.waitingForPause, !report.waitingForBackground {
                     report.reprojected = true
-                    fullOwed = false
                 }
+                if report.reprojected { fullOwed = false }
                 report.acknowledged = number
                 return report
             }
         }
 
-        func exchange() async -> ServerExchangeReport { await run("exchange") }
-        func exchange(snapshots: Bool) async -> ServerExchangeReport { await run(snapshots ? "exchange" : "exchange without snapshots") }
-        func forceFullSynchronization() async -> ServerExchangeReport { await run("full") }
+        func exchange(full: Bool, snapshots: Bool) async -> ServerExchangeReport {
+            if full { return await run(snapshots ? "full" : "full without snapshots") }
+            return await run(snapshots ? "exchange" : "exchange without snapshots")
+        }
         func storedState() async -> ServerExchangeReport { var report = ServerExchangeReport(); report.stateOnly = true; return report }
         func requestFullSynchronization() async { requestedFull = true }
         func fullSynchronizationRequested() async -> Bool { requestedFull }
@@ -898,7 +899,7 @@ import Testing
     /// when the app leaves the foreground.
     @Test func aRepairWaitingForTheBackgroundRunsWhenTheAppLeavesTheForeground() async throws {
         let clock = TestClock()
-        let scheduler = scheduler(clock: clock)
+        let scheduler = scheduler(snapshotsNeedForeground: true, clock: clock)
         scheduler.start()
         try await waitUntil { scheduler.history.count == 1 }
         try await settled(scheduler)
@@ -919,9 +920,14 @@ import Testing
         // Only the local change is due. A foreground poll would add an unrelated exchange.
         try await advance(clock, by: Self.fast.debounce)
         try await settled(scheduler)
-        #expect(engine.log == ["exchange", "exchange", "full", "exchange"], "no repair at the pause: \(engine.log)")
+        #expect(engine.log == ["exchange without snapshots", "exchange", "full", "exchange"], "no repair at the pause: \(engine.log)")
+        var published = ServerExchangeReport()
+        published.reprojected = true
+        engine.queue(published)
         scheduler.setForeground(false)
-        try await waitUntil { engine.log.last == "full" && !scheduler.needsProcessingTime }
+        try await settled(scheduler)
+        #expect(engine.log.last == "full without snapshots")
+        #expect(!scheduler.needsProcessingTime)
         #expect(!engine.requestedFull)
         await scheduler.stop()
     }
@@ -1367,9 +1373,7 @@ import Testing
         await scheduler.stop()
     }
 
-    /// A background app refresh task has seconds: with a Force full synchronization owed it runs an ordinary exchange
-    /// that starts no snapshot download (the repair, or a recovery's download, waits for a processing task or the app);
-    /// a processing task runs the repair.
+    /// A refresh may publish a repair already staged. Only a processing task may download it in the background.
     @Test func aRefreshTaskNeverStartsASnapshotDownload() async throws {
         // The repair owed at launch waits for the app to leave the foreground.
         engine.requestedFull = true
@@ -1387,7 +1391,7 @@ import Testing
         #expect(engine.requestedFull)
         let before = engine.log.count
         _ = await scheduler.runInBackground(.refresh)
-        #expect(Array(engine.log.dropFirst(before)) == ["exchange without snapshots"], "\(engine.log)")
+        #expect(Array(engine.log.dropFirst(before)) == ["full without snapshots"], "\(engine.log)")
         _ = await scheduler.runInBackground(.processing)
         #expect(engine.log.dropFirst(before).contains("full"), "\(engine.log)")
         await scheduler.stop()
@@ -1420,7 +1424,7 @@ import Testing
         scheduler.start()
         try await waitUntil { !engine.log.isEmpty }
         try await settled(scheduler)
-        #expect(engine.log == ["exchange without snapshots"], "\(engine.log)")
+        #expect(engine.log == ["full without snapshots"], "\(engine.log)")
         scheduler.setForeground(true)
         try await waitUntil { engine.log.contains("full") }
         await scheduler.stop()

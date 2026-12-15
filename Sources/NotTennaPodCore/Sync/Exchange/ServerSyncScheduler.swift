@@ -3,11 +3,8 @@ import Foundation
 /// What the scheduler drives: a server library's exchange engine. `ServerSyncEngine` in the app; tests give one of
 /// their own to check timing without a server.
 public protocol ServerExchangeDriving: AnyObject, Sendable {
-    func exchange() async -> ServerExchangeReport
-    /// An exchange that may start or continue a snapshot download only when `snapshots` (not in a background app
-    /// refresh task, whose few seconds would cut a large download off).
-    func exchange(snapshots: Bool) async -> ServerExchangeReport
-    func forceFullSynchronization() async -> ServerExchangeReport
+    /// A requested repair may publish a finished download even when this exchange cannot fetch snapshot pages.
+    func exchange(full: Bool, snapshots: Bool) async -> ServerExchangeReport
     /// The stored state without an exchange (`ServerExchangeReport.stateOnly`).
     func storedState() async -> ServerExchangeReport
     /// Force full synchronization's request, persisted until a repair is published.
@@ -38,7 +35,6 @@ public protocol ServerExchangeDriving: AnyObject, Sendable {
 extension ServerSyncEngine: ServerExchangeDriving {}
 
 extension ServerExchangeDriving {
-    public func exchange(snapshots: Bool) async -> ServerExchangeReport { await exchange() }
     public func fullSynchronizationEstimate() async -> Int64? { nil }
     public func pause(_ reason: ServerPauseReason) async {}
     public func planNewInstallation() async -> ServerSignInInstallation? { nil }
@@ -716,12 +712,9 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
             // A waiting repair is not staged again on every trigger: only when it may run now.
             let mayRun: Set<Trigger> = waitingForBackground ? [.requested, .background, .backgrounded, .launch]
                 : [.requested, .playbackPaused, .background, .backgrounded, .launch]
-            // A background app refresh task has seconds: it never starts (or continues) a snapshot download, whatever
-            // triggers are pending; nor does background time that is not a processing task, when the app says so.
-            let snapshots = snapshotsAllowed
-            let full = fullRequested && !fullRefused && (!fullWaiting || !reasons.isDisjoint(with: mayRun)) && snapshots
-            let report = full ? await engine.forceFullSynchronization()
-                : snapshots ? await engine.exchange() : await engine.exchange(snapshots: false)
+            // A repair can publish what it already downloaded in the time granted on leaving or in a refresh task.
+            let full = fullRequested && !fullRefused && (!fullWaiting || !reasons.isDisjoint(with: mayRun))
+            let report = await engine.exchange(full: full, snapshots: snapshotsAllowed)
             isExchanging = false
             handle(report, full: full)
         }

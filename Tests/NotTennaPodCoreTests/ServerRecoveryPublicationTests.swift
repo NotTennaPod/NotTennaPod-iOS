@@ -95,7 +95,7 @@ import Testing
             b.foreground.value = false
             b.playing.value = false
             b.eligibility.changed()
-            let full = await b.engine.forceFullSynchronization()
+            let full = await b.engine.exchange(full: true)
             #expect(full.error == nil && full.reprojected && full.shadowsBuilt == 0, "\(full)")
             #expect(await b.engine.keptFull == nil)
             let report = await b.exchange()

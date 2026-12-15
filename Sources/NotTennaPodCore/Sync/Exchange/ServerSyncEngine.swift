@@ -448,24 +448,23 @@ public actor ServerSyncEngine {
 
     /// Applies what the archive holds beyond the live cursor, pushes, pulls and applies, and pushes what the pull
     /// materialized. Never throws for the server's or the network's sake: the report says what happened.
-    public func exchange() async -> ServerExchangeReport {
-        // One exchange at a time: a caller arriving during one gets its report.
-        if let running { return await running.value }
-        // Utility priority whoever asks (PROTOCOL §6.8): the exchange never competes with the player for the processor. A
-        // caller that is cancelled (background time ended) stops it.
-        let task = Task(priority: .utility) { await LibraryChangeOrigin.$current.withValue(.sync) { await self.performExchange() } }
+    /// A full exchange attempts the requested repair. Both kinds obey the same snapshot download policy.
+    public func exchange(full: Bool = false, snapshots: Bool = true) async -> ServerExchangeReport {
+        // One exchange at a time: ordinary callers share its report, a repair waits its turn.
+        while let running {
+            let report = await running.value
+            if !full { return report }
+        }
+        // Utility priority whoever asks (PROTOCOL §6.8): the exchange never competes with the player for the processor.
+        let task = Task(priority: .utility) {
+            snapshotsAllowed = snapshots
+            defer { snapshotsAllowed = true; running = nil }
+            return await LibraryChangeOrigin.$current.withValue(.sync) {
+                full ? await self.performFull(reconnected: false) : await self.performExchange()
+            }
+        }
         running = task
-        let report = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        running = nil
-        return report
-    }
-
-    /// An exchange that starts or continues no snapshot download unless `snapshots` (a background app refresh task:
-    /// its seconds would cut a large download off).
-    public func exchange(snapshots: Bool) async -> ServerExchangeReport {
-        snapshotsAllowed = snapshots
-        defer { snapshotsAllowed = true }
-        return await exchange()
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
     func performExchange() async -> ServerExchangeReport {

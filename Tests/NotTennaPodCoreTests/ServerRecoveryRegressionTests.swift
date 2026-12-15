@@ -106,7 +106,7 @@ import Testing
             view = try await b.view()
             #expect(view.episodes[wires[0]]?.favorite == true && view.episodes[wires[1]]?.favorite == true, "after a relaunch: \(view)")
             // A repair projects every row from the server's library: what is held stays.
-            #expect(await b.engine.forceFullSynchronization().reprojected)
+            #expect(await b.engine.exchange(full: true).reprojected)
             view = try await b.view()
             #expect(view.episodes[wires[0]]?.favorite == true && view.episodes[wires[1]]?.favorite == true, "after a repair: \(view)")
             _ = try await Recovery.recover(a)
@@ -471,7 +471,7 @@ extension ServerRecoveryRegressionTests {
             var shown = try await Quarantine.shows(b, onB)
             #expect(shown.queued == server.queue && server.queue.isEmpty, "B's queue is the server's: \(shown.queued)")
             #expect(shown.favorites.isEmpty, "W was refused with Y: \(shown.favorites)")
-            #expect(await b.engine.forceFullSynchronization().reprojected)
+            #expect(await b.engine.exchange(full: true).reprojected)
             shown = try await Quarantine.shows(b, onB)
             #expect(shown.queued.isEmpty && shown.favorites.isEmpty)
         }
@@ -516,7 +516,7 @@ extension ServerRecoveryRegressionTests {
             await fresh.close()
             #expect(!server.podcasts.values.contains { $0.title == "Two" })
             #expect(try await b.view().withoutTitles.differences(from: server.withoutTitles).isEmpty)
-            #expect(await b.engine.forceFullSynchronization().reprojected)
+            #expect(await b.engine.exchange(full: true).reprojected)
             #expect(try await b.store.feed(id: two.id) == nil)
         }
     }

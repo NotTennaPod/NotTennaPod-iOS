@@ -53,7 +53,7 @@ import Testing
             try await a.relaunch()
             await a.exchange()
             await a.engine.requestFullSynchronization()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             await a.exchange()
             #expect(try await a.store.refusedWorkViewsForTesting().isEmpty, "not listed")
             let sent = try a.rows("SELECT CAST(fact AS TEXT) FROM ntp_outbox").compactMap { try $0[0].map { try ContractJSON.decode($0) } }

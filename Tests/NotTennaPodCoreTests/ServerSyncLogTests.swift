@@ -579,7 +579,7 @@ import Synchronization
             try await a.store.setServerPause(.versionUnsupported)
             try await a.engine.resume()
             await a.engine.note("requested", "force full synchronization")
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             await a.exchange()
 
             let logs = try [a, b].flatMap { try ServerSyncLog.entries(syncDatabase: try #require($0.location.syncDatabase)) }

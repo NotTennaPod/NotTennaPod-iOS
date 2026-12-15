@@ -53,7 +53,7 @@ import Testing
             for _ in 0..<2 { await a.exchange() }
             #expect(try await Self.state(a, episode.id).playState == .new, "after a relaunch and an exchange")
             await a.engine.requestFullSynchronization()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             #expect(try await Self.state(a, episode.id).playState == .new, "after a Force full synchronization")
             await c.exchange()
             let onC = try #require(try await newest(c))
@@ -108,7 +108,7 @@ import Testing
             try await Concurrency.converge(world, [a, b], "resubscribed")
             if !removedAgain {
                 await b.engine.requestFullSynchronization()
-                _ = await b.engine.forceFullSynchronization()
+                _ = await b.engine.exchange(full: true)
                 let episode = try #require(try await shown()?.episodes.first { $0.details.identifier == identifier })
                 #expect(episode.userState.playedDurationMilliseconds == 0, "a Force full keeps the reopened played time fresh")
             }
@@ -214,7 +214,7 @@ import Testing
             let differences = try await ServerChangeSetCaptureTests.rebuildDifferences(a)
             #expect(differences.isEmpty, "\(differences.prefix(3))")
             await a.engine.requestFullSynchronization()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             #expect(try await a.store.episode(id: ids[0])?.userState.lastPlayedHistoryMilliseconds == history, "after a Force full synchronization")
             let receipt = try #require(try await a.store.removeFromPlaybackHistoryWithUndo(ids[0]))
             #expect(try await a.store.pendingListeningForTesting(ids[0]).history == nil, "a removal covers it")
@@ -319,7 +319,7 @@ import Testing
                 }
                 try await expectFresh("subscribed again")
                 await a.engine.requestFullSynchronization()
-                _ = await a.engine.forceFullSynchronization()
+                _ = await a.engine.exchange(full: true)
                 try await expectFresh("after a Force full synchronization")
             }
             try await Concurrency.converge(world, [a], "local removal \(readd)")
@@ -475,7 +475,7 @@ import Testing
                     #expect(episode.userState.playedDurationMilliseconds == 0, "\(phone.name): the reopened played time stays 0")
                 }
                 await b.engine.requestFullSynchronization()
-                _ = await b.engine.forceFullSynchronization()
+                _ = await b.engine.exchange(full: true)
                 #expect(try await Self.reopened(b, identifier)?.episode.userState.playedDurationMilliseconds == 0, "after a Force full")
             }
         }
@@ -525,7 +525,7 @@ import Testing
             #expect(settled.episode.userState.playedDurationMilliseconds == 0)
             #expect(try await Self.statisticsSeconds(b, feedID: settled.feed.id) == 0)
             await b.engine.requestFullSynchronization()
-            _ = await b.engine.forceFullSynchronization()
+            _ = await b.engine.exchange(full: true)
             #expect(try await Self.reopened(b, identifier)?.episode.userState.playedDurationMilliseconds == 0, "after a Force full")
         }
     }
@@ -585,7 +585,7 @@ import Testing
             try await Concurrency.converge(world, [b], "merged source")
             #expect(try await Discovery.local(b, guid: "mrg-1")?.userState.playedDurationMilliseconds == 0)
             await b.engine.requestFullSynchronization()
-            _ = await b.engine.forceFullSynchronization()
+            _ = await b.engine.exchange(full: true)
             #expect(try await Discovery.local(b, guid: "mrg-1")?.userState.playedDurationMilliseconds == 0, "after a Force full")
         }
     }
@@ -612,7 +612,7 @@ import Testing
             #expect(shown.feed.episodes.count == 5 && shown.episode.id != onB, "its own feed and rows")
             #expect(!(try await b.store.queue().map(\.id).contains(onB)), "the queue holds no retained row")
             await b.engine.requestFullSynchronization()
-            _ = await b.engine.forceFullSynchronization()
+            _ = await b.engine.exchange(full: true)
             #expect(try await Self.state(b, onB).positionMilliseconds == 41_000, "the old player keeps its position")
             try await b.relaunch()
             player = try await StorePlayer.restored(b.store)
@@ -666,7 +666,7 @@ import Testing
             for _ in 0..<2 { await a.exchange(); await b.exchange() }
             #expect(try await Self.reopened(a, identifier)?.episode.userState.positionMilliseconds == 0, "A: no old position")
             await a.engine.requestFullSynchronization()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             #expect(try await Self.reopened(a, identifier)?.episode.userState.positionMilliseconds == 0, "A after its Force full")
         }
     }
@@ -801,7 +801,7 @@ import Testing
         try await ExchangeWorld.run { world in
             let (a, b, onB, feedB, player) = try await Self.detachedOnB(world)
             await b.engine.requestFullSynchronization()
-            _ = await b.engine.forceFullSynchronization()
+            _ = await b.engine.exchange(full: true)
             #expect(try await b.store.feeds().isEmpty, "still removed")
             #expect(try await Self.state(b, onB).positionMilliseconds == 41_000, "the player keeps its position")
             #expect(try await b.store.playbackFeed(id: feedB) != nil)
@@ -902,7 +902,7 @@ import Testing
             #expect(try await b.store.serverUnsentChanges() == 0)
             #expect(try await Self.reopened(a, identifier)?.episode.userState.positionMilliseconds == 0, "A: no old position")
             await a.engine.requestFullSynchronization()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             #expect(try await Self.reopened(a, identifier)?.episode.userState.positionMilliseconds == 0, "A after its Force full")
         }
     }

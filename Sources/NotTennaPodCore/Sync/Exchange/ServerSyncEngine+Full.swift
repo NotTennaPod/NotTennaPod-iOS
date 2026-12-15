@@ -30,22 +30,12 @@ extension ServerSyncEngine {
     /// Whether a Force full synchronization is owed.
     public func fullSynchronizationRequested() async -> Bool { (try? await store.serverFullSynchronizationRequested()) ?? false }
 
-    public func forceFullSynchronization() async -> ServerExchangeReport {
-        // One exchange at a time: a running one finishes first.
-        if let running { _ = await running.value }
-        let task = Task(priority: .utility) { await LibraryChangeOrigin.$current.withValue(.sync) { await self.performFull(reconnected: false) } }
-        running = task
-        let report = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        running = nil
-        return report
-    }
-
     /// Stops the running exchange (the library graph stops, or granted background time ended). Everything is
     /// resumable: units are atomic, and the next exchange continues from the live cursor.
     public func cancelExchange() { running?.cancel() }
 
     /// `reconnected`: a reconnection this request met (`410 history_expired`) has just run.
-    private func performFull(reconnected: Bool) async -> ServerExchangeReport {
+    func performFull(reconnected: Bool) async -> ServerExchangeReport {
         pushRefusedThisExchange = false
         // A snapshot the server refused waits for an explicit retry or an update; the request stays owed, and the
         // exchange goes on as usual meanwhile.
@@ -59,6 +49,9 @@ extension ServerSyncEngine {
         // The download's gate (`snapshotWait`). A network it may not use waits: the ordinary exchange runs meanwhile, so other
         // changes keep arriving.
         let gate = try? await snapshotWait(in: fullSpool, identity: nil, .baseSwitch(delta: false))
+        // Time that may not download (leaving, a refresh task) only publishes a build this process already staged:
+        // downloading and staging need the app or a processing task. Meanwhile push and pull as usual.
+        if gate == .processingTime || (!snapshotsAllowed && keptFull == nil) { return await performExchange() }
         if case .network(let wait) = gate {
             try? await store.requestServerFullSynchronization()
             var report = await performExchange()
@@ -86,8 +79,6 @@ extension ServerSyncEngine {
             if report.waiting || gate == .pause {
                 if gate == .pause { report.waitingForPause = true }
                 log("full", report.waitingForBackground ? "waits until NotTennaPod is in the background" : "waits for playback to pause")
-            } else if gate == .processingTime {
-                log("full", "the download waits for a processing background task or the app")
             } else if report.pause.map(\.pullsContinue) ?? true {
                 try await reproject(&report)
                 if !report.waiting, report.retryAfter == nil {

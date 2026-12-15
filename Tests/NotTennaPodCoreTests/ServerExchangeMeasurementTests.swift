@@ -91,7 +91,7 @@ struct ServerExchangeMeasurementTests {
             set(a, use)
             let started = clock.now
             var report = ServerExchangeReport()
-            let saves = try await savesDuring(a, episode: episode) { report = await a.engine.forceFullSynchronization() }
+            let saves = try await savesDuring(a, episode: episode) { report = await a.engine.exchange(full: true) }
             let seconds = FeedLibraryStore.milliseconds(started.duration(to: clock.now)) / 1_000
             print(line("\(label) (\(use.rawValue), reprojected \(report.reprojected))", report, seconds: seconds, saves: saves))
         }

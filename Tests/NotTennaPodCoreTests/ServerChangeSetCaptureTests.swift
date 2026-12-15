@@ -310,7 +310,7 @@ import Testing
         /// publish its snapshot, so later commits would stay behind the snapshot's head.
         func synchronize(_ side: Side) async throws {
             if await side.phone.engine.fullSynchronizationRequested() {
-                let report = await side.phone.engine.forceFullSynchronization()
+                let report = await side.phone.engine.exchange(full: true)
                 #expect(report.error == nil, "\(side.name): \(report.error ?? "")")
                 #expect(report.pause == nil, "\(side.name): paused \(String(describing: report.pause))")
                 notePaths(report)

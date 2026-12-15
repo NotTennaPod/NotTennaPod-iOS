@@ -365,7 +365,7 @@ import Testing
                 #expect(onFresh.userState.playedDurationMilliseconds == 0 && onFresh.userState.positionMilliseconds == 0, "no listening in the new generation")
                 await fresh.close()
                 await a.engine.requestFullSynchronization()
-                _ = await a.engine.forceFullSynchronization()
+                _ = await a.engine.exchange(full: true)
                 #expect(try await reopened(a)?.userState.playedDurationMilliseconds == 0, "A after its Force full")
             }
         }

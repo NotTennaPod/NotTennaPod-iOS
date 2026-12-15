@@ -47,7 +47,7 @@ import Testing
             #expect(try await a.store.episode(id: ids[0])?.userState.positionMilliseconds == chosen, "the live library keeps it")
             let differences = try await ServerChangeSetCaptureTests.rebuildDifferences(a)
             await a.engine.requestFullSynchronization()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             let after = try await a.store.episode(id: ids[0])?.userState.positionMilliseconds
             if mutated {
                 #expect(!differences.isEmpty && after != chosen, "lost: \(String(describing: after))")
@@ -156,7 +156,7 @@ import Testing
             let differences = try await ServerChangeSetCaptureTests.rebuildDifferences(a)
             #expect(!differences.isEmpty, "\(corruption) passes the rebuild comparison on the registering phone")
             await a.engine.requestFullSynchronization()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             let repaired = try #require(try await a.store.episode(id: ids[0]))
             #expect(repaired.details.title == before.details.title && repaired.details.media?.size == before.details.media?.size
                     && repaired.details.media?.durationMilliseconds == before.details.media?.durationMilliseconds

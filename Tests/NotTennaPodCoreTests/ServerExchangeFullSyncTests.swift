@@ -71,7 +71,7 @@ import Testing
                 dependencies: [ContractIdentity.randomUUID()],
                 overlays: [ServerOverlay(entity: "episode", id: ref.target.id, property: "favorite", kind: .register, value: true)])
             let outbox = try a.rows("SELECT op_id, install_seq, receipt IS NULL FROM ntp_outbox ORDER BY install_seq")
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && report.error == nil, "\(String(describing: report.error))")
             #expect(report.publishedUnits == 1, "one publication")
             let pendingWire = ref.target.id, playingWire = try #require(try await a.store.wireEpisodeForTesting(one[1]))
@@ -84,7 +84,7 @@ import Testing
             let log = try await a.engine.logEntries()
             #expect(log.contains { $0.kind == "full" && $0.detail.hasPrefix("reprojected") })
             // A second repair finds nothing to change: it holds the live lock for no more than a handful of writes.
-            let again = await a.engine.forceFullSynchronization()
+            let again = await a.engine.exchange(full: true)
             #expect(again.reprojected && (again.units.first?.work ?? .max) <= 4, "\(again.units)")
         }
     }
@@ -106,7 +106,7 @@ import Testing
             let local = try await a.store.insertEpisodeForTesting(feedID: feed, guid: "local-only")
             let folder = try await a.store.registerLocalFolder(title: "Folder", directoryIdentity: "folder-1", bookmark: Data([1]))
             let preview = try await a.store.preparePreview(Agreement.fetched(world.url("three.xml"), title: "Three", prefix: "three", count: 3))
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && report.error == nil, "\(String(describing: report.error))")
             #expect(try await a.store.feed(id: ghostFeed.id) == nil, "a podcast the server no longer holds goes")
             #expect(try await a.store.episode(id: extra) == nil, "an episode the server no longer holds goes")
@@ -128,14 +128,14 @@ import Testing
             try await Self.corrupt(a, one: one, two: two)
             let wrong = try await a.view()
             await a.engine.setCrashPoint(PushPull.crashOnce(at: "full.written"))
-            let crashed = await a.engine.forceFullSynchronization()
+            let crashed = await a.engine.exchange(full: true)
             #expect(crashed.error == "InjectedCrash()")
             #expect(try await a.view() == wrong, "nothing of the switch is visible after a crash inside it")
             try await a.relaunch()
             let store = a.store
             let seen = SeenViews()
             await a.engine.setBeforePublish { seen.duringBuild = try await store.syncedViewForTesting() }
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(seen.duringBuild == wrong, "staged outside the live rows")
             #expect(report.reprojected && report.units.count == 1 && report.units.first?.published == true)
             let after = try await a.view()
@@ -157,11 +157,11 @@ import Testing
             await a.engine.setBudgets(publish: 2)
             a.playing.value = true
             a.foreground.value = true
-            let waiting = await a.engine.forceFullSynchronization()
+            let waiting = await a.engine.exchange(full: true)
             #expect(waiting.waitingForBackground && !waiting.reprojected, "\(waiting)")
             #expect(try await a.view() == wrong)
             a.foreground.value = false
-            let left = await a.engine.forceFullSynchronization()
+            let left = await a.engine.exchange(full: true)
             #expect(left.reprojected && left.units.first?.background == true, "whole while playing in the background: \(left)")
             try await Self.expectRepaired(world, a, "in the background while playing")
         }
@@ -175,11 +175,11 @@ import Testing
             // Over the background budget too: with the app in the background, it waits for the pause.
             await a.engine.setBudgets(publish: 2, background: 2)
             a.playing.value = true
-            let waiting = await a.engine.forceFullSynchronization()
+            let waiting = await a.engine.exchange(full: true)
             #expect(waiting.waitingForPause && !waiting.reprojected)
             #expect(try await a.view() == wrong)
             a.playing.value = false
-            let paused = await a.engine.forceFullSynchronization()
+            let paused = await a.engine.exchange(full: true)
             #expect(paused.reprojected)
             try await Self.expectRepaired(world, a, "after the pause")
         }
@@ -194,12 +194,12 @@ import Testing
             let wrong = try await a.view()
             await a.engine.setBudgets(publish: 2)
             a.foreground.value = true
-            let waiting = await a.engine.forceFullSynchronization()
+            let waiting = await a.engine.exchange(full: true)
             #expect(waiting.waitingForBackground && !waiting.waitingForPause && !waiting.reprojected && !waiting.completed, "\(waiting)")
             #expect(try await a.view() == wrong, "nothing of it shows while the app is in use")
             #expect(try await a.engine.logEntries().contains { $0.detail.contains("in the background") })
             a.foreground.value = false
-            let background = await a.engine.forceFullSynchronization()
+            let background = await a.engine.exchange(full: true)
             #expect(background.reprojected)
             try await Self.expectRepaired(world, a, "in the background")
         }
@@ -217,7 +217,7 @@ import Testing
                 once.value = true
                 try await store.markEpisodePlayed(episodeID: one[0], played: true)
             }
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected)
             #expect(try await a.store.episode(id: one[0])?.userState.playState == .played, "the person's mark is kept")
             #expect(report.shadowsBuilt == 1 && report.rebasedEntities >= 1, "\(report)")
@@ -257,7 +257,7 @@ import Testing
                 _ = try await store.recordPlayback(sessionID: session.id, sample: PlaybackSample(positionMilliseconds: next,
                     durationMilliseconds: 600_000, status: .playing))
             }
-            let playing = await a.engine.forceFullSynchronization()
+            let playing = await a.engine.exchange(full: true)
             await a.engine.setBeforePublish(nil)
             #expect(playing.reprojected && !playing.waitingForPause, "the playing podcast's repair is published while playing: \(playing)")
             #expect(playing.shadowsBuilt == 1 && playing.rebasedEntities >= 1, "\(playing)")
@@ -281,7 +281,7 @@ import Testing
             await a.engine.setBudgets(publish: 2, background: 2)
             a.playing.value = true
             await a.engine.requestFullSynchronization()
-            #expect(await a.engine.forceFullSynchronization().waitingForPause)
+            #expect(await a.engine.exchange(full: true).waitingForPause)
             try await a.relaunch()
             a.playing.value = false
             #expect(await a.engine.fullSynchronizationRequested(), "the request is kept across the relaunch")
@@ -307,7 +307,7 @@ import Testing
             // A later action, still unsent when the repair starts: it is pushed first, and never lost.
             try await a.store.setFavorite(episodeID: one[3], favorite: true)
             await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
-            let crashed = await a.engine.forceFullSynchronization()
+            let crashed = await a.engine.exchange(full: true)
             #expect(crashed.error == "InjectedCrash()", "\(point)")
             if point != "full.published" {
                 var expected = wrong
@@ -319,7 +319,7 @@ import Testing
                 }
             }
             try await a.relaunch()
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected || point == "full.published", "\(point): \(String(describing: report.error))")
             await a.exchange()
             #expect(try await a.store.serverUnsentChanges() == 0, "\(point): the favorite was sent")

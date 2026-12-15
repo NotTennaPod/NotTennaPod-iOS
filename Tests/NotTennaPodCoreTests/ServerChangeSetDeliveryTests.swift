@@ -328,7 +328,7 @@ import Testing
             }
             if mutated { await a.engine.setDeferDeliveryForTesting(true) }
             await a.engine.requestFullSynchronization()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             await a.exchange()
             let found = violations.withLock { $0 }
             #expect(requests.withLock { $0.contains("v1/push") }, "\(requests.withLock { $0 })")

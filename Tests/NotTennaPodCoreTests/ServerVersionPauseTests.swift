@@ -143,11 +143,11 @@ import Testing
             server.refused = ["v1/snapshot"]
             server.info = 0...0
             await engine.requestFullSynchronization()
-            let full = await engine.forceFullSynchronization()
+            let full = await engine.exchange(full: true)
             #expect(full.pause == .versionUnsupported && !full.appNeedsUpdate && full.retryAfter == nil && full.refusedRequests == [.snapshot], "\(full)")
             #expect(await engine.fullSynchronizationRequested(), "the repair stays owed")
             let snapshots = count(transport, "v1/snapshot"), pullsBefore = count(transport, "v1/pull")
-            _ = await engine.forceFullSynchronization()
+            _ = await engine.exchange(full: true)
             #expect(count(transport, "v1/snapshot") == snapshots, "the refused snapshot is not sent again")
             #expect(count(transport, "v1/pull") > pullsBefore, "pulls go on")
         }

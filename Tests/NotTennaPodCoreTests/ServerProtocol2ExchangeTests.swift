@@ -97,7 +97,7 @@ import Testing
         let engine = try await Unit.engine(fixture, transport)
         head.value = try await fixture.store.serverExchangeState().cursor?.encoded ?? ""
         try await Unit.acknowledgeAll(fixture)
-        _ = await engine.forceFullSynchronization()
+        _ = await engine.exchange(full: true)
         #expect(try await engine.reconnectionForTesting() == nil, "reconnected")
         #expect(try await engine.logEntries().contains { $0.kind == "reconnected" })
         #expect(snapshots.all.count == 2 && snapshots.all.last?["sync_stamp"] == Self.stamp, "the repair asked again, with the fresh stamp")
@@ -610,13 +610,13 @@ import Testing
                 return answer
             }
             let started = a.transport.requests.count
-            let waiting = await a.engine.forceFullSynchronization()
+            let waiting = await a.engine.exchange(full: true)
             #expect(waiting.waitingForPause && !waiting.reprojected, "\(waiting)")
             let pages = a.transport.requests.dropFirst(started).filter { $0.path == "v1/snapshot" }
             #expect(!pages.isEmpty && pages.allSatisfy { $0.body?["page"] == nil }, "\(pages.count) requests")
             a.transport.handler = nil
             a.playing.value = false
-            let published = await a.engine.forceFullSynchronization()
+            let published = await a.engine.exchange(full: true)
             #expect(published.reprojected, "\(published)")
             #expect(a.transport.requests.dropFirst(started).contains { $0.path == "v1/snapshot" && $0.body?["page"] != nil }, "it went on from its next page")
         }

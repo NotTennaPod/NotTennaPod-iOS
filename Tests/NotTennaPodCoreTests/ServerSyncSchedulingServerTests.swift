@@ -81,6 +81,66 @@ import Testing
         await world.stop()
     }
 
+    /// A large repair staged in front publishes when the app leaves. If the process ends inside the switch,
+    /// nothing is applied; after the relaunch a refresh only pushes and pulls, the next visit stages the download
+    /// on disk again and leaving publishes it. Later changes then come through.
+    @MainActor @Test(arguments: [false, true])
+    func leavingPublishesTheDownloadedRepair(interrupted: Bool) async throws {
+        try await Self.inWorld { world in
+            let (a, b, one, two) = try await ServerExchangeFullSyncTests.world(world)
+            try await ServerExchangeFullSyncTests.corrupt(a, one: one, two: two)
+            let wrong = try await a.view()
+            await a.engine.setBudgets(publish: 2)
+            a.foreground.value = true
+            let scheduler = ServerSyncScheduler(engine: a.engine, hints: nil, outbox: nil, network: Permitted(), snapshotsNeedForeground: true)
+            scheduler.start()
+            scheduler.setForeground(true)
+            try #require(try await Self.waitFor { scheduler.history.contains { $0.contains(.launch) } && !scheduler.hasPendingWork })
+            try #require(await scheduler.forceFullSynchronization()?.waitingForBackground == true)
+            #expect(try await a.view() == wrong)
+            let log = ServerFullSyncResumeTests.SnapshotLog()
+            a.transport.handler = log.handler()
+            try await b.store.setFavorite(episodeID: try await Concurrency.same(one[0], from: a, on: b), favorite: true)
+            await b.exchange()
+            if interrupted {
+                await a.engine.setCrashPoint { if $0 == "full.written" { throw CancellationError() } }
+            }
+            a.foreground.value = false
+            scheduler.setForeground(false)
+            try #require(try await Self.waitFor { !scheduler.hasPendingWork })
+            await scheduler.stop()
+            if interrupted {
+                try #require(scheduler.lastReport?.cancelled == true)
+                try await a.relaunch()
+                #expect(try await a.view() == wrong)
+                #expect(await a.engine.fullSynchronizationRequested())
+                await a.engine.setBudgets(publish: 2)
+                // Give the refresh the first chance after relaunch: it has nothing staged, so it doesn't stage.
+                let network = ServerSyncSchedulerTests.Network()
+                network.setWithoutPathChange(false)
+                let next = ServerSyncScheduler(engine: a.engine, hints: nil, outbox: nil, network: network, snapshotsNeedForeground: true)
+                next.start()
+                try #require(try await Self.waitFor { next.networkWait == .offline && next.needsProcessingTime && !next.hasPendingWork })
+                network.setWithoutPathChange(true)
+                _ = await next.runInBackground(.refresh)
+                #expect(next.lastReport?.reprojected != true)
+                #expect(await a.engine.fullSynchronizationRequested())
+                // The next visit stages the download on disk and keeps it; leaving publishes it.
+                a.foreground.value = true
+                next.setForeground(true)
+                try #require(try await Self.waitFor { next.lastReport?.waitingForBackground == true && !next.hasPendingWork })
+                a.foreground.value = false
+                next.setForeground(false)
+                try #require(try await Self.waitFor { next.lastReport?.reprojected == true && !next.hasPendingWork })
+                await next.stop()
+            }
+            #expect(log.requests.isEmpty)
+            #expect(!(await a.engine.fullSynchronizationRequested()))
+            #expect(try await a.store.episode(id: one[0])?.userState.isFavorite == true)
+            try await ServerExchangeFullSyncTests.expectRepaired(world, a, "on leaving")
+        }
+    }
+
     /// A pull cut off after spooling leaves the phone behind the repair snapshot. After playback pauses,
     /// the repair has to retry on its own before the phone can show releases beyond that snapshot.
     @MainActor @Test func anInterruptedPullAndAPauseDoNotStrandARepair() async throws {

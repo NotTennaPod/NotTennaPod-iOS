@@ -493,7 +493,7 @@ import Testing
                     "SELECT (SELECT count(*) FROM legacy_parse_episodes), (SELECT count(*) FROM episode_encounter_keys)")
             }
             #expect(try counts() == [["0", "0"]], "after the migration")
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && report.error == nil, "\(String(describing: report.error))")
             #expect(try counts() == [["0", "0"]], "after Force full synchronization")
         }

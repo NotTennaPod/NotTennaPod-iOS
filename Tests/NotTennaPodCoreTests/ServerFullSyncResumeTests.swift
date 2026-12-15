@@ -54,7 +54,7 @@ import Testing
             let log = SnapshotLog()
             log.failAt = 4
             a.transport.handler = log.handler()
-            let interrupted = await a.engine.forceFullSynchronization()
+            let interrupted = await a.engine.exchange(full: true)
             #expect(interrupted.unreachable && !interrupted.reprojected)
             let manifest = try #require(ServerSnapshotSpool.manifest(in: Self.spool(a)))
             #expect(manifest.pages.count == 3 && !manifest.complete)
@@ -67,11 +67,12 @@ import Testing
             try await c.store.setFavorite(episodeID: favorite, favorite: true)
             await c.exchange()
             log.reset()
-            let ordinary = await a.engine.exchange()
+            // The repair is owed, but off screen its partial download must wait. The ordinary pull still runs.
+            let ordinary = await a.engine.exchange(full: true, snapshots: false)
             #expect(ordinary.fullSynchronizationHolds && ordinary.pulledCommits >= 1, "\(ordinary)")
             #expect(try await a.store.serverExchangeState().cursor?.seq == head.seq, "nothing applied past the repair's head")
             #expect(try await a.store.episode(id: one[4])?.userState.isFavorite != true)
-            #expect(log.requests.isEmpty, "an ordinary exchange never downloads")
+            #expect(log.requests.isEmpty, "the partial download waits for the foreground")
             // A second change meanwhile: later pulls wait for the publication (what is archived applies first); nothing
             // is lost, both arrive once the repair is published.
             try await c.store.setFavorite(episodeID: try await Concurrency.same(one[0], from: a, on: c), favorite: true)
@@ -82,7 +83,7 @@ import Testing
 
             try await a.relaunch()
             log.reset()
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && report.error == nil, "\(String(describing: report.error))")
             #expect(!log.requests.isEmpty && log.requests.allSatisfy { $0?["page"] != nil }, "continued with page tokens: no new first page")
             let tokens = Set(firstRun.compactMap { $0?["page"]?.stringValue })
@@ -108,17 +109,17 @@ import Testing
             let playing = a.playing
             log.afterLastPage = { playing.value = true }
             a.transport.handler = log.handler()
-            let waiting = await a.engine.forceFullSynchronization()
+            let waiting = await a.engine.exchange(full: true)
             #expect(waiting.waitingForPause && !waiting.reprojected)
             #expect(ServerSnapshotSpool.manifest(in: Self.spool(a))?.complete == true, "the download is kept")
             log.reset()
             _ = await a.engine.exchange()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             #expect(log.requests.isEmpty, "nothing downloaded again while playing")
             try await a.relaunch()
             await a.engine.setSnapshotTesting(stagingWhilePlaying: 0)
             a.playing.value = false
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && report.error == nil, "\(String(describing: report.error))")
             #expect(log.requests.isEmpty, "published from the kept download: no snapshot request")
             try await Full.expectRepaired(world, a, "kept")
@@ -134,15 +135,15 @@ import Testing
             await a.engine.setSnapshotTesting(disk: ServerBulkDiskPolicy(available: { _ in free.value }))
             let log = SnapshotLog()
             a.transport.handler = log.handler()
-            let refused = await a.engine.forceFullSynchronization()
+            let refused = await a.engine.exchange(full: true)
             #expect(refused.insufficientSpace && refused.retryAfter == nil && !refused.reprojected)
             #expect(log.requests.isEmpty, "nothing asked of the server")
             #expect(try await a.engine.fullSynchronizationRequested(), "still requested")
             // Space grew, but not by the shortfall: still waiting, still nothing asked.
             free.value += 50 << 20
-            #expect(await a.engine.forceFullSynchronization().insufficientSpace && log.requests.isEmpty)
+            #expect(await a.engine.exchange(full: true).insufficientSpace && log.requests.isEmpty)
             free.value = 1 << 40
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && !report.insufficientSpace)
         }
     }
@@ -158,13 +159,13 @@ import Testing
             a.transport.bulkWait = .mobileDataOff
             try await c.store.setFavorite(episodeID: try await Concurrency.same(one[3], from: a, on: c), favorite: true)
             await c.exchange()
-            let waiting = await a.engine.forceFullSynchronization()
+            let waiting = await a.engine.exchange(full: true)
             #expect(waiting.fullSynchronizationWaitsForNetwork == .mobileDataOff && !waiting.reprojected && waiting.error == nil)
             #expect(log.requests.isEmpty, "no snapshot asked")
             #expect(try await a.store.episode(id: one[3])?.userState.isFavorite == true, "ordinary sync went on")
             #expect(try await a.engine.fullSynchronizationRequested())
             a.transport.bulkWait = nil
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && report.fullSynchronizationWaitsForNetwork == nil && !report.fullSynchronizationHolds)
         }
     }
@@ -185,7 +186,7 @@ import Testing
             await c.exchange()
 
             monitor.update(DownloadNetworkState(connected: true, metered: false, cellular: false, transport: .wifi, constrained: true))
-            let waiting = await a.engine.forceFullSynchronization()
+            let waiting = await a.engine.exchange(full: true)
             #expect(waiting.fullSynchronizationWaitsForNetwork == .mobileDataOff && !waiting.networkNotPermitted, "the wait is shown")
             #expect(!waiting.reprojected && waiting.error == nil)
             #expect(!a.transport.requests.contains { $0.path == "v1/snapshot" }, "no snapshot asked")
@@ -193,7 +194,7 @@ import Testing
             #expect(try await a.engine.fullSynchronizationRequested())
 
             monitor.update(DownloadNetworkState(connected: true, metered: false, cellular: false, transport: .wifi))
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && report.fullSynchronizationWaitsForNetwork == nil && !report.fullSynchronizationHolds)
         }
     }
@@ -212,15 +213,15 @@ import Testing
             await a.engine.setSnapshotTesting(disk: policy)
             let reached = Reached()
             await a.engine.setCrashPoint { if $0 == "full.spooled" { reached.add() } }
-            let stopped = await a.engine.forceFullSynchronization()
+            let stopped = await a.engine.exchange(full: true)
             #expect(stopped.insufficientSpace && !stopped.reprojected && stopped.retryAfter == nil && stopped.error == nil, "\(stopped)")
             #expect(reached.count == 1)
             #expect(try await a.view() == wrong, "nothing of the live library changed")
             #expect(ServerSnapshotSpool.manifest(in: Self.spool(a))?.complete == true, "the verified download stays")
-            let again = await a.engine.forceFullSynchronization()
+            let again = await a.engine.exchange(full: true)
             #expect(again.insufficientSpace && reached.count == 1, "not staged again before space grew")
             free.value = 1 << 40
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.reprojected && reached.count == 2)
             try await Full.expectRepaired(world, a, "after-space")
         }
@@ -244,12 +245,12 @@ import Testing
             // The attempt that finds too little space, and later ones while it waits, both bring other devices' changes.
             try await c.store.setFavorite(episodeID: try await Concurrency.same(one[2], from: a, on: c), favorite: true)
             await c.exchange()
-            let first = await a.engine.forceFullSynchronization()
+            let first = await a.engine.exchange(full: true)
             #expect(first.insufficientSpace && !first.completed && first.pulledCommits >= 1, "\(first)")
             #expect(try await a.store.episode(id: one[2])?.userState.isFavorite == true, "the other device's change arrived")
             try await c.store.setFavorite(episodeID: try await Concurrency.same(one[3], from: a, on: c), favorite: true)
             await c.exchange()
-            let again = await a.engine.forceFullSynchronization()
+            let again = await a.engine.exchange(full: true)
             #expect(again.insufficientSpace && !again.completed && again.pulledCommits >= 1, "\(again)")
             #expect(try await a.store.episode(id: one[3])?.userState.isFavorite == true, "and the next one")
             #expect(log.requests.isEmpty)
@@ -263,11 +264,11 @@ import Testing
         try await ExchangeWorld.run { world in
             let (a, c, one, _) = try await Full.world(world)
             await a.engine.setSnapshotTesting(stagingWhilePlaying: 0, disk: ServerBulkDiskPolicy(available: { _ in 1 << 30 }))
-            #expect(await a.engine.forceFullSynchronization().insufficientSpace)
+            #expect(await a.engine.exchange(full: true).insufficientSpace)
             a.playing.value = true
             try await c.store.setFavorite(episodeID: try await Concurrency.same(one[2], from: a, on: c), favorite: true)
             await c.exchange()
-            let report = await a.engine.forceFullSynchronization()
+            let report = await a.engine.exchange(full: true)
             #expect(report.insufficientSpace && report.pulledCommits >= 1, "\(report)")
             #expect(try await a.store.episode(id: one[2])?.userState.isFavorite == true, "the other device's change arrived")
             a.playing.value = false
@@ -292,15 +293,16 @@ import Testing
         }
     }
 
-    /// A background app refresh's exchange starts no snapshot download (the scheduler never runs the repair there).
+    /// A refresh asked to repair with nothing downloaded yet must leave the request for later.
     @Test func aRefreshTasksExchangeNeverDownloads() async throws {
         try await ExchangeWorld.run { world in
             let (a, _, _, _) = try await Full.world(world)
             await a.engine.requestFullSynchronization()
             let log = SnapshotLog()
             a.transport.handler = log.handler()
-            let report = await a.engine.exchange(snapshots: false)
+            let report = await a.engine.exchange(full: true, snapshots: false)
             #expect(report.error == nil && log.requests.isEmpty)
+            #expect(await a.engine.fullSynchronizationRequested())
         }
     }
 
@@ -313,7 +315,7 @@ import Testing
             let log = SnapshotLog()
             log.failAt = 3
             a.transport.handler = log.handler()
-            _ = await a.engine.forceFullSynchronization()
+            _ = await a.engine.exchange(full: true)
             #expect(ServerSnapshotSpool.manifest(in: Self.spool(a))?.targetHead != nil)
             // The request is withdrawn (a repair published elsewhere): the download no longer applies.
             try await a.store.clearServerFullSynchronizationRequestForTesting()

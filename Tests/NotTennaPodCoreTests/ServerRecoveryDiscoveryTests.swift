@@ -96,7 +96,7 @@ import Testing
             await b.exchange(); await b.exchange()
             try await b.relaunch()
             await b.exchange()
-            #expect(await b.engine.forceFullSynchronization().reprojected)
+            #expect(await b.engine.exchange(full: true).reprojected)
             #expect(try Self.ledger(b).filter { $0[0] == wire } == [[wire, "done", "1"]])
             let left = try await b.store.serverReleaseNotifications(), candidates = try await b.store.serverReleaseCandidates()
             #expect(left.isEmpty && candidates == [])
