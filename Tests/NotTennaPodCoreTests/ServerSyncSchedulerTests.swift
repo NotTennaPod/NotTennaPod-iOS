@@ -765,10 +765,16 @@ import Testing
         network.mobileDataOff = true
         let scheduler = scheduler()
         var waits: [ServerNetworkWait?] = []
-        scheduler.callbacks.networkWaitChanged = { waits.append($0) }
+        // Learning the network and deferring the launch exchange can be separate events.
+        // Only an actual deferral starts the warning, and it carries the displayed reason.
+        var deferred: ServerNetworkWait?
+        scheduler.callbacks.networkWaitChanged = { wait, blocked in
+            if blocked { deferred = wait }
+            if waits.last != .some(wait) { waits.append(wait) }
+        }
         scheduler.start()
         scheduler.localChange()
-        try await waitUntil { waits == [.mobileDataOff] }
+        try await waitUntil { deferred == .mobileDataOff }
         try await settled(scheduler)
         #expect(scheduler.history.isEmpty && scheduler.networkWait == .mobileDataOff)
         network.mobileDataOff = false
@@ -784,7 +790,10 @@ import Testing
         let scheduler = scheduler()
         var waits: [ServerNetworkWait?] = []
         var reports: [ServerExchangeReport] = []
-        scheduler.callbacks.networkWaitChanged = { waits.append($0) }
+        scheduler.callbacks.networkWaitChanged = { wait, blocked in
+            #expect(!blocked, "an idle phone never starts the outage warning")
+            waits.append(wait)
+        }
         scheduler.callbacks.reported = { reports.append($0) }
         scheduler.start()
         try await waitUntil { scheduler.history.count == 1 && reports.contains { $0.completed } }
@@ -806,7 +815,7 @@ import Testing
     @Test func theNetworkGoingDuringAnExchangeIsToldAndTheExchangeRunsAgain() async throws {
         let scheduler = scheduler()
         var waits: [ServerNetworkWait?] = []
-        scheduler.callbacks.networkWaitChanged = { waits.append($0) }
+        scheduler.callbacks.networkWaitChanged = { wait, _ in waits.append(wait) }
         scheduler.start()
         try await waitUntil { scheduler.history.count == 1 }
         try await settled(scheduler)

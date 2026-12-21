@@ -78,6 +78,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     private(set) var librarySwitch: LibrarySwitcher?
     /// The NotTennaPod server accounts (PROTOCOL §15.4): created at the first graph start, kept across graphs.
     var serverAccounts: ServerAccounts?
+    var serverSyncNotice: ServerSyncFailureNotice?
+    var pendingSyncSettings = false
     /// The open server library's exchange (PROTOCOL §6.8): made at graph start, closed at graph stop.
     var serverSync: ServerSyncScheduler?
     /// The open server library's publication eligibility: moved on at every foreground transition.
@@ -951,7 +953,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         transcriptLoader = nil; chapterAccess = nil; automaticDownloads = nil; episodeNotifications = nil
         synchronizationDelivery = nil; synchronizationAccounts = nil; feedAuthentication = nil; synchronization = nil
         manualRefresh = nil; periodicRefresh = nil; refreshDelivery = nil
-        if !keepingPendingRoutes { pendingNotification = nil; pendingDownloadLog = false }
+        if !keepingPendingRoutes { pendingNotification = nil; pendingDownloadLog = false; pendingSyncSettings = false }
         accountPolicy = nil
     }
 
@@ -1201,6 +1203,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
     }
     func consumeNotification(in controller: LibraryViewController) {
+        if pendingSyncSettings {
+            pendingSyncSettings = false
+            controller.openSettingsPage(.synchronization)
+        }
         if pendingDownloadLog {
             pendingDownloadLog = false
             controller.openDownloadLogFromNotification()
@@ -1217,6 +1223,12 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse) async {
         Logger(subsystem: "org.nottennapod.app", category: "Notifications").notice("Notification response received")
         if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+           NativeSynchronizationNotifications.opensApplication(identifier: response.notification.request.identifier,
+                                                               category: response.notification.request.content.categoryIdentifier) {
+            await routeSyncSettings()
+            return
+        }
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
            DownloadErrorDelivery.opensDownloadLog(identifier: response.notification.request.identifier,
                                                   category: response.notification.request.content.categoryIdentifier) {
             await routeDownloadLog()
@@ -1231,7 +1243,10 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
         willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         if NativeSynchronizationNotifications.opensApplication(identifier: notification.request.identifier,
-            category: notification.request.content.categoryIdentifier) { return [.list, .banner, .sound] }
+            category: notification.request.content.categoryIdentifier) {
+            if notification.request.trigger != nil, await Self.showSynchronizationMessage(notification.request.content.body) { return [] }
+            return [.list, .banner, .sound]
+        }
         if DownloadErrorDelivery.opensDownloadLog(identifier: notification.request.identifier,
             category: notification.request.content.categoryIdentifier) { return [.list, .banner, .sound] }
         guard notification.request.content.categoryIdentifier == NativeEpisodeNotifications.category else { return [] }

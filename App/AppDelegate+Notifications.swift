@@ -59,6 +59,15 @@ extension AppDelegate {
     /// or on the next one to become active (cold launch).
     func routeDownloadLog(in preferredController: LibraryViewController? = nil) {
         pendingDownloadLog = true
+        showPendingNotification(in: preferredController)
+    }
+
+    func routeSyncSettings(in preferredController: LibraryViewController? = nil) {
+        pendingSyncSettings = true
+        showPendingNotification(in: preferredController)
+    }
+
+    private func showPendingNotification(in preferredController: LibraryViewController?) {
         // Only a started library's screen takes it; until then it waits.
         guard libraryStartup.isStarted else { return }
         if let preferredController { consumeNotification(in: preferredController); return }

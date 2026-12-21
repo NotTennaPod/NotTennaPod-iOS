@@ -211,7 +211,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
         /// Why no exchange can run now, or nil once one may (PROTOCOL §15.5): told when it changes, from the network's
         /// changes as well as from an exchange that could not start. Apart from `reported`, so it never stands for an
         /// exchange's result (a pause, a successful synchronization, the unsent changes).
-        public var networkWaitChanged: @MainActor (ServerNetworkWait?) -> Void = { _ in }
+        public var networkWaitChanged: @MainActor (ServerNetworkWait?, _ deferred: Bool) -> Void = { _, _ in }
         /// Work started (an exchange, or a push waiting for the debounce): in the background it asks for granted time
         /// (`BackgroundWorkGrant.workStarted`), so a push started there, a pause on the lock screen's, is not cut off.
         public var workStarted: @MainActor () -> Void = {}
@@ -699,7 +699,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
                 waitingForNetwork = true
                 networkAllowed = false
                 stopHints()
-                setNetworkWait(wait)
+                setNetworkWait(wait, deferred: true)
                 return
             }
             waitingForNetwork = false
@@ -734,7 +734,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
             let network = network
             Task { [weak self] in
                 guard let wait = await network.waitReason(), let self, self.started else { return }
-                self.setNetworkWait(wait)
+                self.setNetworkWait(wait, deferred: true)
             }
         }
         // A Force full synchronization that was published is done (the engine cleared its request with it); one
@@ -852,7 +852,7 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
         guard started else { return }
         let wait = await network.waitReason()
         guard started else { return }
-        setNetworkWait(wait)
+        setNetworkWait(wait, deferred: wait != nil && isExchanging)
         if wait == nil {
             networkAllowed = true
             startHints()
@@ -868,11 +868,11 @@ public struct ServerSyncContinuousClock: ServerSyncSchedulerClock {
         }
     }
 
-    private func setNetworkWait(_ wait: ServerNetworkWait?) {
+    private func setNetworkWait(_ wait: ServerNetworkWait?, deferred: Bool = false) {
         // A stopped scheduler (its library closed) tells nothing any more.
-        guard started, wait != networkWait else { return }
+        guard started, wait != networkWait || deferred else { return }
         networkWait = wait
-        callbacks.networkWaitChanged(wait)
+        callbacks.networkWaitChanged(wait, deferred)
     }
 
     // MARK: - Change hints

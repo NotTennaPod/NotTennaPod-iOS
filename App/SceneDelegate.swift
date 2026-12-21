@@ -35,6 +35,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         // A start that waits for protected data is tried again as the scene comes to the foreground.
         app.libraryStartup.retry()
         if let response = connectionOptions.notificationResponse,
+           NativeSynchronizationNotifications.opensApplication(identifier: response.notification.request.identifier,
+                                                               category: response.notification.request.content.categoryIdentifier) {
+            app.routeSyncSettings(in: window.rootViewController as? LibraryViewController)
+        }
+        if let response = connectionOptions.notificationResponse,
            DownloadErrorDelivery.opensDownloadLog(identifier: response.notification.request.identifier,
                                                   category: response.notification.request.content.categoryIdentifier) {
             app.routeDownloadLog(in: window.rootViewController as? LibraryViewController)
@@ -204,6 +209,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     ///; the scheduler learns of the activation at `sceneDidBecomeActive`. A start that waits for protected
     /// data is tried again.
     func sceneWillEnterForeground(_ scene: UIScene) {
+        (window?.rootViewController as? LibraryViewController)?.synchronizationSettings?.resumeChecks()
         (UIApplication.shared.delegate as? AppDelegate)?.libraryStartup.retry()
         (UIApplication.shared.delegate as? AppDelegate)?.serverPublicationEligibility?.changed()
         (UIApplication.shared.delegate as? AppDelegate)?.streamingRelayScenesChanged(enteringForeground: true)
@@ -240,6 +246,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         app.periodicRefresh?.setForeground(true)
         // A server library exchanges at every activation and listens for the server's change hints.
         app.serverSync?.setForeground(true)
+        app.serverSyncNotice?.refresh()
         // A library switch waiting for the activation rule (an interruption that ended without resuming sends no
         // player event).
         app.librarySwitch?.attemptSoon()

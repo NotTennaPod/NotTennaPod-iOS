@@ -906,6 +906,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
             // The server rows come and go with the page (PROTOCOL §15.5): open and kept settings searches find what it shows now.
             refreshSettingsSearchIndexes()
             guard synchronizationVisible || serverSyncScreenVisible else { return }
+            if synchronizationVisible, let synchronizationSettings, updateSynchronizationSettings(synchronizationSettings) { return }
             render()
         }
         // The account may have been read before this screen listened.
@@ -1607,6 +1608,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
 
     func render() {
         guard isViewLoaded, content.bounds.width > 0 else { return }
+        synchronizationSettings?.setVisible(synchronizationVisible)
         renderCount &+= 1
         // Before any pager is attached: notes behind the expanded player must not count as shown (Back from Settings).
         syncEpisodeContentCover()

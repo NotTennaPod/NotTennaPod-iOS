@@ -178,7 +178,7 @@ import Testing
             let (old, _) = try await Self.replacedStartedOverAndUndone(world, feeds)
             world.relaunchAccounts()
             var told: [ServerSynchronizationPage.Condition?] = []
-            world.accounts.onPersonNeeded = { told.append($0) }
+            world.accounts.observeStops { told.append($0) }
             #expect(try await world.exchange().pause == .lineageUnknown)
             try await world.waitFor("the earlier library back") { world.open == .server(old) }
             #expect(!told.contains { $0 != nil }, "\(told)")

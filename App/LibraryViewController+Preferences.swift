@@ -217,6 +217,23 @@ extension LibraryViewController {
     }
 
     private func renderSynchronizationSettings(_ presentation: SynchronizationSettingsPresentation) {
+        let settings = synchronizationSettingsView(presentation)
+        content.addSubview(settings); content.contentSize = settings.bounds.size
+        presentServerQuestionIfNeeded(presentation)
+    }
+
+    /// The open Synchronization page takes a change in place while its rows and subtitle stay the same.
+    func updateSynchronizationSettings(_ presentation: SynchronizationSettingsPresentation) -> Bool {
+        let subtitle = toolbar.subviews.first { $0.accessibilityIdentifier == "synchronizationStatus" } as? UILabel
+        guard subtitle?.text == presentation.subtitle,
+              let shown = content.subviews.lazy.compactMap({ $0 as? SynchronizationSettingsView }).first,
+              shown.update(from: synchronizationSettingsView(presentation)) else { return false }
+        content.contentSize = shown.bounds.size
+        presentServerQuestionIfNeeded(presentation)
+        return true
+    }
+
+    private func synchronizationSettingsView(_ presentation: SynchronizationSettingsPresentation) -> SynchronizationSettingsView {
         let serverPage = presentation.serverPage
         let settings = SynchronizationSettingsView(state: presentation.saved, server: serverPage, width: content.bounds.width)
         let state = presentation.saved
@@ -267,8 +284,7 @@ extension LibraryViewController {
                 }
             }
         }
-        content.addSubview(settings); content.contentSize = settings.bounds.size
-        presentServerQuestionIfNeeded(presentation)
+        return settings
     }
 
     private func showSynchronizationProviders(_ presentation: SynchronizationSettingsPresentation) {

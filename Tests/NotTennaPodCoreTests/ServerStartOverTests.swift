@@ -20,7 +20,7 @@ import Testing
         world.stopSync = { stopped += 1 }
         // "Synchronization failed", as the app posts it for a stop only the person can end.
         var told: [ServerSynchronizationPage.Condition?] = []
-        world.accounts.onPersonNeeded = { told.append($0) }
+        world.accounts.observeStops { told.append($0) }
         let account = try await world.admin.account("alice", password: "alice-password-1")
         let old = try await world.attachEmpty(username: "alice", password: "alice-password-1")
         let oldInstall = try #require(try StoreServerLibraryProvisioning().installID(of: world.location(old)))

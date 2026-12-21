@@ -8,6 +8,12 @@ public struct ServerLibraryStatus: Codable, Equatable, Sendable {
     /// Milliseconds since 1970.
     public var lastSynchronizedAt: Int64
     public var successful: Bool
+    /// Older files only kept the last attempt. A failed attempt never moves this time forward.
+    var fullSyncMilliseconds: Int64?
+    public var lastFullySynced: Date? {
+        let milliseconds = fullSyncMilliseconds ?? (successful ? lastSynchronizedAt : 0)
+        return milliseconds > 0 ? Date(timeIntervalSince1970: Double(milliseconds) / 1_000) : nil
+    }
 
     public init(lastSynchronizedAt: Int64, successful: Bool) {
         self.lastSynchronizedAt = lastSynchronizedAt; self.successful = successful
@@ -17,6 +23,7 @@ public struct ServerLibraryStatus: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case successful
+        case fullSyncMilliseconds = "last_fully_synced_at"
         case lastSynchronizedAt = "last_synchronized_at"
     }
 }
@@ -33,9 +40,13 @@ public struct ServerLibraryStatusFile: Sendable {
         return try? JSONDecoder().decode(ServerLibraryStatus.self, from: data)
     }
 
-    public func record(at date: Date, successful: Bool) throws {
-        let status = ServerLibraryStatus(lastSynchronizedAt: Int64((date.timeIntervalSince1970 * 1_000).rounded(.down)),
+    public func record(at date: Date, successful: Bool, fullySynced: Bool = true) throws {
+        var status = ServerLibraryStatus(lastSynchronizedAt: Int64((date.timeIntervalSince1970 * 1_000).rounded(.down)),
                                          successful: successful)
+        if !successful || !fullySynced {
+            let previous = read()
+            status.fullSyncMilliseconds = previous?.fullSyncMilliseconds ?? (previous?.successful == true ? previous?.lastSynchronizedAt : 0)
+        }
         try DurableFile.replace(url, with: JSONEncoder().encode(status))
     }
 }

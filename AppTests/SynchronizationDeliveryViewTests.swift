@@ -34,6 +34,16 @@ struct SynchronizationDeliveryViewTests {
         func removePendingNotificationRequests(withIdentifiers identifiers: [String]) { identifiers.forEach { shown[$0] = nil } }
         func removeDeliveredNotifications(withIdentifiers identifiers: [String]) { identifiers.forEach { shown[$0] = nil } }
     }
+    @Test func anOutageSchedulesOneWarningOnTheExistingChannelAndRecoveryRemovesIt() async throws {
+        let center = RecordingCenter(), publisher = NativeSynchronizationNotifications(center: center)
+        try await publisher.scheduleError(title: "Synchronization failed", body: "No connection", at: Date().addingTimeInterval(3600))
+        let request = try #require(center.shown[NativeSynchronizationNotifications.errorIdentifier])
+        let trigger = try #require(request.trigger as? UNTimeIntervalNotificationTrigger)
+        #expect(!trigger.repeats && trigger.timeInterval > 3500)
+        await publisher.clearErrors()
+        #expect(center.shown.isEmpty)
+    }
+
     /// Replaces the earlier test that used the real notification center: it needed notification permission,
     /// which a default Simulator does not have and tests may not grant. What is ours is checked here: one
     /// error notification (a newer error replaces it), permission is read from the center, and clearing

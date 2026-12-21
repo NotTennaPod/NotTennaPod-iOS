@@ -80,7 +80,7 @@ struct KeepLogoutViewTests {
             case .readyCast: return ["preference_synchronization_description", "ntp_server_status", "pref_synchronization_logout"] + previous
             case .previousOnly: return ordinary + previous
             case .serverWithPrevious:
-                return ["preference_synchronization_description", "ntp_server_setlogin_information", "pref_synchronization_sync",
+                return ["preference_synchronization_description", "ntp_server_status", "ntp_server_setlogin_information", "pref_synchronization_sync",
                         "pref_synchronization_force_full_sync", "ntp_server_log", "pref_synchronization_logout"] + previous
             }
         }

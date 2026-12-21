@@ -67,8 +67,11 @@ import Testing
         private var accountDependencies: ServerAccounts.Dependencies!
 
         /// The app launched again: a new account service over the same files, nothing read yet.
-        func relaunchAccounts() {
-            accounts = ServerAccounts(accountDependencies)
+        func relaunchAccounts(clock: @escaping @Sendable () -> Date = Date.init, transport: (any SynchronizationHTTPTransport)? = nil) {
+            var dependencies = accountDependencies!
+            dependencies.clock = clock
+            if let transport { dependencies.makeClient = { ServerClient(address: $0, transport: transport) } }
+            accounts = ServerAccounts(dependencies)
             accounts.onFailure = { Issue.record("the attachment failed: \($0)") }
         }
 
@@ -218,7 +221,7 @@ import Testing
             await world.accounts.refresh()
             var page = world.accounts.page(otherProvider: false)
             #expect(page.mode == .server && page.condition == nil)
-            #expect(page.rows == [.provider, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
+            #expect(page.rows == [.provider, .status, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
             if case .report(let status)? = page.subtitle { #expect(status.successful) } else { Issue.record("no report subtitle") }
             // The library is a server library with its installation; its token and nonce are in the Keychain.
             let install = try #require(try StoreServerLibraryProvisioning().installID(of: world.location(id)))
@@ -536,9 +539,9 @@ import Testing
             // What only the person can end is told once when an exchange finds it, and once more when it ended.
             final class Told { var conditions: [ServerSynchronizationPage.Condition?] = [] }
             let told = Told()
-            world.accounts.onPersonNeeded = { told.conditions.append($0) }
+            world.accounts.observeStops { told.conditions.append($0) }
             let completed = await engine.exchange()
-            #expect(completed.completed)
+            #expect(completed.fullySynced)
             world.accounts.exchangeReported(completed)
             var page = world.accounts.page(otherProvider: false)
             guard case .report(let status)? = page.subtitle else { Issue.record("no report: \(String(describing: page.subtitle))"); return }
@@ -633,7 +636,7 @@ import Testing
             let secrets = world.secrets
             final class Told { var conditions: [ServerSynchronizationPage.Condition?] = [] }
             let told = Told()
-            world.accounts.onPersonNeeded = { told.conditions.append($0) }
+            world.accounts.observeStops { told.conditions.append($0) }
             /// One exchange of the open library, reported to the page, as the scheduler runs it.
             @MainActor func exchange() async throws -> ServerExchangeReport {
                 let store = try FeedLibraryStore(url: location.database)
@@ -994,6 +997,163 @@ import Testing
                 YearsStatisticsSnapshot(feeds: input.feeds, units: input.units).monthly.map { [Int64($0.year), Int64($0.month), $0.playedMilliseconds] }
             }
             #expect(months(attached) == months(kept))
+        }
+    }
+}
+
+extension ServerAccountsTests {
+    @Test func openingSettingsChecksTheHeadAndDetectsAnOutageAfterSleep() async throws {
+        try await world { world in
+            _ = try await world.admin.account("reader", password: "reader-password")
+            let id = try await world.attachEmpty(username: "reader", password: "reader-password")
+            let location = world.location(id)
+            let install = try #require(try StoreServerLibraryProvisioning().installID(of: location))
+            let secrets = world.secrets
+            let store = try FeedLibraryStore(url: location.database)
+            let engine = try ServerSyncEngine(store: store, location: location, transport: HTTPServerExchangeTransport(base: world.server.base, token: {
+                try secrets.installation(library: id, install: install)?.usableToken
+            }), vault: world.feedVault)
+            let report = await engine.exchange()
+            #expect(report.fullySynced)
+            let file = ServerLibraryStatusFile(location: location)
+            let old = Date(timeIntervalSince1970: 1_700_000_000)
+            try file.record(at: old, successful: true)
+            let time = Mutex(Date())
+            world.relaunchAccounts(clock: { time.withLock { $0 } })
+            @MainActor func page() -> ServerSynchronizationPage { world.accounts.page(otherProvider: false) }
+            world.accounts.pageOpened()
+            #expect(page().headline(at: Date()) == .checking)
+            await world.accounts.refresh()
+            world.accounts.exchangeReported(await engine.storedState())
+            #expect(page().headline(at: Date()) == .checking)
+            await world.accounts.checkAccount(force: true, visible: true)
+            #expect(page().headline(at: Date()) == .synced && page().exchange.serverVersion?.isEmpty == false)
+            let wake = Date().addingTimeInterval(3 * 86400)
+            time.withLock { $0 = wake }
+            var headlines: [ServerSynchronizationPage.Headline] = []
+            let observation = world.accounts.observe { headlines.append(page().headline(at: wake)) }
+            await world.accounts.checkAccount(force: true, visible: true)
+            #expect(!headlines.contains(.behind), "return to the page after sleep")
+            try file.record(at: old, successful: true)
+            var stale = await engine.storedState()
+            stale.head?.seq -= 1
+            world.accounts.exchangeReported(stale)
+            world.accounts.pageOpened()
+            headlines = []
+            await world.accounts.checkAccount(force: true, visible: true)
+            #expect(page().headline(at: Date()) == .checking, "still catching up")
+            world.accounts.exchangeReported(await engine.exchange())
+            #expect(!headlines.contains(.behind) && headlines.last == .synced)
+            withExtendedLifetime(observation) {}
+            time.withLock { $0 = Date() }
+            try file.record(at: old, successful: true)
+            world.server.stop(keepingData: true)
+            world.accounts.pageOpened()
+            await world.accounts.checkAccount(force: true, visible: true)
+            #expect(page().headline(at: Date()) == .behind && page().condition == .unreachable)
+            #expect(page().lastFullySynced == old)
+            try await world.server.launch()
+            world.accounts.exchangeReported(await engine.exchange())
+            #expect(page().headline(at: Date()) == .synced && page().condition == nil)
+
+            // Neither a restore note nor an older server that omits the optional field means failure.
+            struct Older: SynchronizationHTTPTransport {
+                let busy: Bool
+                func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
+                    guard request.url?.lastPathComponent == "installations" else {
+                        return try await URLSessionSynchronizationTransport().send(request)
+                    }
+                    if busy { return .init(status: 503, body: Data(#"{"error":"server_busy","message":"busy"}"#.utf8)) }
+                    return .init(status: 200, body: Data(#"{"installations":[{"current":true}]}"#.utf8))
+                }
+            }
+            var stored = await engine.storedState()
+            stored.unrecoveredChanges = 1
+            for transport in [nil, Older(busy: false), Older(busy: true)] {
+                try file.record(at: old, successful: true)
+                world.relaunchAccounts(transport: transport)
+                await world.accounts.refresh()
+                world.accounts.exchangeReported(stored)
+                await world.accounts.checkAccount(force: true, visible: true)
+                #expect(!page().exchange.unreachable)
+                #expect(page().headline(at: Date()) == (transport?.busy == true ? .behind : .synced))
+            }
+            await engine.close()
+            try await store.close()
+        }
+    }
+
+    @Test func launchingOfflineWaitsForTheStoredLoginAndNeverSaysSignIn() async throws {
+        try await world { world in
+            _ = try await world.admin.account("reader", password: "reader-password")
+            let id = try await world.attachEmpty(username: "reader", password: "reader-password")
+            let location = world.location(id)
+            let store = try FeedLibraryStore(url: location.database)
+            let engine = try ServerSyncEngine(store: store, location: location,
+                transport: HTTPServerExchangeTransport(base: world.server.base, token: { nil }), vault: world.feedVault)
+            let last = Date(timeIntervalSince1970: 1_700_000_000)
+            try ServerLibraryStatusFile(location: location).record(at: last, successful: true)
+            let stored = await engine.storedState()
+            // The network's answer before the login is read, and while the read is in flight.
+            for reading in [false, true] {
+                world.relaunchAccounts()
+                var told: [ServerAccounts.Health] = []
+                world.accounts.onSyncHealth = { told.append($0) }
+                let refresh = reading ? Task { await world.accounts.refresh() } : nil
+                if reading { await Task.yield() }
+                world.accounts.exchangeReported(stored)
+                world.accounts.networkWaitChanged(.offline, deferred: true)
+                #expect(told.isEmpty && world.accounts.page(otherProvider: false).condition == .waitingForNetwork(.offline))
+                if let refresh { await refresh.value } else { await world.accounts.refresh() }
+                #expect(told == [.waiting(last, .waitingForNetwork(.offline))])
+                // Opening the page asks again: a wait from before a sleep is no answer.
+                world.accounts.pageOpened()
+                await world.accounts.checkAccount(force: true, visible: true)
+                #expect(world.accounts.page(otherProvider: false).headline(at: Date()) == .checking)
+            }
+            await engine.close()
+            try await store.close()
+        }
+    }
+
+    @Test func changeDuringPullDoesNotStartAnOutage() async throws {
+        struct DuringPull: SynchronizationHTTPTransport {
+            let store: FeedLibraryStore
+            func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
+                let answer = try await URLSessionSynchronizationTransport().send(request)
+                if request.url?.lastPathComponent == "pull" { try await store.setServerAccountPolicy(.enqueueLocation(.front)) }
+                return answer
+            }
+        }
+        try await world { world in
+            _ = try await world.admin.account("reader", password: "reader-password")
+            let id = try await world.attachEmpty(username: "reader", password: "reader-password")
+            let location = world.location(id), secrets = world.secrets
+            let install = try #require(try StoreServerLibraryProvisioning().installID(of: location))
+            let store = try FeedLibraryStore(url: location.database)
+            let transport = HTTPServerExchangeTransport(base: world.server.base, transport: DuringPull(store: store)) {
+                try secrets.installation(library: id, install: install)?.usableToken
+            }
+            let engine = try ServerSyncEngine(store: store, location: location, transport: transport, vault: world.feedVault)
+            var delayed = false
+            world.accounts.onSyncHealth = { if case .waiting = $0 { delayed = true } }
+            let report = await engine.exchange()
+            #expect(report.completed && report.acknowledged > 0 && !report.fullySynced)
+            world.accounts.exchangeReported(report)
+            #expect(!delayed)
+            await engine.close()
+            try await store.close()
+        }
+    }
+}
+
+extension ServerAccounts {
+    /// The immediate stops and their resolution, independent of temporary network waits.
+    func observeStops(_ record: @escaping (ServerSynchronizationPage.Condition?) -> Void) {
+        var stopped = false
+        onSyncHealth = { health in
+            if case .stopped(let reason) = health { record(reason); stopped = true }
+            else if health == .synced && stopped { record(nil); stopped = false }
         }
     }
 }

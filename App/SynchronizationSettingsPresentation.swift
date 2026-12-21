@@ -43,7 +43,31 @@ import NotTennaPodCore
             }
         }
     }
-    deinit { observation?.cancel(); statusObservation?.cancel() }
+    private var statusChecks: Task<Void, Never>?
+
+    func resumeChecks() {
+        guard statusChecks != nil else { return }
+        setVisible(false)
+        server?.pageOpened()
+        setVisible(true)
+    }
+
+    func setVisible(_ visible: Bool) {
+        guard visible, let server, server.syncingLibraryID != nil else {
+            statusChecks?.cancel()
+            statusChecks = nil
+            return
+        }
+        guard statusChecks == nil else { return }
+        statusChecks = Task {
+            while !Task.isCancelled {
+                await server.checkAccount(force: true, visible: true)
+                do { try await Task.sleep(for: .seconds(ServerAccounts.checkInterval)) } catch { return }
+            }
+        }
+    }
+
+    deinit { observation?.cancel(); statusObservation?.cancel(); statusChecks?.cancel() }
 
     private func reload() async {
         do {
@@ -58,6 +82,9 @@ import NotTennaPodCore
 
     var subtitle: String? {
         if let page = serverPage, !page.showsOrdinaryRows || page.condition != nil {
+            if page.mode == .server {
+                return page.exchange.serverVersion.map { String(format: Appearance.text("ntp_server_version"), $0) }
+            }
             return page.subtitle.map(ServerSynchronizationText.subtitle)
         }
         guard saved.account != nil else { return nil }
@@ -101,12 +128,35 @@ import NotTennaPodCore
     }
     var onAction: ((Action) -> Void)?
     private struct Row {
+        let action: Action
         let control: UIControl
         let title: UILabel
         let summary: UILabel
-        let icon: UIImageView?
+        var icon: UIImageView?
+        /// Rows that differ only in their words and icon are the same row.
+        func isSame(as other: Row) -> Bool {
+            action == other.action && control.accessibilityIdentifier == other.control.accessibilityIdentifier
+                && control.accessibilityTraits == other.control.accessibilityTraits
+        }
     }
     private var rows: [Row] = []
+
+    /// Takes the words and icons of `page` when it has the same rows, so a status change never cancels a touch or moves
+    /// VoiceOver; false when the rows differ.
+    func update(from page: SynchronizationSettingsView) -> Bool {
+        guard rows.count == page.rows.count, zip(rows, page.rows).allSatisfy({ $0.isSame(as: $1) }) else { return false }
+        onAction = page.onAction
+        for (index, new) in page.rows.enumerated() {
+            let control = rows[index].control
+            rows[index].title.text = new.title.text; rows[index].summary.text = new.summary.text
+            control.accessibilityLabel = new.control.accessibilityLabel; control.accessibilityValue = new.control.accessibilityValue
+            rows[index].icon?.removeFromSuperview()
+            rows[index].icon = new.icon
+            if let icon = new.icon { control.addSubview(icon) }
+        }
+        frame.size.height = arrange(width: bounds.width)
+        return true
+    }
 
     init(state: SynchronizationState, server: ServerSynchronizationPage? = nil, width: CGFloat) {
         super.init(frame: CGRect(x: 0, y: 0, width: width, height: 0))
@@ -208,15 +258,44 @@ import NotTennaPodCore
     }
 
     private func addStatusRow(_ page: ServerSynchronizationPage, at index: Int?) {
-        guard let condition = page.condition else { return }
-        let text = ServerSynchronizationText.status(condition, hold: page.playbackHold)
+        let condition = page.condition
+        let text: (title: String, summary: String)
+        var image: UIImage?
+        if page.mode == .server {
+            let headline = page.headline(at: Date())
+            let key: String
+            switch headline {
+            case .synced:
+                key = "ntp_server_synced"
+                image = UIImage(named: "ic_check")?.withTintColor(.systemGreen, renderingMode: .alwaysOriginal)
+            case .behind:
+                key = "ntp_server_not_synced"
+                image = UIImage(named: "ic_close")?.withTintColor(.systemRed, renderingMode: .alwaysOriginal)
+            case .checking: key = "ntp_server_checking"
+            }
+            let when = page.lastFullySynced.map {
+                String(format: Appearance.text("ntp_server_last_synchronized"), $0.formatted(date: .abbreviated, time: .shortened))
+            } ?? Appearance.text("ntp_server_never_synced")
+            var details = [when]
+            if let condition, headline != .checking {
+                let reason = ServerSynchronizationText.status(condition)
+                details.append(reason.title + " — " + reason.summary)
+            } else if page.unsentChanges > 0 {
+                details.append(ServerSynchronizationText.pending + " (\(page.unsentChanges))")
+            } else if headline != .checking && (page.exchange.synchronizing || headline == .behind) {
+                details.append(Appearance.text("ntp_server_syncing"))
+            }
+            text = (Appearance.text(key), details.joined(separator: " · "))
+        } else if let condition {
+            text = ServerSynchronizationText.status(condition, hold: page.playbackHold)
+        } else { return }
         // "Sign in again" opens the password dialog, "See the synchronization log" (a recovery that could not restore
         // everything, or waits for another device) the log; the other statuses only explain.
         let opensLog: Bool = switch condition {
         case .recoveryIncomplete, .recoveryWaiting, .unrecovered: true
         default: false
         }
-        addRow(opensLog ? .log : .serverPassword, id: "ntp_server_status", title: text.title, summary: text.summary,
+        addRow(opensLog ? .log : .serverPassword, id: "ntp_server_status", title: text.title, summary: text.summary, image: image,
                enabled: true, actionable: condition == .needsSignIn || opensLog, at: index)
     }
 
@@ -255,7 +334,7 @@ import NotTennaPodCore
         if let image { control.addSubview(image) }
         if actionable { control.addAction(UIAction { [weak self] _ in self?.onAction?(action) }, for: .touchUpInside) }
         addSubview(control)
-        let row = Row(control: control, title: heading, summary: detail, icon: image)
+        let row = Row(action: action, control: control, title: heading, summary: detail, icon: image)
         if let index, index <= rows.count { rows.insert(row, at: index) } else { rows.append(row) }
     }
     override func layoutSubviews() { super.layoutSubviews(); _ = arrange(width: bounds.width) }
@@ -343,6 +422,24 @@ import NotTennaPodCore
 
 /// The words of server mode on the Synchronization page (PROTOCOL §15.5).
 @MainActor enum ServerSynchronizationText {
+    private static var device: String { Appearance.text(UIDevice.current.userInterfaceIdiom == .pad ? "ntp_server_ipad" : "ntp_server_phone") }
+    static var pending: String { String(format: Appearance.text("ntp_server_sync_pending"), device) }
+
+    static func warning(_ last: Date?, _ reason: ServerSynchronizationPage.Condition?) -> String {
+        let when = last.map { String(format: Appearance.text("ntp_server_outage"), device, $0.formatted(date: .abbreviated, time: .shortened)) }
+            ?? String(format: Appearance.text("ntp_server_outage_first"), device)
+        let key: String = switch reason {
+        case .unreachable: "unreachable"
+        case .noAnswer: "timeout"
+        case .waitingForNetwork(.offline), .fullSynchronizationWaitsForNetwork(.offline), .recoveryWaitsForNetwork(.offline): "offline"
+        case .waitingForNetwork, .fullSynchronizationWaitsForNetwork, .recoveryWaitsForNetwork: "wifi"
+        case .waitingForSpace: "space"
+        case .waitingForBackground: "background"
+        default: "waiting"
+        }
+        return when + " " + String(format: Appearance.text("ntp_server_outage_attempt"), Appearance.text("ntp_server_outage_" + key))
+    }
+
     static func subtitle(_ subtitle: ServerSynchronizationPage.Subtitle) -> String {
         switch subtitle {
         case .preparing: Appearance.text("ntp_server_subtitle_preparing")

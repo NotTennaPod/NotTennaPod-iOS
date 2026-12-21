@@ -151,12 +151,14 @@ public enum ServerAccountQuestion: Equatable, Sendable {
     public var onFailure: (@MainActor (any Error) -> Void)?
     /// The person signed in again: the app's exchange continues.
     public var onSignedInAgain: (@MainActor () -> Void)?
-    /// Sync of the open library stopped for something only the person can do ("Sign in again", an update, "Start over"),
-    /// found by an exchange: called once when it starts, with the status row's condition, and with nil once it ended.
-    /// The app posts the "Synchronization failed" notification for it, as Android does for a sync error.
-    public var onPersonNeeded: (@MainActor (ServerSynchronizationPage.Condition?) -> Void)?
-    /// What `onPersonNeeded` was last told (or a stored pause found at launch, which is not news).
-    private var personNeeded: ServerSynchronizationPage.Condition?
+    public enum Health: Equatable {
+        case synced, waiting(Date?, ServerSynchronizationPage.Condition?), stopped(ServerSynchronizationPage.Condition)
+    }
+    public var onSyncHealth: ((Health) -> Void)?
+    private var health: Health?
+    private var checkLimit: Task<Void, Never>?
+    /// A launch without a network can report a delay before the login and the last synchronization are read.
+    private var delayAwaitsRefresh = false
 
     /// Tokens the logout cut-off could not remove from their Keychain item (PROTOCOL §15.4), recorded on
     /// disk by digest: a later retry, at the latest at the next launch, removes each only while the item still holds
@@ -180,6 +182,8 @@ public enum ServerAccountQuestion: Equatable, Sendable {
     private var pendingSnapshots: [String: ServerAttachSnapshot] = [:]
     private var emptyConfirmed: Set<String> = []
     private var lastCheck: Date?
+    private var appliedHead: ServerHead?
+    private var checkGeneration = 0
     private var observers: [UUID: @MainActor () -> Void] = [:]
 
     public init(_ dependencies: Dependencies) {
@@ -265,19 +269,33 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         if let saved = try? registryFile.read() { registry = saved }
         let root = dependencies.root, provisioning = dependencies.provisioning, secrets = dependencies.secrets
         let entries = registry.libraries
-        summaries = await Task.detached(priority: .utility) {
+        let previous = summaries
+        let loaded = await Task.detached(priority: .utility) {
             var result: [String: ServerLibrarySummary] = [:]
             for entry in entries {
                 let location = LibraryLocation(root: root, reference: .server(entry.id))
                 let install = (try? provisioning.installID(of: location)) ?? (try? secrets.installIDs(of: entry.id))?.first
                 let credential = install.flatMap { try? secrets.installation(library: entry.id, install: $0) }
-                var summary = ServerLibrarySummary(entry: entry, unsentChanges: (try? provisioning.unsentChanges(of: location)) ?? 0,
+                let summary = ServerLibrarySummary(entry: entry, unsentChanges: (try? provisioning.unsentChanges(of: location)) ?? 0,
                     lastSynchronization: ServerLibraryStatusFile(location: location).read(),
                     hasUsableToken: credential?.usableToken != nil)
                 result[entry.id] = summary
             }
             return result
         }.value
+        for var summary in loaded.values {
+            let id = summary.entry.id
+            // A report arrived while the reads were in flight: they add only what it could not know.
+            guard summaries[id] == previous[id] else {
+                if summaries[id]?.hasUsableToken == nil { summaries[id]?.hasUsableToken = summary.hasUsableToken }
+                if summaries[id]?.lastSynchronization == nil { summaries[id]?.lastSynchronization = summary.lastSynchronization }
+                continue
+            }
+            summary.speaksProtocol2 = summaries[id]?.speaksProtocol2 ?? false
+            summaries[id] = summary
+        }
+        summaries = summaries.filter { registry.library($0.key) != nil }
+        if delayAwaitsRefresh { reportDelay() }
         changed()
     }
 
@@ -623,7 +641,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             signOuts.append(Task { try? await client.signOut(token: token) })
         }
         exchange = ServerSynchronizationSignals()
-        endPersonNeeded()
+        endSync()
         await refresh()
         // 5. Until the activation rule holds, the library stays the open one; what is done meanwhile is kept.
         switch choice {
@@ -709,7 +727,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             await dependencies.pauseSync(.lineageUnknown)
             exchange.pause = .lineageUnknown
             await refresh()
-            notePersonNeeded(fromExchange: false)
+            publish(.synced)
             return
         }
         try dependencies.secrets.saveInstallation(.init(transportNonce: nonce, token: answer.token, device: dependencies.device),
@@ -718,7 +736,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         exchange.timedOut = false
         lastCheck = dependencies.clock()
         await refresh()
-        notePersonNeeded(fromExchange: false)
+        publish(.synced)
         onSignedInAgain?()
     }
 
@@ -738,7 +756,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         }
         await dependencies.stopSync()
         exchange = ServerSynchronizationSignals()
-        endPersonNeeded()
+        endSync()
         if case .resume = pending.kind { try await confirmResume(pending, scene: scene) }
         else { try await beginAttachment(pending, scene: scene) }
     }
@@ -788,7 +806,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             }
             await dependencies.stopSync()
             exchange = ServerSynchronizationSignals()
-            endPersonNeeded()
+            endSync()
             // The installation is the other library's now.
             try? dependencies.secrets.removeInstallation(library: id, install: install)
             await refresh()
@@ -801,35 +819,82 @@ public enum ServerAccountQuestion: Equatable, Sendable {
 
     // MARK: - The account check
 
-    /// For the open server library: `PUT /v1/installations/self` when the app version or capabilities differ from what
-    /// the token was registered with (PROTOCOL §15.4), otherwise `GET /v1/installations`. A 401 or 403 pauses sync until the person
-    /// signs in again; no answer shows "Waiting for the server". At most every 30 seconds unless `force`.
-    public func checkAccount(force: Bool = false) async {
-        guard case .server(let id) = dependencies.openLibrary(), let entry = registry.library(id), entry.state == .active,
+    /// The visible page and startup share the same credential and head check. Only startup
+    /// updates the registered device. Neither presents a cursor or starts an exchange.
+    public func checkAccount(force: Bool = false, visible: Bool = false) async {
+        guard let id = syncingLibraryID, let entry = registry.library(id),
               let address = ServerAddress(stored: entry.serverURL) else { return }
         let now = dependencies.clock()
         if !force, let lastCheck, now.timeIntervalSince(lastCheck) < Self.checkInterval { return }
+        if visible, lastCheck.map({ now.timeIntervalSince($0) >= ServerSynchronizationPage.grace }) ?? true {
+            beginChecking()
+        }
         lastCheck = now
+        checkGeneration += 1
+        let generation = checkGeneration
+        await refresh()
+        guard generation == checkGeneration, syncingLibraryID == id, !Task.isCancelled else { return }
+        // The wait may date from before a sleep: the exchange the activation starts, or the limit, ends the check.
+        guard exchange.networkWait == nil else { return }
         let location = LibraryLocation(root: dependencies.root, reference: .server(id))
-        guard let install = try? dependencies.provisioning.installID(of: location),
-              var credential = try? dependencies.secrets.installation(library: id, install: install),
-              let token = credential.usableToken else { await refresh(); return }
-        let client = dependencies.makeClient(address)
+        let client = dependencies.makeClient(address).checkingStatus
+        let install = try? dependencies.provisioning.installID(of: location)
+        let credential = install.flatMap { try? dependencies.secrets.installation(library: id, install: $0) }
+        defer { if generation == checkGeneration { changed() } }
         do {
-            if credential.device != dependencies.device {
+            let info = try await client.info()
+            guard generation == checkGeneration, !Task.isCancelled else { return }
+            guard info.serverID == entry.serverID else { throw ServerClientError.notAServer }
+            exchange.serverVersion = info.version
+            guard let install, let token = credential?.usableToken else { exchange.checking = false; return }
+            if !visible, var updated = credential, updated.device != dependencies.device {
                 try await client.updateInstallation(token: token, device: dependencies.device)
-                credential.device = dependencies.device
-                try dependencies.secrets.saveInstallation(credential, library: id, install: install)
-            } else {
-                _ = try await client.installations(token: token)
+                guard generation == checkGeneration else { return }
+                updated.device = dependencies.device
+                try dependencies.secrets.saveInstallation(updated, library: id, install: install)
             }
+            let rows = try await client.installations(token: token)
+            guard generation == checkGeneration, !Task.isCancelled else { return }
+            guard let row = rows.first(where: { $0["current"]?.boolValue == true }) else { throw ServerClientError.notAServer }
             exchange.unreachable = false
             exchange.timedOut = false
-        } catch let error as ServerClientError {
-            if error.rejectsCredentials { markRejected(id, install: install) }
-            exchange.unreachable = error == .unreachable
-        } catch {}
-        await refresh()
+            let last = summaries[id]?.lastSynchronization
+            let head = row["sync_status"]?["head"]
+            let matches = appliedHead.map { head?["log_id"]?.stringValue == $0.logID
+                && head?["epoch"]?.integerValue == $0.epoch && head?["seq"]?.integerValue == $0.seq } ?? false
+            // An older server has no head to compare. Trust only a clean previous exchange.
+            let legacy = row["sync_status"] == nil && last?.lastFullySynced == last?.date && last?.successful == true
+                && (health == nil || health == .synced) && !exchange.synchronizing
+            guard matches || legacy, exchange.pause == nil, exchange.networkWait == nil,
+                  (try? dependencies.provisioning.unsentChanges(of: location)) == 0 else { return }
+        } catch {
+            guard generation == checkGeneration, !Task.isCancelled else { return }
+            switch error as? ServerClientError {
+            case .unauthorized, .forbidden:
+                if let install { markRejected(id, install: install) }
+                summaries[id]?.hasUsableToken = false
+            case .serverNeedsUpdate: exchange.pause = .serverNeedsUpdate
+            case .appNeedsUpdate: exchange.pause = .appNeedsUpdate
+            default: exchange.unreachable = error as? ServerClientError == .unreachable
+            }
+            reportDelay()
+            return
+        }
+        let file = ServerLibraryStatusFile(location: location)
+        try? file.record(at: dependencies.clock(), successful: true)
+        summaries[id]?.lastSynchronization = file.read()
+        publish(.synced)
+    }
+
+    private func beginChecking() {
+        exchange.checking = true
+        checkLimit?.cancel()
+        checkLimit = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            guard let self, exchange.checking else { return }
+            exchange.checking = false
+            changed()
+        }
     }
 
     /// Later stages (the exchange, recovery, the log) report what the page explains: pauses, recovery, reachability
@@ -850,9 +915,9 @@ public enum ServerAccountQuestion: Equatable, Sendable {
 
     /// Why the open library's exchange cannot run now, or nil once it can (`ServerSyncScheduler.networkWait`). Only the
     /// page's waiting status changes: never a pause, the last synchronization or the unsent changes.
-    public func networkWaitChanged(_ wait: ServerNetworkWait?) {
-        guard exchange.networkWait != wait else { return }
+    public func networkWaitChanged(_ wait: ServerNetworkWait?, deferred: Bool = false) {
         exchange.networkWait = wait
+        if deferred { reportDelay() }
         changed()
     }
 
@@ -863,6 +928,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         let location = LibraryLocation(root: dependencies.root, reference: .server(id))
         // A cancelled exchange, or one whose network sync may not use, tells nothing about the server: only what is
         // unsent may have changed.
+        if !report.cancelled { appliedHead = report.confirmableHead }
         if report.cancelled || report.networkNotPermitted {
             if var summary = summaries[id] { summary.unsentChanges = report.unsentChanges; summaries[id] = summary; changed() }
             return
@@ -870,6 +936,8 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         var signals = exchange
         // A stored state says nothing about reachability; an exchange does.
         if !report.stateOnly {
+            signals.synchronizing = !report.fullySynced
+            if report.fullySynced || report.delayed { signals.checking = false }
             signals.unreachable = report.unreachable
             signals.timedOut = report.timedOut && !report.unreachable
             signals.waitingForBackground = report.waitingForBackground
@@ -913,7 +981,7 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         let successful = report.completed && report.recovery != .running
         if successful || failed {
             let file = ServerLibraryStatusFile(location: location)
-            try? file.record(at: dependencies.clock(), successful: successful)
+            try? file.record(at: dependencies.clock(), successful: successful, fullySynced: report.fullySynced)
             summary.lastSynchronization = file.read()
         }
         summaries[id] = summary
@@ -924,32 +992,31 @@ public enum ServerAccountQuestion: Equatable, Sendable {
             Task { await handOver(to: library) }
             return
         }
-        notePersonNeeded(fromExchange: !report.stateOnly)
+        if report.fullySynced { publish(.synced) }
+        else if report.delayed { reportDelay() }
     }
 
-    /// Whether only the person can end `condition`, which `onPersonNeeded` reports.
-    static func needsPerson(_ condition: ServerSynchronizationPage.Condition) -> Bool {
-        switch condition {
-        case .needsSignIn, .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .libraryReplaced: true
-        default: false
-        }
+    private func reportDelay() {
+        let page = page(otherProvider: false)
+        delayAwaitsRefresh = page.library?.hasUsableToken == nil
+        guard !delayAwaitsRefresh else { return }
+        if let condition = page.condition, condition.requiresAction { publish(.stopped(condition)) }
+        else { publish(.waiting(page.lastFullySynced, page.condition)) }
     }
 
-    /// Tells `onPersonNeeded` when what only the person can do starts (found by an exchange) or ends. One the person
-    /// met on the page (signing in again found the account's history gone) is not news, but what was told before it ended.
-    private func notePersonNeeded(fromExchange: Bool) {
-        let need = page(otherProvider: false).condition.flatMap { Self.needsPerson($0) ? $0 : nil }
-        guard need != personNeeded else { return }
-        let told = personNeeded
-        personNeeded = need
-        if fromExchange || need == nil { onPersonNeeded?(need) } else if told != nil { onPersonNeeded?(nil) }
+    private func publish(_ next: Health) {
+        exchange.checking = false
+        delayAwaitsRefresh = false
+        if next == .synced { exchange.synchronizing = false }
+        guard health != next else { return }
+        health = next
+        onSyncHealth?(next)
     }
 
-    /// Logout and "Start over" end the open library's sync: whatever was told about it goes (also a notification an earlier
-    /// run posted), and the same stop found later, in this library or the next, is told again.
-    private func endPersonNeeded() {
-        personNeeded = nil
-        onPersonNeeded?(nil)
+    private func endSync() {
+        appliedHead = nil
+        checkGeneration += 1
+        publish(.synced)
     }
 
     /// Background processing time: an unfinished first attachment continues. Returns whether none is left.
@@ -1066,8 +1133,12 @@ public enum ServerAccountQuestion: Equatable, Sendable {
         }
     }
 
-    /// The page opened: resume a stalled attachment and check the account (rate-limited).
+    /// The page opened: resume a stalled attachment. The visible page refreshes the open library.
     public func pageOpened() {
+        if syncingLibraryID != nil {
+            beginChecking()
+            return
+        }
         Task { [weak self] in
             guard let self else { return }
             await refresh()

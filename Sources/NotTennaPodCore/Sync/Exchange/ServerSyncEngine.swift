@@ -3,6 +3,20 @@ import Foundation
 /// What one exchange did (PROTOCOL §6.8), for the scheduler, the status row and the sync
 /// log.
 public struct ServerExchangeReport: Sendable, Equatable {
+    /// The exchange applied a pull through the server's head. A final push can move it again.
+    public var caughtUp = false
+    /// Only failed or deferred work starts an outage. A successful final push can still need a pull.
+    public var delayed: Bool {
+        !stateOnly && !cancelled && (!completed || unreachable || timedOut || serverBusy || fullSynchronizationHolds
+            || fullSynchronizationWaitsForNetwork != nil || recovery == .waiting)
+    }
+
+    /// A pull or an independent read of the server head can confirm this applied cursor.
+    var confirmableHead: ServerHead? {
+        !cancelled && !delayed && pause == nil && !pullUnfinished && recovery == nil && unsentChanges == 0 ? head : nil
+    }
+    public var fullySynced: Bool { caughtUp && confirmableHead != nil }
+
     /// Receipts stored by pushes.
     public var acknowledged = 0
     /// Commits verified and archived by pulls.
@@ -532,6 +546,7 @@ public actor ServerSyncEngine {
     /// outbox is ordinary sync after that, with ordinary status. Whether it caught up is its stored record's, so a finish
     /// that failed or was cut off (a crash, the background time ending) is tried again before the outbox at the next exchange.
     private func exchangeSteps(_ report: inout ServerExchangeReport) async throws {
+        report.caughtUp = false
         try await negotiateProtocol()
         guard try await prepareInstallation(&report) else { return }
         if report.pause == nil, !report.waiting, report.retryAfter == nil, try await recoveryMayFinishBeforePush() {
@@ -555,7 +570,9 @@ public actor ServerSyncEngine {
                 // Apply first, then prune (PROTOCOL §17.18): on a floor the live cursor has reached.
                 try await pruneOnAppliedFloor()
             }
+            let before = report.acknowledged
             if !report.waiting { try await push(&report) }
+            report.caughtUp = caughtUp && before == report.acknowledged
         }
         try await retireAppliedRetained(&report)
         // A push still on its way (no answer in time, the server busy) holds back no finish the outbox need not precede.

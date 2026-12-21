@@ -57,7 +57,9 @@ struct ServerSynchronizationSettingsViewTests {
                 var summaries: [String: ServerLibrarySummary] = [:]
                 for library in libraries {
                     summaries[library.id] = .init(entry: library, unsentChanges: library.id == Self.kept ? 3 : unsent,
-                                                  lastSynchronization: Self.lastSync, hasUsableToken: token)
+                                                  lastSynchronization: self == .protocol2NothingUnsent
+                                                    ? .init(lastSynchronizedAt: Int64(Date().timeIntervalSince1970 * 1000), successful: true)
+                                                    : Self.lastSync, hasUsableToken: token)
                     summaries[library.id]?.speaksProtocol2 = protocol2
                 }
                 return .make(registry: registry, open: open, otherProvider: false, summaries: summaries,
@@ -148,9 +150,9 @@ struct ServerSynchronizationSettingsViewTests {
             case .loggedOut: return status(ordinary) + ["ntp_server_libraries"]
             case .attaching, .ready, .startingOver, .attachingWaitsForWiFi, .attachingWaitsForSpace:
                 return ["preference_synchronization_description", "ntp_server_status", "pref_synchronization_logout"]
-            case .server: return server
+            case .server: return status(server)
             case .protocol2, .protocol2NothingUnsent:
-                return Array(server.prefix(4)) + ["ntp_server_use_server_library"] + server.dropFirst(4)
+                return status(Array(server.prefix(4)) + ["ntp_server_use_server_library"] + server.dropFirst(4))
             case .unrecovered: return status(Array(server.prefix(4)) + ["ntp_server_use_server_library"] + server.dropFirst(4))
             case .unreachable, .noAnswer: return status(server)
             case .needsSignIn, .serverNeedsUpdate, .appNeedsUpdate, .recovering, .recoveryIncomplete, .recoveryWaiting: return status(server)
@@ -159,8 +161,8 @@ struct ServerSynchronizationSettingsViewTests {
             case .offline, .waitingForWiFi, .waitingForSpace, .fullSynchronizing, .fullSynchronizationWaitsForWiFi, .fullSynchronizationWaitsOffline,
                  .recoveryWaitingForSpace, .recoveryWaitsForWiFi: return status(server)
             case .lineageUnknown, .lineageUnknownSignedOut, .libraryReplaced: return status(server, extra: ["ntp_server_start_over"])
-            case .earlierLibrary: return server + ["ntp_server_libraries"]
-            case .attention: return Array(server.dropLast()) + ["ntp_server_attention", "pref_synchronization_logout"]
+            case .earlierLibrary: return status(server) + ["ntp_server_libraries"]
+            case .attention: return status(Array(server.dropLast())) + ["ntp_server_attention", "pref_synchronization_logout"]
             case .readyPlaying, .readyInterrupted:
                 return ["preference_synchronization_description", "ntp_server_status", "ntp_server_stop_playback", "pref_synchronization_logout"]
             case .loggedOutInterrupted: return status(ordinary, extra: ["ntp_server_stop_playback"]) + ["ntp_server_libraries"]
@@ -298,7 +300,18 @@ struct ServerSynchronizationSettingsViewTests {
                     if width == portrait { snapshot(settings, "rows-\(state.rawValue)-\(rtl ? "rtl" : "ltr")") }
                 }
                 // VoiceOver: label, value and traits; the status row's words.
-                if let (title, summary) = state.status {
+                if page.mode == .server {
+                    let status: UIControl = try #require(find("ntp_server_status", in: settings))
+                    #expect(status.accessibilityLabel == (state == .protocol2NothingUnsent ? "Fully synced" : "Not fully synced"))
+                    let value = status.accessibilityValue ?? ""
+                    #expect(value.hasPrefix("Last synchronized "))
+                    if let (title, summary) = state.status {
+                        #expect(value.contains(title) && value.contains(summary))
+                    } else if page.unsentChanges > 0 {
+                        #expect(value.contains(ServerSynchronizationText.pending + " (4)"))
+                    }
+                    #expect(status.accessibilityTraits.contains([.needsSignIn, .recoveryIncomplete, .recoveryWaiting, .unrecovered].contains(state) ? .button : .staticText))
+                } else if let (title, summary) = state.status {
                     let status: UIControl = try #require(find("ntp_server_status", in: settings))
                     #expect(status.accessibilityLabel == title && status.accessibilityValue == summary)
                     #expect(status.accessibilityTraits.contains([.needsSignIn, .recoveryIncomplete, .recoveryWaiting, .unrecovered].contains(state) ? .button : .staticText))
@@ -381,6 +394,23 @@ struct ServerSynchronizationSettingsViewTests {
         }
     }
 
+    @Test func delayedWarningNamesTheDeviceAndTheLastAttempt() {
+        let device = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "phone"
+        #expect(ServerSynchronizationText.warning(nil, .unreachable)
+                == "This \(device) hasn't fully synced yet. The last time it tried, the server could not be reached.")
+        let text = ServerSynchronizationText.warning(Date(), .waitingForNetwork(.offline))
+        #expect(text.hasPrefix("This \(device) last fully synced on ") && text.hasSuffix("The last time it tried, there was no network connection."))
+    }
+
+    @Test func openingAfterSleepShowsChecking() throws {
+        var page = PageState.server.page
+        page.exchange.checking = true
+        let view = SynchronizationSettingsView(state: SynchronizationState(), server: page, width: 390)
+        let row: UIControl = try #require(find("ntp_server_status", in: view))
+        #expect(row.accessibilityLabel == "Checking…")
+        snapshot(view, "rows-checking")
+    }
+
     @Test func subtitlesFollowTheStatusTable() {
         for state in PageState.allCases {
             let text = state.page.subtitle.map(ServerSynchronizationText.subtitle)
@@ -441,7 +471,7 @@ struct ServerSynchronizationSettingsViewTests {
         func send(_ request: URLRequest) async throws -> SynchronizationHTTPResponse {
             let path = request.url?.path ?? ""
             if path.hasSuffix("/v1/info") {
-                return .init(status: 200, body: Data(#"{"server_id":"s1","protocol":{"min":1,"max":1}}"#.utf8))
+                return .init(status: 200, body: Data(#"{"server_id":"s1","version":"1.2.3","protocol":{"min":1,"max":1}}"#.utf8))
             }
             if path.hasSuffix("/v1/auth/device") {
                 signIns.withLock { $0 += 1 }
@@ -603,10 +633,10 @@ struct ServerSynchronizationSettingsViewTests {
                 settings.frame.size = settings.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
                 settings.layoutIfNeeded()
                 let status: UIControl = try #require(find("ntp_server_status", in: settings))
-                #expect(status.accessibilityLabel == title && status.accessibilityValue == "Your changes are kept until then.", "\(title)")
+                #expect(status.accessibilityLabel == "Not fully synced" && status.accessibilityValue?.contains(title) == true, "\(title)")
                 #expect(status.accessibilityTraits.contains(.staticText) && !status.accessibilityTraits.contains(.button))
                 let words = status.subviews.compactMap { ($0 as? UILabel)?.text }
-                #expect(words == [title, "Your changes are kept until then."])
+                #expect(words.first == "Not fully synced" && words.last?.contains("Your changes are kept until then.") == true)
                 snapshot(settings, "rows-update-\(appNeedsUpdate ? "app" : "server")-\(rtl ? "rtl" : "ltr")")
             }
         }
@@ -651,6 +681,48 @@ struct ServerSynchronizationSettingsViewTests {
 
     private func shownSearch(_ controller: LibraryViewController) -> SettingsSearchView? {
         if case .settingsSearch(let search)? = controller.path.last { search } else { nil }
+    }
+
+    @Test func openingSynchronizationShowsTheVersionAndFollowsTheExchange() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var entry = PageState.entry(PageState.open, .active)
+        entry.serverID = "s1"
+        let server = try serverAccounts(root: folder, entry: entry, open: .server(entry.id))
+        let location = LibraryLocation(root: folder, reference: .server(entry.id))
+        try location.prepare()
+        let file = ServerLibraryStatusFile(location: location)
+        try file.record(at: Date().addingTimeInterval(-14 * 86400), successful: true)
+        await server.refresh()
+        let (controller, store) = try await settingsScreen(server, folder: folder)
+        try await withViewTestWindow { host, _ in
+            mount(controller, host)
+            defer { unmount(controller) }
+            controller.openSettingsPage(.synchronization)
+            let screen = try #require(controller.view)
+            try await wait {
+                self.find("synchronizationStatus", in: screen, as: UILabel.self)?.text == "Server version 1.2.3"
+            }
+            var failure = ServerExchangeReport()
+            failure.unreachable = true
+            failure.retryAfter = 5
+            server.exchangeReported(failure)
+            screen.layoutIfNeeded()
+            let row: UIControl = try #require(find("ntp_server_status", in: screen))
+            #expect(row.accessibilityLabel == "Not fully synced" && row.accessibilityValue?.contains("cannot be reached") == true)
+            snapshot(screen, "screen-outage")
+            var success = ServerExchangeReport()
+            success.head = .init(logID: "library", epoch: 1, seq: 5)
+            success.caughtUp = true
+            server.exchangeReported(success)
+            screen.layoutIfNeeded()
+            let synced: UIControl = try #require(find("ntp_server_status", in: screen))
+            #expect(synced.accessibilityLabel == "Fully synced")
+            #expect(synced === row, "a status change keeps the rows: no lost touch, VoiceOver stays")
+            snapshot(screen, "screen-synced")
+        }
+        try await store.close()
     }
 
     /// "Needs attention" appears in an open settings search when an item arrives, and leaves a search kept behind a

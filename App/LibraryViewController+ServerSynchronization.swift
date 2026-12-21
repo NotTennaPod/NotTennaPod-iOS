@@ -282,9 +282,9 @@ extension LibraryViewController {
             labels.append((title, 16, true)); stack.addArrangedSubview(title)
             var details: [String] = []
             if library.unsentChanges > 0 { details.append(Appearance.plural("ntp_server_unsent_changes", library.unsentChanges)) }
-            if let last = library.lastSynchronization {
+            if let last = library.lastSynchronization?.lastFullySynced {
                 details.append(String(format: Appearance.text("ntp_server_last_synchronized"),
-                                      SynchronizationStatusDateFormatter.string(from: last.date)))
+                                      SynchronizationStatusDateFormatter.string(from: last)))
             }
             if !details.isEmpty {
                 let detail = Appearance.label(details.joined(separator: "\n"), size: 14)

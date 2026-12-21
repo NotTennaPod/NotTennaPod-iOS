@@ -128,7 +128,7 @@ struct ServerSynchronizationPageTests {
         #expect(replaced.rows == [.provider, .status, .startOver, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
         let earlier = page([entry(a, .inactive), entry(b, .active)], open: .server(b))
         #expect(earlier.mode == .server && earlier.keptLibraries.map(\.entry.id) == [a])
-        #expect(earlier.rows == [.provider, .changeLogin, .synchronize, .fullSynchronization, .log, .logout, .keptLibraries])
+        #expect(earlier.rows == [.provider, .status, .changeLogin, .synchronize, .fullSynchronization, .log, .logout, .keptLibraries])
     }
 
     @Test func serverModeRowsAndEveryStatus() {
@@ -141,7 +141,7 @@ struct ServerSynchronizationPageTests {
         }
         let normal = page(unsent: 4)
         #expect(normal.mode == .server && normal.condition == nil && normal.subtitle == .report(status) && normal.unsentChanges == 4)
-        #expect(normal.rows == [.provider, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
+        #expect(normal.rows == [.provider, .status, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
         let signIn = page(token: false)
         #expect(signIn.condition == .needsSignIn && signIn.subtitle == .signInAgain)
         #expect(signIn.rows == [.provider, .status, .changeLogin, .synchronize, .fullSynchronization, .log, .logout])
@@ -165,7 +165,7 @@ struct ServerSynchronizationPageTests {
         let unreachable = page(.init(unreachable: true))
         #expect(unreachable.condition == .unreachable && unreachable.subtitle == .waitingForServer && unreachable.rows.contains(.status))
         let attention = page(.init(attentionItems: 2))
-        #expect(attention.rows == [.provider, .changeLogin, .synchronize, .fullSynchronization, .log, .attention, .logout])
+        #expect(attention.rows == [.provider, .status, .changeLogin, .synchronize, .fullSynchronization, .log, .attention, .logout])
         // Large changes waiting for the app to leave the foreground say so in the status row.
         let waiting = page(.init(waitingForBackground: true))
         #expect(waiting.condition == .waitingForBackground && waiting.subtitle == .report(status))
@@ -308,5 +308,58 @@ struct ServerSynchronizationPageTests {
         let server = SettingsSearch.visibleIndex(gpodderSelected: false, server: .serverMode, previousLibraries: [libraries[0]]).map(\.key)
         let log = server.firstIndex(of: "ntp_server_log")!
         #expect(server[log + 1] == "ntp_server_previous_library-p-1")
+    }
+}
+
+extension ServerSynchronizationPageTests {
+    @Test func fullSyncSurvivesFailuresAndRelaunchWithoutFlicker() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let location = LibraryLocation(root: root, reference: .server(a))
+        try location.prepare()
+        let file = ServerLibraryStatusFile(location: location)
+        var page = ServerSynchronizationPage(mode: .server, library: .init(entry: entry(a, .active), hasUsableToken: true))
+        for minutes in stride(from: 0, through: 60, by: 5) {
+            let date = now.addingTimeInterval(Double(minutes * 60))
+            try file.record(at: date, successful: true)
+            page.library?.lastSynchronization = file.read()
+            page.library?.unsentChanges = 2
+            #expect(page.headline(at: date.addingTimeInterval(299)) == .synced)
+        }
+        #expect(page.headline(at: now) == .behind, "clock went back")
+        let last = now.addingTimeInterval(3600)
+        page.condition = .changeRefused
+        #expect(page.headline(at: last) == .behind)
+        page.condition = .unreachable
+        for seconds in [1, 899, 900, 901, 86400, 1209600] {
+            let date = last.addingTimeInterval(Double(seconds))
+            try file.record(at: date, successful: false)
+            page.library?.lastSynchronization = ServerLibraryStatusFile(location: location).read()
+            #expect(page.lastFullySynced == last)
+            #expect(page.headline(at: date) == (seconds < 900 ? .synced : .behind))
+        }
+        let wake = last.addingTimeInterval(1209601)
+        page.exchange.checking = true
+        #expect(page.headline(at: wake) == .checking)
+        try file.record(at: wake, successful: true)
+        page.library?.lastSynchronization = file.read()
+        #expect(page.headline(at: wake) == .synced)
+    }
+
+    @Test func aCompletedExchangeNeedsToHaveAppliedEverythingAndSentEverything() {
+        var report = ServerExchangeReport()
+        report.head = .init(logID: "library", epoch: 1, seq: 2)
+        #expect(!report.fullySynced)
+        report.caughtUp = true
+        #expect(report.fullySynced)
+        report.unsentChanges = 1
+        #expect(!report.fullySynced)
+        report.unsentChanges = 0
+        report.pullUnfinished = true
+        #expect(!report.fullySynced)
+        report.pullUnfinished = false
+        report.waitingForPause = true
+        #expect(!report.fullySynced)
     }
 }

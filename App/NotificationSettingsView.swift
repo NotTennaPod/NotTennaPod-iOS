@@ -83,6 +83,7 @@ import NotTennaPodCore
             if key == NotificationSettingsComposition.synchronizationKey {
                 guard let account else { return }
                 try preferences.setSynchronizationFailed(next, account: account)
+                (UIApplication.shared.delegate as? AppDelegate)?.serverSyncNotice?.refresh()
             } else {
                 try preferences.setDownloadFailed(next)
             }

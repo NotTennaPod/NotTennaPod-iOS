@@ -2,4 +2,4 @@
 # the release candidate (PROTOCOL §16, with the web commit in web-version.txt). Tools/ntp-server.sh builds it from an
 # archived copy of the sibling checkout, never changing the checkout: alone into .work/ntp-server/<commit>/ for the
 # host tests, and with the web client (--with-web) into .work/ntp-server/<commit>+web-<web commit>/ for the candidate.
-a814bbcded9199dd6cb143e3cf549815683560ef
+3352fdcb898384ac571a0c68a69580500b115aab

@@ -58,14 +58,23 @@ extension AppDelegate {
             }
             // Sync stopped for something only the person can do: "Synchronization failed", once, as Android posts it for a
             // sync error, behind its switch in Settings → Notifications, which belongs to the open server library.
-            let notice = ServerSyncFailureNotice(publisher: NativeSynchronizationNotifications(), title: Appearance.text("sync_status_error"),
+            let publisher = NativeSynchronizationNotifications()
+            let notice = ServerSyncFailureNotice(publisher: publisher, title: Appearance.text("sync_status_error"),
                 prefix: Appearance.text("gpodnetsync_error_descr"), foreground: { Self.showSynchronizationMessage($0) },
                 enabled: { [weak self] in
                     let account = NotificationPreferences.synchronizationAccount(provider: nil, serverLibrary: self?.serverAccounts?.syncingLibraryID)
                     return self?.notificationPreferences?.value.synchronizationFailedEnabled(account: account) ?? true
-                })
-            serverAccounts?.onPersonNeeded = { condition in
-                notice.update(condition.map { ServerSynchronizationText.status($0).title })
+                }, stateURL: root.appendingPathComponent("server-sync-notice.json"), schedule: publisher.scheduleError)
+            serverSyncNotice = notice
+            serverAccounts?.onSyncHealth = { health in
+                switch health {
+                case .synced: notice.update(nil)
+                case .waiting(let last, let reason):
+                    notice.waiting(since: last, body: ServerSynchronizationText.warning(last, reason))
+                case .stopped(let reason):
+                    let words = ServerSynchronizationText.status(reason)
+                    notice.update(words.title + " — " + words.summary)
+                }
             }
         }
         serverAccounts?.graphStarted()
@@ -160,7 +169,7 @@ extension AppDelegate {
             self?.scheduleServerSyncBackgroundTasks(refresh: report.completed)
         }
         // No network, or mobile data sync may not use: the page says so, also while nothing waits to be sent.
-        scheduler.callbacks.networkWaitChanged = { [weak self] wait in self?.serverAccounts?.networkWaitChanged(wait) }
+        scheduler.callbacks.networkWaitChanged = { [weak self] in self?.serverAccounts?.networkWaitChanged($0, deferred: $1) }
         // Work started in the background (a pause on the lock screen pushes its position) asks for granted time.
         scheduler.callbacks.workStarted = { [weak self] in self?.backgroundWork.workStarted() }
         // One idle player follows the latest listen and any waiting position (§8.6–7).

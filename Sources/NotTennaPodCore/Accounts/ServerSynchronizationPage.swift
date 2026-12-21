@@ -7,12 +7,13 @@ public struct ServerLibrarySummary: Equatable, Sendable {
     public var unsentChanges: Int
     public var lastSynchronization: ServerLibraryStatus?
     /// The current installation has a token the server has not refused.
-    public var hasUsableToken: Bool
+    /// Nil until the Keychain has been read.
+    public var hasUsableToken: Bool?
     /// The library's server speaks protocol 2 (PROTOCOL §17.1): Use the server's library is offered.
     public var speaksProtocol2 = false
 
     public init(entry: LibraryRegistry.ServerLibrary, unsentChanges: Int = 0, lastSynchronization: ServerLibraryStatus? = nil,
-                hasUsableToken: Bool = false) {
+                hasUsableToken: Bool? = nil) {
         self.entry = entry; self.unsentChanges = unsentChanges
         self.lastSynchronization = lastSynchronization; self.hasUsableToken = hasUsableToken
     }
@@ -43,6 +44,9 @@ public struct ServerSynchronizationSignals: Equatable, Sendable {
         case waiting
         case incomplete
     }
+    public var checking = false
+    public var serverVersion: String?
+    public var synchronizing = false
     public var pause: Pause?
     public var recovery: Recovery?
     /// The last request found no server (network, DNS, refused).
@@ -260,7 +264,7 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
             let server: Condition? = exchange.unreachable ? .unreachable : exchange.timedOut ? .noAnswer : nil
             // A server that no longer has this library's history explains itself first: signing in again cannot help.
             let condition: Condition? = if exchange.pause == .lineageUnknown { exchange.libraryReplacedAt.map(Condition.libraryReplaced) ?? .lineageUnknown }
-                else if !library.hasUsableToken { .needsSignIn }
+                else if library.hasUsableToken == false { .needsSignIn }
                 // What only freeing space unblocks comes first: nothing else moves until then.
                 else if exchange.insufficientSpace { .waitingForSpace }
                 // A running recovery resolves its own pauses ("Restoring…"); otherwise the pause that waits for it explains itself.
@@ -309,8 +313,7 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         case .attaching, .ready:
             return [.provider, .status] + stop + [.logout] + previous
         case .server:
-            var rows: [Row] = [.provider]
-            if condition != nil { rows.append(.status) }
+            var rows: [Row] = [.provider, .status]
             if condition?.startsOver == true { rows.append(.startOver) }
             rows += [.changeLogin, .synchronize, .fullSynchronization]
             if library?.speaksProtocol2 == true { rows.append(.useServerLibrary) }
@@ -348,11 +351,30 @@ public struct ServerSynchronizationPage: Equatable, Sendable {
         }
     }
 
+    public enum Headline: Sendable { case checking, synced, behind }
+
+    public var lastFullySynced: Date? { library?.lastSynchronization?.lastFullySynced }
+
+    static let grace: TimeInterval = 15 * 60
+    public func headline(at now: Date) -> Headline {
+        if condition?.requiresAction == true { return .behind }
+        if let lastFullySynced, (0..<Self.grace).contains(now.timeIntervalSince(lastFullySynced)) { return .synced }
+        return exchange.checking ? .checking : .behind
+    }
+
     /// The unsent changes "Synchronize now" mentions.
     public var unsentChanges: Int { library?.unsentChanges ?? 0 }
 }
 
 extension ServerSynchronizationPage.Condition {
+    public var requiresAction: Bool {
+        switch self {
+        case .needsSignIn, .serverNeedsUpdate, .appNeedsUpdate, .lineageUnknown, .libraryReplaced,
+             .serverRestored, .sharedInstallation, .serverLostChanges, .changeTooLarge, .changeRefused: true
+        default: false
+        }
+    }
+
     /// The server no longer has this library's history (PROTOCOL §6.11, §17.16): "Start over with the server's library" is offered.
     public var startsOver: Bool {
         switch self {

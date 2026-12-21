@@ -1,4 +1,4 @@
 # The NotTennaPod-Web commit of the release candidate (PROTOCOL §16), with the web actor the hub drives
 # (docs/ACTOR-PROTOCOL.md, protocol 1). `Tools/ntp-server.sh --with-web` builds it from an archived copy of the
 # sibling checkout into internal/webui/dist of the pinned server and into .work/ntp-web/<commit>/ for the actor.
-3a243ba9960612a35650c77dc090e8a1007e5403
+1c193c97cfc6ebdada5ef2db315c823cbcb21e2a

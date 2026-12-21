@@ -34,6 +34,7 @@ public struct ServerInfo: Equatable, Sendable {
     public var serverID: String
     public var protocolVersion: Int
     public var bounds: ContractJSON?
+    public var version: String?
 }
 
 /// `POST /v1/auth/device`'s answer.
@@ -114,6 +115,14 @@ public struct ServerClient: Sendable {
     public let address: ServerAddress
     private let transport: any SynchronizationHTTPTransport
     private let userAgent: String
+    private var timeout: TimeInterval = 30
+
+    /// A settings check must return promptly, even while ordinary exchanges back off.
+    var checkingStatus: Self {
+        var client = self
+        client.timeout = 5
+        return client
+    }
 
     public init(address: ServerAddress, transport: any SynchronizationHTTPTransport = URLSessionSynchronizationTransport(),
                 userAgent: String = HTTPUserAgent.unversioned) {
@@ -131,7 +140,7 @@ public struct ServerClient: Sendable {
         guard let common = Self.commonVersion(range) else {
             throw range.upperBound < Self.protocolVersions.lowerBound ? ServerClientError.serverNeedsUpdate : ServerClientError.appNeedsUpdate
         }
-        return ServerInfo(serverID: id, protocolVersion: common, bounds: answer["bounds"])
+        return ServerInfo(serverID: id, protocolVersion: common, bounds: answer["bounds"], version: answer["version"]?.stringValue)
     }
 
     /// The versions a server's `GET /v1/info` says it speaks (`protocol: {min, max}`); nil when it says none.
@@ -192,7 +201,7 @@ public struct ServerClient: Sendable {
 
     func send(_ method: String, _ path: String, body: ContractJSON? = nil, token: String? = nil,
               signingIn: Bool = false, protocolVersion: Int = 1) async throws -> ContractJSON {
-        var request = URLRequest(url: address.endpoint(path), cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
+        var request = URLRequest(url: address.endpoint(path), cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(String(protocolVersion), forHTTPHeaderField: "NotTennaPod-Protocol")

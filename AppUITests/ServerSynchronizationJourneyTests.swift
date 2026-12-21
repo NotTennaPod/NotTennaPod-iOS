@@ -173,7 +173,7 @@ import XCTest
     }
 
     private func waitStatus(_ prefix: String, timeout: TimeInterval = 40) {
-        let status = app.staticTexts["synchronizationStatus"]
+        let status = prefix == "Ready" ? app.staticTexts["synchronizationStatus"] : element("ntp_server_status", timeout: timeout)
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", prefix), object: status)
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed,
                        "status \(status.exists ? status.label : "missing"), expected \(prefix)")
@@ -224,7 +224,7 @@ import XCTest
         // The switch restarts the app's screens and reopens this page in server mode.
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 60)
         waitValue("preference_synchronization_description", contains: "NotTennaPod server is an open-source synchronization server")
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
         XCTAssertTrue(app.buttons["ntp_server_setlogin_information"].exists)
         XCTAssertFalse(app.buttons["ntp_server_status"].exists)
     }
@@ -304,10 +304,10 @@ import XCTest
         // The password changes on the server: the token is revoked. The next start notices.
         _ = try await call("POST", "accounts/\(account.id)/password", ["password": "journey-password-2"])
         app.terminate(); launch(); openSynchronization()
-        waitStatus("Sign in again")
+        waitValue("ntp_server_status", contains: "Sign in again")
         let status = element("ntp_server_status")
-        XCTAssertEqual(status.label, "Sign in again")
-        XCTAssertTrue((status.value as? String)?.hasPrefix("The server no longer accepts this device's login.") == true)
+        XCTAssertEqual(status.label, "Not fully synced")
+        XCTAssertTrue((status.value as? String)?.contains("The server no longer accepts this device's login.") == true)
         screenshot("sign-in-again")
         tap("ntp_server_status")
         XCTAssertFalse(app.textFields["feedUsername"].isEnabled)
@@ -315,7 +315,7 @@ import XCTest
         fill("feedPassword", "journey-password-2", secure: true)
         tap("serverPasswordConfirm")
         XCTAssertTrue(app.buttons["ntp_server_status"].waitUntilGone(timeout: 30))
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username)")
     }
 
@@ -329,7 +329,7 @@ import XCTest
         // No empty-account question: the server's library is built and used at once.
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
         XCTAssertFalse(app.buttons["serverUseEmptyLibrary"].exists)
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
         screenshot("server-mode-with-library")
         app.buttons["toolbarBack"].tapWhenSettled(); app.buttons["toolbarBack"].tapWhenSettled()
         let subscriptions = app.navigation("Subscriptions")
@@ -485,7 +485,7 @@ import XCTest
         signIn(account, password: "journey-password-1")
         tap("serverAttachConfirm")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
 
         // Keep: nothing plays, so the Keep runs at once and the page reopens with no provider and the previous library.
         logOut(.keep)
@@ -580,7 +580,7 @@ import XCTest
         attachEmpty(account)
         XCTAssertFalse(app.buttons["ntp_server_attention"].exists, "nothing needs attention")
         tap("pref_synchronization_sync")
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
 
         func waitTitle(_ text: String) {
             let title = app.staticTexts["screenTitle"]
@@ -694,7 +694,7 @@ import XCTest
         XCTAssertTrue(element("sourceMessage").label.contains("NotTennaPod will use your library from \(server) on this device"))
         tap("serverAttachConfirm")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
         _ = try await r("login", ["username": account.username, "password": password])
         let backup = "journey-\(library)"
         _ = try await call("POST", "server/backup", ["name": backup])
@@ -728,12 +728,12 @@ import XCTest
         _ = try await call("POST", "proxy/rules", ["mode": "drop_request", "path": "/v1/push", "count": 1_000])
         queueFromZebra("Episode 14")
         openSynchronization()
-        waitStatus("Waiting for the server", timeout: 90)
+        waitValue("ntp_server_status", contains: "Waiting for the server", timeout: 90)
         waitValue("pref_synchronization_sync", contains: "1 change not yet synchronized")
         screenshot("waiting-for-the-server")
         Self.restoreProxy(control)
         tap("pref_synchronization_sync")
-        waitStatus("Successful (", timeout: 90)
+        waitStatus("Fully synced", timeout: 90)
         let sync = element("pref_synchronization_sync")
         let sent = XCTNSPredicateExpectation(predicate: NSPredicate(format: "NOT (value CONTAINS %@)", "not yet synchronized"), object: sync)
         XCTAssertEqual(XCTWaiter.wait(for: [sent], timeout: 30), .completed, "sent: \(String(describing: sync.value))")
@@ -746,14 +746,14 @@ import XCTest
         // is successful again without the person doing anything but the tap that starts it now.
         _ = try await call("POST", "server/restore", ["name": backup])
         tap("pref_synchronization_sync")
-        waitStatus("Successful (", timeout: 120)
+        waitStatus("Fully synced", timeout: 120)
         // Another installation that signs in now (R itself does not recover) sees this device's changes on the server.
         _ = try await r("login", ["username": account.username, "password": password], client: "-after")
         let restored = try await serverHas("Episode 14", queued: true, client: "-after")
         XCTAssertTrue(restored, "the restored server has this device's changes again")
         let kept = try await serverHas("Episode 12", queued: true, client: "-after")
         XCTAssertTrue(kept)
-        waitStatus("Successful (", timeout: 30)
+        waitStatus("Fully synced", timeout: 30)
         XCTAssertFalse(app.buttons["ntp_server_status"].exists, "a complete recovery leaves nothing to explain")
         XCTAssertFalse(app.secureTextFields["feedPassword"].exists, "nobody was asked for the password")
         screenshot("recovered")
@@ -779,7 +779,7 @@ import XCTest
         signIn(account, password: password)
         tap("serverAttachConfirm")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
         // Replace library on the server's web page; its pre-replace backup is kept to undo it.
         _ = try await call("POST", "accounts/replace", ["username": account.username, "password": password, "backup": "pre-replace",
                                                        "import": "TestSupport/Data/subscriptions-screen/databases/nulltitle.db"])
@@ -787,16 +787,16 @@ import XCTest
         queueFromZebra("Episode 13")
         openSynchronization()
         tap("pref_synchronization_sync")
-        waitStatus("Sign in again", timeout: 90)
+        waitValue("ntp_server_status", contains: "Sign in again", timeout: 90)
         tap("ntp_server_status")
         fill("feedPassword", password, secure: true)
         tap("serverPasswordConfirm")
         app.dismissSavePasswordPrompt()
-        waitStatus("Paused", timeout: 90)
+        waitValue("ntp_server_status", contains: "Synchronization paused", timeout: 90)
         let status = element("ntp_server_status")
-        XCTAssertEqual(status.label, "Synchronization paused")
+        XCTAssertEqual(status.label, "Not fully synced")
         let explanation = status.value as? String ?? ""
-        XCTAssertTrue(explanation.hasPrefix("The library on the server was replaced on ")
+        XCTAssertTrue(explanation.contains("The library on the server was replaced on ")
                       && explanation.hasSuffix(". This library and its changes are kept on this device."), explanation)
         XCTAssertEqual(element("ntp_server_start_over").label, "Start over with the server's library")
         screenshot("library-replaced")
@@ -807,7 +807,7 @@ import XCTest
         XCTAssertTrue(element("sourceMessage").label.contains("NotTennaPod will use your library from \(server) on this device"))
         tap("serverAttachConfirm")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
-        waitStatus("Successful (", timeout: 90)
+        waitStatus("Fully synced", timeout: 90)
         XCTAssertFalse(app.buttons["ntp_server_start_over"].exists)
         // The earlier library is listed with its change.
         waitValue("ntp_server_libraries", contains: "1 library")
@@ -848,7 +848,7 @@ import XCTest
         subscriptionsShow("Zebra", notShown: "Beta", "the earlier library is back")
         openSynchronization()
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 60)
-        waitStatus("Successful (", timeout: 120)
+        waitStatus("Fully synced", timeout: 120)
         _ = try await r("login", ["username": account.username, "password": password], client: "-undone")
         let sent = try await serverHas("Episode 13", queued: true, client: "-undone")
         XCTAssertTrue(sent, "the change the Replace caught reached the restored library")
@@ -1010,7 +1010,7 @@ import XCTest
         // The phone synchronizes; its paused player moves to 15:00.
         openSynchronization()
         tap("pref_synchronization_sync")
-        waitStatus("Successful (", timeout: 90)
+        waitStatus("Fully synced", timeout: 90)
         leaveSettings()
         tap("miniPlayerOpen")
         waitPlayerPosition("the remote position is adopted", timeout: 90) { $0 == 900 }
@@ -1038,7 +1038,7 @@ import XCTest
         let action = subscribeAndDownloadTheLab()
         openSynchronization()
         tap("pref_synchronization_sync")
-        waitStatus("Successful (", timeout: 90)
+        waitStatus("Fully synced", timeout: 90)
         let backup = "journey-\(library)"
         _ = try await call("POST", "server/backup", ["name": backup])
 
@@ -1061,7 +1061,7 @@ import XCTest
         _ = try await call("POST", "server/restore", ["name": backup])
         openSynchronization()
         tap("pref_synchronization_sync")
-        waitStatus("Successful (", timeout: 120)
+        waitStatus("Fully synced", timeout: 120)
         XCTAssertFalse(app.secureTextFields["feedPassword"].exists, "nobody was asked for the password")
         _ = try await r("login", ["username": account.username, "password": password], client: "-after")
         var restored = false
@@ -1129,7 +1129,7 @@ import XCTest
 
     /// Nothing waits to be sent and nothing needs the person: the status is successful, with nothing to explain or ask.
     private func synchronizedWithoutAsking() {
-        waitStatus("Successful (", timeout: 120)
+        waitStatus("Fully synced", timeout: 120)
         let sync = element("pref_synchronization_sync")
         let sent = XCTNSPredicateExpectation(predicate: NSPredicate(format: "NOT (value CONTAINS %@)", "not yet synchronized"), object: sync)
         XCTAssertEqual(XCTWaiter.wait(for: [sent], timeout: 60), .completed, "sent: \(String(describing: sync.value))")
@@ -1151,7 +1151,7 @@ import XCTest
         signIn(account, password: password)
         tap("serverAttachConfirm")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
         addTeardownBlock { [control] in Self.restoreProxy(control) }
         _ = try await call("POST", "proxy/state", ["state": "refuse"])
         queueFromZebra("Episode 12")
@@ -1231,7 +1231,7 @@ import XCTest
         signIn(account, password: password)
         tap("serverAttachConfirm")
         waitValue("pref_synchronization_logout", contains: "Logged in as \(account.username) on \(server).", timeout: 90)
-        waitStatus("Successful (")
+        waitStatus("Fully synced")
         addTeardownBlock { [control] in Self.restoreProxy(control) }
         _ = try await call("POST", "proxy/state", ["state": "refuse"])
         queueFromZebra("Episode 12")
