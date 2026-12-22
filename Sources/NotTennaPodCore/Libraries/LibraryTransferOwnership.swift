@@ -33,7 +33,7 @@ public enum LibraryTransferOwnership {
         let writtenUnder = try connection.libraryIdentity()?.pathsRoot
         let current = LibraryOwnedPaths.root(of: database.deletingLastPathComponent())
         return try connection.transaction(write: false) {
-            try connection.rows("SELECT record FROM download_jobs WHERE active = 1 ORDER BY id").map { row in
+            try connection.rows("SELECT record FROM download_jobs INDEXED BY download_active_source WHERE active = 1 ORDER BY id").map { row in
                 guard let data = row.first?.data else { throw FeedLibraryError.corruptRecord }
                 let destination = try JSONDecoder().decode(LibraryDownloadJob.self, from: data).destination
                 return writtenUnder.map { LibraryOwnedPaths.resolve(destination, writtenUnder: $0, current: current) } ?? destination

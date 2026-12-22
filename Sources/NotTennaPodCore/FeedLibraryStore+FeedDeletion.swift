@@ -96,10 +96,13 @@ extension FeedLibraryStore {
     func captureEpisodeRemoval(_ episodes: [LibraryEpisode], feed: LibraryFeed, now: Date, sharedAddressJobs: Bool = true) throws -> FeedDeletion {
         let local = feed.source.isLocalFeedSource
         let ids = Set(episodes.map(\.id))
-        let sources = episodes.compactMap { $0.details.media?.url }
-        let jobs = try downloadJobs(activeOnly: false).filter { job in
-            ids.contains(job.episodeID) || (sharedAddressJobs && !local && job.state.isActive
-                && sources.contains { $0.utf16.elementsEqual(job.source.utf16) })
+        // The removed episodes' own jobs by episode, and other episodes' active jobs of their addresses (exact bytes):
+        // never the finished jobs kept for other episodes' files.
+        var jobs = try downloadJobs(episodes: ids)
+        let sources = Set(episodes.compactMap { $0.details.media?.url }.map { Array($0.utf8) })
+        if sharedAddressJobs && !local && !sources.isEmpty {
+            jobs += try downloadJobs(activeOnly: true).filter { !ids.contains($0.episodeID) && sources.contains(Array($0.source.utf8)) }
+            jobs.sort { $0.id < $1.id }
         }
         let downloaded = local ? [] : episodes.filter { $0.details.media != nil && $0.userState.isDownloaded }
         var files = Set(downloaded.compactMap { $0.userState.localFileURL.map { URL(fileURLWithPath: $0) } })
@@ -180,8 +183,8 @@ extension FeedLibraryStore {
             guard !cleanup.source.isLocalFeedSource else { return }
             // Nothing to unlink: nothing to check.
             guard !cleanup.files.isEmpty else { return }
-            // Paths owned by other jobs and by other episodes, collected once (not per file).
-            let jobPaths = Set(try downloadJobs(activeOnly: false).filter { !cleanup.downloadJobIDs.contains($0.id) }
+            // Paths owned by other jobs: only the jobs whose destination has one of these files' names are read.
+            let jobPaths = Set(try downloadJobs(naming: cleanup.files).filter { !cleanup.downloadJobIDs.contains($0.id) }
                 .map { $0.destination.standardizedFileURL.path })
             // Paths owned by other episodes (downloaded, or of a local folder): only the episodes whose stored file has
             // one of these files' names are read.

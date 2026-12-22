@@ -78,7 +78,7 @@ struct CanonicalBytesTests {
         let before = try CanonicalBytes.hashes(url)
         let store = try FeedLibraryStore(url: url)
         try await store.close()
-        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
+        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["25"]])
         #expect(try RawLibrary.rows(url, "SELECT name FROM sqlite_master WHERE name IN ('episode_list_keys_file', 'episode_list_keys_file_name', 'episode_list_keys_new') ORDER BY name")
                 == [["episode_list_keys_file_name"], ["episode_list_keys_new"]])
         #expect(CanonicalBytes.changed(before, try CanonicalBytes.hashes(url)).isEmpty)
@@ -98,7 +98,7 @@ struct CanonicalBytesTests {
         let store = try FeedLibraryStore(url: url)
         #expect(store.derivedReady == !partial)
         try await store.close()
-        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
+        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["25"]])
         #expect(CanonicalBytes.changed(before, try CanonicalBytes.hashes(url)).isEmpty, "the migration")
         let objects = try RawLibrary.rows(url, "SELECT type, name FROM sqlite_master WHERE name LIKE 'episode_list_keys%' OR name LIKE 'derived_%' OR name = 'feed_list_counts' ORDER BY type, name").map { "\($0[0] ?? "") \($0[1] ?? "")" }
         #expect(objects == ["index episode_list_keys_downloaded", "index episode_list_keys_file_name", "index episode_list_keys_guid", "index episode_list_keys_history_any",

@@ -57,6 +57,84 @@ struct RemovedEpisodeEffectsTests {
         try db.execute("UPDATE pending_effects SET record = ? WHERE id = ?", [.blob(data), .integer(effect.id)])
     }
 
+    /// A removed episode's file that another episode's job names stays, whatever its name: one SQL reads from the stored
+    /// URL as is, or one with an escape, which the jobs' by-name read treats as any name.
+    @Test(arguments: ["episode-file.media", "episode file \u{FC}.media"])
+    func aFileAnotherJobNamesStaysWhenItsEpisodeIsRemoved(name: String) async throws {
+        try await fixture { store, root in
+            let feed = try await store.insert(fetched(["a", "b"]))
+            let a = feed.episodes[0], b = feed.episodes[1]
+            let file = root.appendingPathComponent(name)
+            try Data([1, 2, 3]).write(to: file)
+            try await store.updateEpisode(id: a.id) { $0.userState.localFileURL = file.path; $0.userState.isDownloaded = true }
+            let other = try #require(try await store.requestDownload(episodeID: b.id, directory: root, now: now))
+            let named = LibraryDownloadJob(id: other.id, episodeID: other.episodeID, source: other.source, destination: file,
+                                           enqueuedByDownload: other.enqueuedByDownload, createdAt: other.createdAt, state: other.state,
+                                           attempts: other.attempts, updatedAt: other.updatedAt, networkConstraint: other.networkConstraint)
+            let db = try LibrarySQLite(url: root.appendingPathComponent("library.sqlite"))
+            try db.execute("UPDATE download_jobs SET record = ? WHERE id = ?", [.blob(try JSONEncoder().encode(named)), .integer(other.id)])
+            try db.close()
+            #expect(try await store.downloadJob(id: other.id)?.destination == file)
+            let result = try await remove(["b"], from: feed, store: store)
+            #expect(result.removedEpisodes.map(\.id) == [a.id])
+            try await owner(store).resume().value
+            #expect(try await pending(store).isEmpty)
+            #expect(FileManager.default.fileExists(atPath: file.path), "the file another job names was deleted")
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func pruningKeepsFileIdentityUntilTheFileIsDetached(clear: Bool) async throws {
+        try await fixture { store, root in
+            let feed = try await store.insert(fetched(["a"]))
+            let job = try await download(feed.episodes[0].id, store: store, root: root)
+            if clear { try await store.clearDownloadLog() }
+            try await store.pruneDownloadLog(beforeMilliseconds: .max)
+            #expect(try await store.downloadJob(id: job.id)?.destination == job.destination)
+            try await store.requestMediaDeletion(episodeID: job.episodeID)
+            try await store.pruneDownloadLog(beforeMilliseconds: 0)
+            #expect(try await store.downloadJob(id: job.id) != nil)
+            try await store.pruneDownloadLog(beforeMilliseconds: .max)
+            #expect(try await store.downloadJob(id: job.id) == nil)
+        }
+    }
+
+    @Test func schema25AddsOnlyIndexesAndKeepsEveryRow() async throws {
+        try await fixture { store, root in
+            let feed = try await store.insert(fetched(["done", "waiting", "failed"]))
+            _ = try await download(feed.episodes[0].id, store: store, root: root)
+            _ = try await store.requestDownload(episodeID: feed.episodes[1].id, directory: root)
+            let job = try #require(try await store.requestDownload(episodeID: feed.episodes[2].id, directory: root))
+            _ = try await store.beginDownloadAttempt(id: job.id)
+            _ = try await store.recordDownloadFailure(id: job.id, attempt: 1, failure: .http(404))
+            let log = try await store.downloadLog()
+            let jobs = try await store.downloadJobs(activeOnly: false)
+            try await store.close()
+            let url = root.appendingPathComponent("library.sqlite")
+            try RawLibrary.execute(url, """
+                DROP INDEX download_jobs_logged; DROP INDEX download_jobs_reset;
+                DROP INDEX download_jobs_file; PRAGMA user_version = 24;
+                """)
+            let before = try DerivedDataOracle.canonicalHashes(url, includingDerived: true)
+            let reader = try FeedLibraryStore(readingOnly: url)
+            #expect(try await reader.exportContents().downloadLog == log)
+            try await reader.close()
+            let schema = try DerivedSchema23Tests.schema(url)
+            // Block the last index. The earlier indexes and the version must roll back together.
+            try RawLibrary.execute(url, "CREATE TABLE download_jobs_file(id INTEGER)")
+            #expect(throws: FeedLibraryError.self) { try LibrarySQLite(url: url) }
+            try RawLibrary.execute(url, "DROP TABLE download_jobs_file")
+            #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
+            #expect(try DerivedSchema23Tests.schema(url) == schema)
+            let upgraded = try FeedLibraryStore(url: url)
+            #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["25"]])
+            #expect(try DerivedDataOracle.canonicalHashes(url, includingDerived: true) == before)
+            #expect(try await upgraded.downloadJobs(activeOnly: false) == jobs)
+            #expect(try await upgraded.downloadLog() == log)
+            try await upgraded.close()
+        }
+    }
+
     @Test func removalSurvivesRestartAndRetiresQueuePlaybackLogsMediaTranscriptAndSyncOnce() async throws {
         try await fixture { store, root in
             let feed = try await store.insert(fetched(["a", "b", "c"]))
@@ -442,3 +520,102 @@ struct RemovedEpisodeEffectsTests {
         func unload() { loadedID = nil; reading = nil; unloads += 1 }
     }
 }
+
+#if NTP_TEST_SEAMS
+extension RemovedEpisodeEffectsTests {
+    private final class HeldDownload: MediaTransferring {
+        let started = AsyncStream<Void>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+
+        func download(_ input: MediaDownloadRequest,
+                      progress: @escaping @Sendable (MediaDownloadProgress) -> Void) async throws -> MediaDownloadResult {
+            started.continuation.yield(())
+            for await _ in finish.stream { break }
+            try Task.checkCancellation()
+            try Data([1, 2, 3]).write(to: input.destination)
+            return .init(destination: input.destination, size: 3, validator: nil)
+        }
+    }
+
+    /// Measure the same actions in the same library with and without jobs kept for their files.
+    /// Observe transfers at the engine so waiting for them adds no database reads.
+    private func routineWork(retaining count: Int) async throws -> [String: StoreWork] {
+        var results: [String: StoreWork] = [:]
+        try await fixture { store, root in
+            let feed = try await store.insert(fetched(["tap", "batch"]))
+            let other = try await store.insert(fetched((1...512).map(String.init), source: "https://example.test/other"))
+            try await store.seedRetainedJobs(Array(other.episodes.prefix(count)), in: root, now: now)
+            let network = DownloadNetworkMonitor(startMonitoring: false)
+            network.update(.init(connected: true, metered: false, cellular: false))
+            let transfer = HeldDownload()
+            let coordinator = DownloadCoordinator(store: store, directory: root, transfer: transfer, network: network)
+            var starts = transfer.started.stream.makeAsyncIterator()
+            @MainActor func measure(_ name: String, _ action: @MainActor () async throws -> Void) async rethrows {
+                let before = await store.work
+                try await action()
+                results[name] = await store.work - before
+            }
+            let tap = feed.episodes[0], batch = feed.episodes[1]
+            try await measure("startup") { try await coordinator.start() }
+            try await measure("tap") {
+                _ = try await coordinator.request(episodeID: tap.id)
+                _ = await starts.next(isolation: MainActor.shared)
+            }
+            try await measure("poll") { try await coordinator.refresh() }
+            #expect(coordinator.jobs.count == 1)
+            let running = try #require(coordinator.activeJob(source: tap.details.media?.url))
+            await measure("completion") {
+                transfer.finish.continuation.yield(())
+                await coordinator.waitForRun(running.id)
+            }
+            #expect(try await store.downloadJob(id: running.id)?.state == .completed)
+            let file = try #require(try await store.episode(id: tap.id)?.userState.localFileURL)
+            try await measure("enqueue") {
+                try await coordinator.requestBatch(episodeID: batch.id)
+                _ = await starts.next(isolation: MainActor.shared)
+            }
+            try await measure("cancel") {
+                try await coordinator.cancel(episodeID: batch.id)
+                await coordinator.stop()
+            }
+            try await measure("log") { _ = try await store.downloadLog() }
+            // Maintenance reads every finished job, once every few days: outside the budget.
+            _ = try await store.pruneDownloadLog(beforeMilliseconds: .max)
+            try await measure("clear") { try await store.clearDownloadLog() }
+            #expect(try await store.downloadJobs(activeOnly: false).count == count + 1)
+            try await measure("remove") { _ = try await remove([batch.details.title!], from: feed, store: store) }
+            try await measure("cleanup") { try await owner(store).resume().value }
+            #expect(!FileManager.default.fileExists(atPath: file))
+        }
+        return results
+    }
+
+    @Test(.timeLimit(.minutes(1))) func routineDownloadHistoryBudget() async throws {
+        let base = try await routineWork(retaining: 0)
+        for (name, work) in try await routineWork(retaining: 512) {
+            let small = try #require(base[name])
+            print("Download work \(name) with 0 and 512 retained jobs: \(small) / \(work)")
+            #expect(work.recordsDecoded <= small.recordsDecoded + 8, "\(name): \(work) vs \(small)")
+            #expect(work.steps <= small.steps + 256, "\(name): \(work) vs \(small)")
+        }
+    }
+}
+
+private extension FeedLibraryStore {
+    func seedRetainedJobs(_ episodes: [LibraryEpisode], in root: URL, now: Date) throws {
+        try write(.local) {
+            for var episode in episodes {
+                let file = root.appendingPathComponent("episode-\(episode.id).media")
+                episode.userState.localFileURL = file.path
+                episode.userState.isDownloaded = true
+                try saveEpisode(episode, feedID: feedID(forEpisode: episode.id))
+                let job = LibraryDownloadJob(id: episode.id, episodeID: episode.id, source: episode.details.media!.url!,
+                    destination: file, enqueuedByDownload: true, createdAt: now, state: .completed, attempts: 1,
+                    updatedAt: now, logs: [])
+                try database.execute("INSERT INTO download_jobs(id,episode_id,source,active,record) VALUES (?,?,?,0,?)",
+                    [.integer(job.id), .integer(job.episodeID), .text(job.source), .blob(try JSONEncoder().encode(job))])
+            }
+        }
+    }
+}
+#endif

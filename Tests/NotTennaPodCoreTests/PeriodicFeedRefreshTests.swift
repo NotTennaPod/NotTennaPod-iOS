@@ -101,7 +101,7 @@ import Testing
             let periodic = try #require(try await reopened.beginPeriodicRefresh(now: now))
             #expect(periodic.id != manual.id)
             let check = try LibrarySQLite(url: file)
-            #expect(try check.scalar("PRAGMA user_version") == 24)
+            #expect(try check.scalar("PRAGMA user_version") == 25)
             #expect(try check.rows("PRAGMA foreign_key_check").isEmpty)
             try check.close(); try await reopened.close()
         }

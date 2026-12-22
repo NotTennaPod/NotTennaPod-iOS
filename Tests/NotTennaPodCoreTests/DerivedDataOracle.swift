@@ -77,9 +77,9 @@ enum DerivedDataOracle {
 
     /// The tables `canonicalHashes` covers: every table but SQLite's statistics and the derived ones (`sqlite_sequence`,
     /// the AUTOINCREMENT high-water marks, included).
-    static func canonicalTables(_ database: LibrarySQLite) throws -> [(name: String, rowid: Bool)] {
+    static func canonicalTables(_ database: LibrarySQLite, includingDerived: Bool) throws -> [(name: String, rowid: Bool)] {
         try database.rows("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_stat%' ORDER BY name").compactMap { row in
-            guard let name = row[0].text, !derivedTables.contains(name) else { return nil }
+            guard let name = row[0].text, includingDerived || !derivedTables.contains(name) else { return nil }
             return (name, !(row[1].text ?? "").uppercased().contains("WITHOUT ROWID"))
         }
     }
@@ -87,14 +87,14 @@ enum DerivedDataOracle {
     /// A SHA-256 of every row of every canonical table (`canonicalTables`), kept outside the database under test: each
     /// row's rowid (its identity, and the order readers such as the release ledger rely on) and typed values, in rowid
     /// order; a table without rowids by its key.
-    static func canonicalHashes(_ url: URL) throws -> [String: String] {
+    static func canonicalHashes(_ url: URL, includingDerived: Bool = false) throws -> [String: String] {
         let database = try connection(url)
         defer { try? database.close() }
         return try database.transaction(write: false) {
             var result: [String: String] = [:]
-            for (table, hasRowid) in try canonicalTables(database) {
+            for (table, hasRowid) in try canonicalTables(database, includingDerived: includingDerived) {
                 var columns = try database.rows("PRAGMA table_info(\"\(table)\")").compactMap { $0[1].text }
-                    .filter { !(derivedColumns[table]?.contains($0) ?? false) }.map { "\"\($0)\"" }
+                    .filter { includingDerived || !(derivedColumns[table]?.contains($0) ?? false) }.map { "\"\($0)\"" }
                 let order = hasRowid ? "rowid" : columns.joined(separator: ", ")
                 if hasRowid { columns.insert("rowid", at: 0) }
                 var hasher = SHA256()

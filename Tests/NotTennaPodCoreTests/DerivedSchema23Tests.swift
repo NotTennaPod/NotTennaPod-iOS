@@ -46,7 +46,7 @@ import Testing
         let store = try FeedLibraryStore(url: url)
         #expect(store.derivedReady)
         try await store.close()
-        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
+        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["25"]])
         #expect(try Self.derivedObjects(url) == Self.objects)
         try EpisodeListKeysTests.expectExact(url, "migrated")
     }
@@ -73,7 +73,7 @@ import Testing
         case .partial22: try DerivedDataOracle.makeSchema22(url, unfilledAfter: 300)
         }
         store = try FeedLibraryStore(url: url)
-        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["24"]])
+        #expect(try RawLibrary.rows(url, "PRAGMA user_version") == [["25"]])
         #expect(try Self.derivedObjects(url) == Self.objects, "\(fixture)")
         try DerivedDataOracle.write(url, "INSERT OR REPLACE INTO feed_refresh_memo(feed_id, details_generation) VALUES (?, 1)", [.integer(deleted.id)])
         #expect(store.derivedReady == (fixture == .complete22), "\(fixture)")

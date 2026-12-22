@@ -188,7 +188,7 @@ extension ServerProjector {
         // A covered row no binding or derivation names (a provisional release) waits too.
         if !protected.subtracting(merged).isEmpty { waits = true }
         // Rows without a merged identity that hold a download (a file or an active job): those a survivor may take.
-        let holding = try db.rows("SELECT id FROM episodes WHERE feed_id = ? AND (json_extract(CAST(record AS TEXT), '$.userState.isDownloaded') = 1 OR id IN (SELECT episode_id FROM download_jobs WHERE active = 1))",
+        let holding = try db.rows("SELECT id FROM episodes WHERE feed_id = ? AND (json_extract(CAST(record AS TEXT), '$.userState.isDownloaded') = 1 OR id IN (SELECT episode_id FROM download_jobs INDEXED BY download_active_source WHERE active = 1))",
                                   [.integer(feedID)]).compactMap { $0[0].integer }
         return ServerMergeRows(merge: merge, unmerged: holding.filter { !merged.contains($0) }, waits: waits,
                                token: try ServerMergeRows.token(db, feedID: feedID))

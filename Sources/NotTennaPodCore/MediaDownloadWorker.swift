@@ -191,7 +191,7 @@ public actor MediaDownloadWorker {
         for job in try await store.downloadJobs() where job.state == .transferring {
             _ = try await store.interruptDownload(id: job.id, attempt: job.attempts, now: clock())
         }
-        for job in try await store.downloadJobs(activeOnly: false) where job.fileResetRequired == true {
+        for job in try await store.downloadJobsAwaitingReset() {
             try Self.deleteIfPresent(job.destination)
             _ = try await store.acknowledgeDownloadFileReset(id: job.id, attempt: job.attempts)
         }

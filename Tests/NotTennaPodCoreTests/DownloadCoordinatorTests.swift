@@ -168,7 +168,8 @@ struct DownloadCoordinatorTests {
             #expect(try await coordinator.request(episodeID: 1) == .request(ignoreConstraints: false, showMobileNotice: false))
             _ = try await coordinator.request(episodeID: 1)
             try await waitUntil { try await store.episode(id: 1)?.userState.isDownloaded == true }
-            try await waitUntil { coordinator.jobs.first?.state == .completed }
+            try await waitUntil { coordinator.jobs.isEmpty }
+            #expect(try await store.downloadJobs(activeOnly: false).map(\.state) == [.completed])
             #expect(server.requests.count == 1)
             #expect(try await store.queue().map(\.id) == [1])
             let path = try #require(try await store.episode(id: 1)?.userState.localFileURL)

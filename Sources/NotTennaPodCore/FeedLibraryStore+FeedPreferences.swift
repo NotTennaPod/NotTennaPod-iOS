@@ -194,7 +194,7 @@ extension FeedLibraryStore {
                 guard let id = row[0].integer else { throw FeedLibraryError.corruptRecord }
                 return .init(id: .imported(id), feedID: log.feedID ?? 0, episodeID: log.episodeID, title: log.title, result: .imported(log))
             }
-            for job in try downloadJobs(activeOnly: false) where !(job.logs ?? []).isEmpty {
+            for job in try loggedDownloadJobs() {
                 let episode = try loadEpisode(job.episodeID)
                 let feedID = try feedID(forEpisode: job.episodeID)
                 entries += (job.logs ?? []).map { log in
@@ -223,7 +223,7 @@ extension FeedLibraryStore {
         try write(.local) {
             try database.execute("DELETE FROM refresh_log")
             try database.execute("DELETE FROM imported_download_log")
-            for var job in try downloadJobs(activeOnly: false) where !(job.logs ?? []).isEmpty {
+            for var job in try loggedDownloadJobs() {
                 job.logs = []
                 try saveDownloadJob(job)
             }
@@ -251,17 +251,17 @@ extension FeedLibraryStore {
                 try database.execute("DELETE FROM imported_download_log WHERE id = ?", [.integer(id)])
                 deleted += 1
             }
-            for var job in try downloadJobs(activeOnly: false) where !(job.logs ?? []).isEmpty {
+            for var job in try loggedDownloadJobs() {
                 let kept = try (job.logs ?? []).filter { try milliseconds($0.date) >= cutoff }
                 guard kept.count != job.logs?.count else { continue }
                 deleted += (job.logs?.count ?? 0) - kept.count
                 job.logs = kept
                 try saveDownloadJob(job)
             }
-            for job in try downloadJobs(activeOnly: false) where !job.state.isActive && (job.logs ?? []).isEmpty
-                && job.fileResetRequired != true {
-                guard try milliseconds(job.updatedAt) < cutoff else { continue }
-                if try loadEpisode(job.episodeID)?.userState.localFileURL == job.destination.path { continue }
+            for job in try settledDownloadJobs() where try milliseconds(job.updatedAt) < cutoff {
+                let path = try database.rows("SELECT json_extract(CAST(record AS TEXT), '$.userState.localFileURL') FROM episodes WHERE id = ?",
+                                             [.integer(job.episodeID)]).first?[0].text
+                if path == job.destination.path { continue }
                 try database.execute("DELETE FROM download_jobs WHERE id = ?", [.integer(job.id)])
             }
             try Task.checkCancellation()

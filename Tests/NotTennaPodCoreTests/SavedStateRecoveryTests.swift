@@ -361,7 +361,8 @@ import Testing
             #expect(coordinator.hasProcessWork)
             try await wait { coordinator.parkedForAccess == [job.id] && transfer.attempts.withLock { $0 } == 2 }
             coordinator.resumeParked()
-            try await wait { coordinator.jobs.first?.state == .completed }
+            try await wait { coordinator.jobs.isEmpty }
+            #expect(try await store.downloadJob(id: job.id)?.state == .completed)
             #expect(try await store.episode(id: 1)?.userState.isDownloaded == true)
             #expect(transfer.attempts.withLock { $0 } == 3 && coordinator.parkedForAccess.isEmpty && !coordinator.hasProcessWork)
         }
@@ -376,7 +377,9 @@ import Testing
             var delivered = false
             coordinator.beforeParking = { if !delivered { delivered = true; coordinator.resumeParked() } }
             _ = try await coordinator.request(episodeID: 1)
-            try await wait { coordinator.jobs.first?.state == .completed }
+            let job = try #require(coordinator.jobs.first)
+            try await wait { coordinator.jobs.isEmpty }
+            #expect(try await store.downloadJob(id: job.id)?.state == .completed)
             #expect(coordinator.parkedForAccess.isEmpty)
         }
         // Still denied, after two events during the unwind: exactly one retry, then parked.

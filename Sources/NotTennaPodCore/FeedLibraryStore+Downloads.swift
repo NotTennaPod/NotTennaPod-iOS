@@ -1,10 +1,70 @@
 import Foundation
 
+/// A new job starts as an empty blob until it has an id. Guard the JSON expressions so that
+/// placeholder and any unreadable older rows cannot prevent opening or updating the library.
+enum LibrarySchema25 {
+    static let logged = "CASE WHEN json_valid(CAST(record AS TEXT)) THEN coalesce(json_array_length(CAST(record AS TEXT), '$.logs'), 0) > 0 ELSE 1 END"
+    static let reset = "CASE WHEN json_valid(CAST(record AS TEXT)) THEN json_extract(CAST(record AS TEXT), '$.fileResetRequired') IS 1 ELSE 1 END"
+
+    // A URL's last component narrows ownership checks. Escaped or ambiguous names always
+    // participate. Swift compares standardized paths before deciding whether to unlink.
+    static let fileName: String = {
+        let url = "json_extract(CAST(record AS TEXT), '$.destination')"
+        let name = "substr(\(url), length(rtrim(\(url), replace(\(url), '/', ''))) + 1)"
+        return """
+            CASE WHEN json_valid(CAST(record AS TEXT)) THEN
+                CASE WHEN \(url) NOT GLOB '*[?#;]*' AND instr(\(name), '%') = 0 THEN \(name) ELSE '' END
+            ELSE '' END
+            """
+    }()
+
+    static let indexes = [
+        "CREATE INDEX IF NOT EXISTS download_jobs_logged ON download_jobs(id) WHERE \(logged)",
+        "CREATE INDEX IF NOT EXISTS download_jobs_reset ON download_jobs(id) WHERE \(reset)",
+        "CREATE INDEX IF NOT EXISTS download_jobs_file ON download_jobs(\(fileName))",
+    ]
+}
+
 /// Download jobs.
 extension FeedLibraryStore {
     public func downloadJobs(activeOnly: Bool = true) throws -> [LibraryDownloadJob] {
-        try database.rows("SELECT id, episode_id, source, active, record FROM download_jobs" + (activeOnly ? " WHERE active = 1" : "") + " ORDER BY id")
+        try readJobs(activeOnly ? "INDEXED BY download_active_source WHERE active = 1" : "")
+    }
+
+    private func readJobs(_ selection: String, _ values: [LibrarySQLValue] = []) throws -> [LibraryDownloadJob] {
+        try database.rows("SELECT id, episode_id, source, active, record FROM download_jobs \(selection) ORDER BY id", values)
             .map(decodeDownloadJob)
+    }
+
+    func loggedDownloadJobs() throws -> [LibraryDownloadJob] {
+        // Read-only exports can open a library that has not migrated yet.
+        let index = readOnly ? "" : "INDEXED BY download_jobs_logged"
+        return try readJobs("\(index) WHERE \(LibrarySchema25.logged)")
+    }
+
+    func downloadJobsAwaitingReset() throws -> [LibraryDownloadJob] {
+        try readJobs("INDEXED BY download_jobs_reset WHERE \(LibrarySchema25.reset)")
+    }
+
+    /// Finished jobs without a log entry or a pending file reset, for the maintenance pass every few days.
+    func settledDownloadJobs() throws -> [LibraryDownloadJob] {
+        try readJobs("WHERE active = 0 AND NOT (\(LibrarySchema25.logged)) AND NOT (\(LibrarySchema25.reset))")
+    }
+
+    func downloadJobs(episodes: Set<Int64>) throws -> [LibraryDownloadJob] {
+        let list = ContractJSON.array(episodes.sorted().map(ContractJSON.integer)).canonicalText
+        return try readJobs("INDEXED BY download_jobs_by_episode WHERE episode_id IN (SELECT value FROM json_each(?))", [.text(list)])
+    }
+
+    func downloadJobs(naming files: [URL]) throws -> [LibraryDownloadJob] {
+        var names: Set<String> = ["", ".", ".."]
+        for file in files {
+            let name = file.standardizedFileURL.lastPathComponent
+            names.insert(name)
+            names.insert(name + ".transcript")
+        }
+        let list = ContractJSON.array(names.sorted().map(ContractJSON.string)).canonicalText
+        return try readJobs("INDEXED BY download_jobs_file WHERE \(LibrarySchema25.fileName) IN (SELECT value FROM json_each(?))", [.text(list)])
     }
 
     public func requestDownload(episodeID: Int64, directory: URL, enqueue: Bool = true,
@@ -35,8 +95,7 @@ extension FeedLibraryStore {
             // available for its next request, as DownloadRequestCreator does on Android.
             var retained: LibraryDownloadJob?
             if let file = episode.userState.localFileURL,
-               let previous = try database.rows("SELECT id, episode_id, source, active, record FROM download_jobs WHERE episode_id = ? ORDER BY id",
-                                                [.integer(episodeID)]).map(decodeDownloadJob).last(where: {
+               let previous = try downloadJobs(episodes: [episodeID]).last(where: {
                    $0.episodeID == episodeID && $0.state == .cancelled && $0.destination.path == file
                        && $0.source.utf16.elementsEqual(source.utf16)
                }), let attributes = try? FileManager.default.attributesOfItem(atPath: file),

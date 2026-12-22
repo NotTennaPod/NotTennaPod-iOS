@@ -723,7 +723,7 @@ public struct LibraryKeep {
         for row in try database.rows("SELECT json_extract(CAST(record AS TEXT), '$.userState.localFileURL') FROM episodes WHERE json_extract(CAST(record AS TEXT), '$.userState.localFileURL') IS NOT NULL") {
             if let path = row[0].text, path.hasPrefix(prefix) { files.insert(String(path.dropFirst(prefix.count))) }
         }
-        for row in try database.rows("SELECT record FROM download_jobs WHERE active = 1") {
+        for row in try database.rows("SELECT record FROM download_jobs INDEXED BY download_active_source WHERE active = 1") {
             guard let data = row[0].data, let job = try? JSONDecoder().decode(LibraryDownloadJob.self, from: data) else { continue }
             let path = job.destination.standardizedFileURL.path
             if path.hasPrefix(prefix) { files.insert(String(path.dropFirst(prefix.count))) }

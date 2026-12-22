@@ -168,7 +168,7 @@ final class LibrarySQLite {
                     try execute("PRAGMA user_version = 1")
                 } else {
                     guard applicationID == 1_095_782_212 else { throw FeedLibraryError.foreignDatabase }
-                    guard (1...24).contains(version) else { throw FeedLibraryError.unsupportedSchema(version) }
+                    guard (1...25).contains(version) else { throw FeedLibraryError.unsupportedSchema(version) }
                 }
                 if try scalar("PRAGMA user_version") == 1 {
                     try execute("CREATE TABLE queue (position INTEGER PRIMARY KEY, episode_id INTEGER NOT NULL UNIQUE REFERENCES episodes(id) ON DELETE CASCADE)")
@@ -367,6 +367,10 @@ final class LibrarySQLite {
                     // GUID-less episode of a standalone library's remote feed flagged once.
                     try LibrarySchema24.migrate(self)
                     try execute("PRAGMA user_version = 24")
+                }
+                if try scalar("PRAGMA user_version") == 24 {
+                    for index in LibrarySchema25.indexes { try execute(index) }
+                    try execute("PRAGMA user_version = 25")
                 }
             }
             try LibraryOwnedPaths.normalize(self, folder: ownedRoot ?? url.deletingLastPathComponent())

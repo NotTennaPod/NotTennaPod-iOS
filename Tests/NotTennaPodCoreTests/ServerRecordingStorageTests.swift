@@ -22,7 +22,7 @@ import Testing
         let before = try fixture.libraryRows()
         let reopened = try FeedLibraryStore(url: fixture.url)
         // Schema 19, then schema 20's library tables (PROTOCOL §15.2), then schema 21's derived tables (narrowed by 23).
-        #expect(try fixture.rows("PRAGMA user_version") == [["24"]])
+        #expect(try fixture.rows("PRAGMA user_version") == [["25"]])
         #expect(try fixture.rows("PRAGMA application_id") == [["1095782212"]])
         // A schema-19 library made before the owed table existed gets it at open, without other changes.
         try await reopened.close()

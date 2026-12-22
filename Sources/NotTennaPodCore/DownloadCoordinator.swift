@@ -18,7 +18,12 @@ public final class DownloadCoordinator {
         case attemptFailed(DownloadFailureReport)
         case storageError
     }
-    public private(set) var jobs: [LibraryDownloadJob] = []
+    /// Only waiting and transferring jobs. Finished jobs belong to the log and file ownership queries.
+    public private(set) var jobs: [LibraryDownloadJob] = [] {
+        didSet { bySource = Dictionary(uniqueKeysWithValues: jobs.map { (Array($0.source.utf8), $0) }) }
+    }
+    // Match the active-source index byte for byte, including distinct spellings of the same Unicode text.
+    private var bySource: [[UInt8]: LibraryDownloadJob] = [:]
     /// Jobs parked because saved state they need could not be reached (before the first unlock): waiting, not work
     /// that needs the process (`hasProcessWork`), and started again once by `resumeParked()`.
     public private(set) var parkedForAccess: Set<Int64> = []
@@ -54,6 +59,7 @@ public final class DownloadCoordinator {
     private var polling: Task<Void, Never>?
 #if NTP_TEST_SEAMS
     var isPolling: Bool { polling != nil }
+    func waitForRun(_ id: Int64) async { await tasks[id]?.value }
 #endif
 
     public init(store: FeedLibraryStore, directory: URL, transfer: any MediaTransferring = MediaDownloadTransfer(),
@@ -99,7 +105,7 @@ public final class DownloadCoordinator {
                 startup = Task { [worker, store, directory] in
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                     try await worker.recoverStoppedForegroundWork()
-                    return try await store.downloadJobs(activeOnly: false)
+                    return try await store.downloadJobs()
                 }
             }
             do {
@@ -112,7 +118,7 @@ public final class DownloadCoordinator {
                 throw error
             }
         }
-        for job in jobs where job.state.isActive { launch(job.id) }
+        for job in jobs { launch(job.id) }
         publish(.stateChanged)
     }
 
@@ -130,18 +136,18 @@ public final class DownloadCoordinator {
 
     /// Whether any active job needs the process now: a job parked for access does not, so background time held for
     /// downloads is released while it waits.
-    public var hasProcessWork: Bool { jobs.contains { $0.state.isActive && !parkedForAccess.contains($0.id) } }
+    public var hasProcessWork: Bool { jobs.contains { !parkedForAccess.contains($0.id) } }
 
     /// Protected data became available or a scene became active: each job parked for access gets one new attempt.
     public func resumeParked() {
         accessEvents.count.withLock { $0 += 1 }
-        for job in jobs where parkedForAccess.contains(job.id) && job.state.isActive && tasks[job.id] == nil { launch(job.id) }
-        parkedForAccess.formIntersection(jobs.filter(\.state.isActive).map(\.id))
+        for job in jobs where parkedForAccess.contains(job.id) && tasks[job.id] == nil { launch(job.id) }
+        parkedForAccess.formIntersection(jobs.map(\.id))
     }
 
     public func activeJob(source: String?) -> LibraryDownloadJob? {
         guard let source else { return nil }
-        return jobs.first { $0.state.isActive && $0.source.utf16.elementsEqual(source.utf16) }
+        return bySource[Array(source.utf8)]
     }
 
     public func request(episodeID: Int64) async throws -> DownloadActionPolicy.Decision {
@@ -188,7 +194,10 @@ public final class DownloadCoordinator {
         guard let episode = try await store.episode(id: episodeID) else { throw FeedLibraryError.missingEpisode(episodeID) }
         try await refresh()
         guard let job = activeJob(source: episode.details.media?.url) else { return }
+        let run = tasks[job.id]
         _ = try await worker.cancel(id: job.id, callerEpisodeID: episodeID)
+        // Let the cancelled run publish its final read before publishing the cancellation.
+        await run?.value
         try await refresh()
         publish(.libraryChanged)
     }
@@ -252,16 +261,8 @@ public final class DownloadCoordinator {
     }
 
     public func refresh() async throws {
-        let current = try await store.downloadJobs(activeOnly: false)
+        let current = try await store.downloadJobs()
         if jobs != current { jobs = current; publish(.stateChanged) }
-    }
-
-    /// The poll reads only active rows (job history grows with every download ever made) and
-    /// rereads everything only when an active job changed, so `jobs` stays complete.
-    private func refreshActive() async throws -> [LibraryDownloadJob] {
-        let active = try await store.downloadJobs(activeOnly: true)
-        if active != jobs.filter({ $0.state.isActive }) { try await refresh() }
-        return active
     }
 
     private func enqueue(_ episodeID: Int64, ignoreConstraints: Bool, automatic: Bool = false) async throws {
@@ -345,8 +346,8 @@ public final class DownloadCoordinator {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, !self.tasks.isEmpty else { return }
-                let active: [LibraryDownloadJob]
-                do { active = try await self.refreshActive() } catch { self.publish(.storageError); continue }
+                do { try await self.refresh() } catch { self.publish(.storageError); continue }
+                let active = self.jobs
                 var latest: [Int64: MediaDownloadProgress] = [:]
                 for job in active where job.state == .transferring {
                     latest[job.id] = self.progressBuffers[job.id]?.value.withLock { $0 }

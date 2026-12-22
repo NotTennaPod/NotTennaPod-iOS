@@ -51,8 +51,10 @@ struct DownloadsScreenViewTests {
                 #expect(button.accessibilityValue == Appearance.text("queued_label"))
                 let ring = try #require(button.subviews.compactMap { $0 as? DownloadRingView }.first)
                 #expect(ring.indeterminate)
+                let queued = try #require(downloads.jobs.first { $0.episodeID == 5 })
                 button.sendActions(for: .touchUpInside)
-                try await wait { downloads.jobs.first { $0.episodeID == 5 }?.state == .cancelled }
+                try await wait { !downloads.jobs.contains { $0.id == queued.id } }
+                #expect(try await store.downloadJob(id: queued.id)?.state == .cancelled)
                 #expect(server.requests.count == 4)
             }
             await downloads.stop(); try await store.close()
