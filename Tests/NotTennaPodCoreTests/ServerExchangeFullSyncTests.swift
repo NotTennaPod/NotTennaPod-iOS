@@ -228,6 +228,25 @@ import Testing
         }
     }
 
+    /// A paused, never-played episode moved 120 s on, another played since: no fact carries that position (PROTOCOL §8: it is this
+    /// phone's resume point) and the server keeps its own, so a rebuild of the library and a Force full synchronization keep the 120 s.
+    @Test func aPausedSeekStaysThroughARebuildAndForceFullSynchronization() async throws {
+        try await ExchangeWorld.run { world in
+            let (a, _, _, ids, _) = try await ServerExchangeConcurrencyTests.twoPhones(world)
+            let player = StorePlayer(a.store, realTime: ())
+            try await player.load(ids[0])
+            let chosen = player.position + 120_000
+            try await player.seek(to: chosen); try await player.pause()
+            try await player.load(ids[1])
+            await a.exchange()
+            let differences = try await ServerChangeSetCaptureTests.rebuildDifferences(a)
+            #expect(differences.isEmpty, "\(differences.prefix(3))")
+            await a.engine.requestFullSynchronization()
+            _ = await a.engine.exchange(full: true)
+            #expect(try await a.store.episode(id: ids[0])?.userState.positionMilliseconds == chosen)
+        }
+    }
+
     /// A server library's own listening not sent yet (session facts still in the outbox) is never undone by a
     /// repair: the resume position and last played stay, shown by those facts. While the player saves, a repair of the
     /// playing podcast is published anyway: its switch re-projects the playing episode the saves touched (PROTOCOL §6.8), which
@@ -294,38 +313,34 @@ import Testing
         }
     }
 
-    static let crashPoints = ["full.spooled", "full.staged", "full.built", "full.base", "full.written", "full.published"]
-
-    @Test(arguments: crashPoints) func aCrashAtEveryStepLeavesNothingHalfDone(point: String) async throws {
+    /// The process dies at each step of a repair in turn: until its switch committed nothing of it shows, each relaunch goes
+    /// on, and a change made before it is sent.
+    @Test func aCrashAtEveryStepLeavesNothingHalfDone() async throws {
         try await ExchangeWorld.run { world in
             let (a, _, one, two) = try await Self.world(world)
             try await a.store.setFavorite(episodeID: one[2], favorite: true)
             await a.exchange()
             try await Self.corrupt(a, one: one, two: two)
-            let wrong = try await a.view()
+            var wrong = try await a.view()
             let base = try a.rows("SELECT count(*), coalesce(sum(length(value)), 0) FROM ntp_records")
             // A later action, still unsent when the repair starts: it is pushed first, and never lost.
             try await a.store.setFavorite(episodeID: one[3], favorite: true)
-            await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
-            let crashed = await a.engine.exchange(full: true)
-            #expect(crashed.error == "InjectedCrash()", "\(point)")
-            if point != "full.published" {
-                var expected = wrong
-                let wire = try #require(try await a.store.wireEpisodeForTesting(one[3]))
-                expected.episodes[wire]?.favorite = true
-                #expect(try await a.view() == expected, "\(point): nothing of the repair is visible")
+            wrong.episodes[try #require(try await a.store.wireEpisodeForTesting(one[3]))]?.favorite = true
+            for point in ["full.spooled", "full.staged", "full.built", "full.base", "full.written", "full.published"] {
+                await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
+                #expect(await a.engine.exchange(full: true).error == "InjectedCrash()", "\(point)")
+                if point != "full.published" { #expect(try await a.view() == wrong, "\(point): nothing of the repair is visible") }
                 if point == "full.spooled" {
                     #expect(try a.rows("SELECT count(*), coalesce(sum(length(value)), 0) FROM ntp_records") == base, "\(point): the base is unchanged")
                 }
+                try await a.relaunch()
             }
-            try await a.relaunch()
-            let report = await a.engine.exchange(full: true)
-            #expect(report.reprojected || point == "full.published", "\(point): \(String(describing: report.error))")
+            await a.engine.exchange(full: true)
             await a.exchange()
-            #expect(try await a.store.serverUnsentChanges() == 0, "\(point): the favorite was sent")
-            try await Self.expectRepaired(world, a, point)
+            #expect(try await a.store.serverUnsentChanges() == 0, "the favorite was sent")
+            try await Self.expectRepaired(world, a, "after every crash")
             let staging = try FileManager.default.contentsOfDirectory(atPath: try #require(a.location.staging).path)
-            #expect(!staging.contains { $0.hasPrefix("full") }, "\(point): no staging left: \(staging)")
+            #expect(!staging.contains { $0.hasPrefix("full") }, "no staging left: \(staging)")
         }
     }
 }

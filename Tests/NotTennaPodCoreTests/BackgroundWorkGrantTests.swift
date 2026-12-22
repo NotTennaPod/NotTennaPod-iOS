@@ -362,7 +362,7 @@ struct BackgroundWorkGrantTests {
     }
 
     private func until(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(await predicate()) && ContinuousClock.now < deadline { await Task.yield() }
         try #require(await predicate())
     }

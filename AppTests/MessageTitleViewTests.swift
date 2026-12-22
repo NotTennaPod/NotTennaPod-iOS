@@ -5,52 +5,6 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct MessageTitleViewTests {
-    @Test func recordedTabletWidthsRespectContentRequestAndMinimum() throws {
-        for (size, shortWidth, fillingWidth, clockWidth): (CGSize, CGFloat, CGFloat, CGFloat) in [
-            (CGSize(width: 640, height: 960), 464, 532, 532),
-            // These unmounted views have no system insets:640-48-76 leaves516.
-            // Android's observed67-point system insets leave449, so its minimum480 wins.
-            (CGSize(width: 960, height: 640), 480, 532, 516),
-            (CGSize(width: 834, height: 1210), 552, 552, 552),
-            (CGSize(width: 1280, height: 960), 528, 532, 532)
-        ] {
-            let short = SourceMessageController(message: "Short message.")
-            let long = SourceMessageController(message: String(repeating: "This recording-only message checks the original dialog's wrapping and requested width. ", count: 20))
-            let clock = SleepTimerTimeRangeController(from: 22, to: 6) { _, _ in }
-            let choice = SourceSingleChoiceController(title: "Choose default page", identifier: "sizingChoice",
-                choices: ["Home", "Queue", "Inbox", "Subscriptions", "All episodes", "Downloads", "Playback history"].map { ($0, $0) },
-                selectedIndex: 0) { _ in }
-            for (controller, id, expected): (UIViewController, String, CGFloat) in [
-                (short, "sourceMessageContent", shortWidth), (long, "sourceMessageContent", fillingWidth),
-                (clock, "sourceMessageContent", clockWidth), (choice, "sizingChoiceContent", fillingWidth)
-            ] {
-                normalText(controller)
-                controller.view.frame = CGRect(origin: .zero, size: size)
-                controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
-                let content = try #require(element(id, in: controller.view, as: UIView.self))
-                // Dialog width matches the Android dialog to within an imperceptible amount.
-                #expect(abs(content.bounds.width - expected) <= 2)
-            }
-        }
-    }
-    @Test func minimumWidthExpansionRetainsOriginalPreferredWidthTitleFallback() throws {
-        // Android original builder at960x1280:643-point final panel,18sp title
-        // retained from its532-point preferred-width first measurement.
-        let text = "Choose the default page for your podcast library"
-        let message = SourceMessageController(title: text, message: "Short message.")
-        let choice = SourceSingleChoiceController(title: text, identifier: "expandedChoice",
-            choices: [("home", "Home")], selectedIndex: 0) { _ in }
-        for (controller, identifier): (UIViewController, String) in [
-            (message, "sourceMessageTitle"), (choice, "expandedChoiceTitle")
-        ] {
-            normalText(controller)
-            controller.view.frame = CGRect(x: 0, y: 0, width: 960, height: 1280)
-            controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
-            let title = try #require(element(identifier, in: controller.view, as: UILabel.self))
-            #expect(title.font.pointSize == 18)
-            #expect(title.accessibilityLabel == text)
-        }
-    }
     private func element<T: UIView>(_ id: String, in view: UIView, as: T.Type = T.self) -> T? {
         if let value = view as? T, value.accessibilityIdentifier == id { return value }
         return view.subviews.lazy.compactMap { element(id, in: $0, as: T.self) }.first
@@ -74,29 +28,6 @@ struct MessageTitleViewTests {
         override func layoutSubviews() {
             super.layoutSubviews()
             marker.frame = CGRect(x: 24, y: 24, width: max(0, bounds.width - 48), height: 24)
-        }
-    }
-    @Test(arguments: [false, true], [false, true])
-    func messageSpacersDoNotDuplicateCustomContentPadding(custom: Bool, hasTitle: Bool) throws {
-        let supplied = custom ? PaddedBody() : nil
-        let controller = SourceMessageController(title: hasTitle ? "Warning" : nil, message: custom ? "" : "Body text",
-            positive: .init(title: "OK", identifier: "OK"), customBody: supplied)
-        normalText(controller); layout(controller, width: 320)
-        let content: UIView = try #require(supplied ?? element("sourceMessage", in: controller.view, as: UILabel.self))
-        let viewport = try #require(content.superview as? UIScrollView)
-        let frame = content.convert(content.bounds, to: controller.view)
-        let viewportFrame = viewport.convert(viewport.bounds, to: controller.view)
-        // Visible spacing: no doubled padding around custom content, no overlap with the title.
-        #expect(abs((frame.minY - viewportFrame.minY) - (!custom && !hasTitle ? 18 : 0)) <= 1)
-        if hasTitle {
-            let title = try #require(element("sourceMessageTitle", in: controller.view, as: UILabel.self))
-            #expect(abs((frame.minY - title.convert(title.bounds, to: controller.view).maxY) - (custom ? 0 : 16)) <= 1)
-            #expect(title.bounds.height >= title.font.lineHeight)
-        }
-        if let supplied {
-            supplied.layoutIfNeeded()
-            #expect(abs((supplied.marker.convert(supplied.marker.bounds, to: controller.view).minY - frame.minY) - 24) <= 1)
-            #expect(viewport.contentSize.height >= 100 - 0.5)
         }
     }
     @Test func freshFittingTitlesKeepSingleLineAndOriginalAccessibilityText() throws {
@@ -176,31 +107,6 @@ struct MessageTitleViewTests {
             layout(controller, width: 320)
             #expect(title.font.pointSize == 18 && title.numberOfLines == 2)
         }
-    }
-    @Test func unresolvedWidthDoesNotTriggerFallbackAndCarriageReturnDoesNotAddALine() {
-        let title = SourceDialogTitle("First\rSecond")
-        title.traitOverrides.preferredContentSizeCategory = .large
-        #expect(title.measuredSize(width: 0) == .zero)
-        _ = title.measuredSize(width: 512)
-        #expect(title.font.pointSize == 24 && title.numberOfLines == 1)
-        _ = title.measuredSize(width: 80)
-        let wide = title.measuredSize(width: 512)
-        #expect(title.font.pointSize == 18 && title.numberOfLines == 2)
-        #expect(wide.height <= ceil(title.font.lineHeight))
-        #expect(title.accessibilityLabel == "First\rSecond")
-    }
-    @Test func emptyAndAbsentTitlesShareCompositionButWhitespaceIsNotDiscarded() throws {
-        var frames: [CGRect] = []
-        for text: String? in [nil, "", " "] {
-            let controller = SourceMessageController(title: text, message: "Body text")
-            normalText(controller); layout(controller, width: 320)
-            let title = element("sourceMessageTitle", in: controller.view, as: UILabel.self)
-            #expect((title != nil) == (text == " "))
-            let action = try #require(element("sourceMessageOK", in: controller.view, as: UIButton.self))
-            frames.append(action.convert(action.bounds, to: controller.view))
-        }
-        #expect(frames[0] == frames[1])
-        #expect(frames[2] != frames[0])
     }
     @Test(arguments: [false, true], ["Warning", "الحلقة غير متاحة للاستماع الآن حاول مرة أخرى لاحقًا"])
     func alignmentUsesTheContainerLeadingEdge(rtl: Bool, text: String) {

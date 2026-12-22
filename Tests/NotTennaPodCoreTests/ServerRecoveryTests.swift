@@ -146,24 +146,6 @@ import Testing
         }
     }
 
-    /// A's password was changed after the backup: the restore signs out every device of the account (the change may have
-    /// been made to lock one out), and each signs in again with the new password, which the restore kept. Nothing is lost.
-    @Test func aRestoreAcrossAPasswordChangeAsksEveryDeviceToSignInAgain() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, b, wires, backup) = try await Self.changesAfterTheBackup(world)
-            try await a.store.setFavorite(episodeID: try #require(try await a.store.localEpisodeForTesting(wire: wires[2])), favorite: true)
-            _ = try await world.send(as: a, "POST", "v1/account/password", ["current": "alice-password-1", "new": "alice-password-2"])
-            try await world.restore(backup)
-            for phone in [b, a] {
-                #expect(await phone.engine.exchange().pause == .signIn, "\(phone.name) asks to sign in again")
-                try await phone.signInAgain(password: "alice-password-2")
-                await phone.exchange()
-            }
-            try await world.converge([a, b], "password", password: "alice-password-2")
-            try await Self.showsEveryChange([a, b], wires)
-        }
-    }
-
     /// A backup restored onto a new data folder (a new machine) has no record of what was signed out since: every device
     /// asks to sign in again, and then recovers everything.
     @Test func aRestoreOntoANewDataFolderAsksEveryDeviceToSignInAgain() async throws {
@@ -227,12 +209,11 @@ import Testing
         }
     }
 
-    /// A crash (a failure after a commit, before the next step) at every step of the recovery handoff: the transition
-    /// (PROTOCOL §6.11–3), the recovery snapshot, inventory, upload, catch-up and finish. After a relaunch the recovery
-    /// resumes from the live database, finishes once, and every device converges.
-    @Test(arguments: ["recovery.started", "transition.token", "transition.issued", "transition.committed", "recovery.opened",
-                      "recovery.inventoried", "recovery.upload.response", "recovery.uploaded", "recovery.caught_up", "recovery.finish"])
-    func aCrashAtEveryRecoveryStepResumes(point: String) async throws {
+    /// A crash (a failure after a commit, before the next step), one after another, at every step of the recovery handoff: the transition
+    /// (PROTOCOL §6.11–3), the recovery snapshot, inventory, upload, catch-up and finish. After each relaunch the recovery
+    /// resumes from the live database, finishes once, and every device converges. (A transition that died with its token saved is not
+    /// issued again: `ServerCopiesTests.aCrashAtEveryHandoffStepOfACopyResumes` dies at "transition.issued".)
+    @Test func aCrashAtEveryRecoveryStepResumes() async throws {
         try await ExchangeWorld.run { world in
             let (a, ids) = try await Copies.subscribed(world)
             let b = try await world.device("B")
@@ -243,18 +224,16 @@ import Testing
             await b.exchange()
             try await a.store.markEpisodePlayed(episodeID: ids[3], played: true)
             try await world.restore(backup)
-            await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
-            let crashed = await a.engine.exchange()
-            #expect(crashed.error == "InjectedCrash()", "\(point): \(crashed.error ?? "no crash") \(String(describing: crashed.pause))")
-            try await a.relaunch()
+            try await a.exchange(dyingAt: ["recovery.started", "transition.token", "transition.committed", "recovery.opened",
+                                           "recovery.inventoried", "recovery.upload.response", "recovery.uploaded", "recovery.caught_up", "recovery.finish"])
             await a.exchange()
             let recovery = try #require(try await Self.recovery(a))
-            #expect(recovery.finished && recovery.complete == true, "\(point): \(recovery)")
+            #expect(recovery.finished && recovery.complete == true, "\(recovery)")
             _ = try await Self.recover(b)
-            try await world.converge([a, b], point)
+            try await world.converge([a, b], "every step")
             let view = try await b.view()
-            #expect(view.episodes[try #require(try await a.store.wireEpisodeForTesting(ids[0]))]?.favorite == true, "\(point)")
-            #expect(view.episodes[try #require(try await a.store.wireEpisodeForTesting(ids[3]))]?.playState == .played, "\(point)")
+            #expect(view.episodes[try #require(try await a.store.wireEpisodeForTesting(ids[0]))]?.favorite == true)
+            #expect(view.episodes[try #require(try await a.store.wireEpisodeForTesting(ids[3]))]?.playState == .played)
         }
     }
 

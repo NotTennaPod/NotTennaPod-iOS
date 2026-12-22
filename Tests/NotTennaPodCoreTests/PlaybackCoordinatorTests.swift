@@ -644,7 +644,7 @@ struct PlaybackCoordinatorTests {
             #expect(player.phase == .awaitingStreamingConfirmation && player.pendingStreamingEpisodeID == 1)
             #expect(player.sample?.positionMilliseconds == 42_000 && !player.wantsPlayback && engine.generation == nil)
             #expect(try await store.episode(id: 1)?.userState.positionMilliseconds == 42_000, "the listening is kept")
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while asked.ids.isEmpty, ContinuousClock.now < deadline { await Task.yield() }
             #expect(asked.ids == [1])
             try await player.play()
@@ -711,7 +711,7 @@ struct PlaybackCoordinatorTests {
             // Always release the first observation even if an assertion throws, so
             // the coordinator's queued cleanup can run.
             defer { network.update(.init(connected: false, metered: true, cellular: true)) }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while network.pendingObservationCount == 0 && ContinuousClock.now < deadline { await Task.yield() }
             try #require(network.pendingObservationCount == 1)
             #expect(try await store.queue().isEmpty)
@@ -2342,7 +2342,7 @@ struct PlaybackCoordinatorTests {
     }
 
     private func waitForRecovery(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !condition() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition())
     }

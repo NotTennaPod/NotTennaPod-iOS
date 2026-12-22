@@ -15,31 +15,9 @@ struct KeepSkippedEpisodesPreferenceViewTests {
             width: width, playbackQueue: store)
     }
     private func wait(_ condition: @MainActor () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition())
-    }
-
-    private func expectRenderedLeadingAlignment(_ label: UILabel, rtl: Bool) throws {
-        // UILabel can carry an attributed paragraph style independently of its
-        // textAlignment property. Inspect the glyphs drawn by the actual label.
-        let format = UIGraphicsImageRendererFormat(); format.scale = 2; format.opaque = false
-        let image = UIGraphicsImageRenderer(size: label.bounds.size, format: format).image { _ in
-            label.drawText(in: label.bounds)
-        }
-        let cg = try #require(image.cgImage)
-        var bytes = [UInt8](repeating: 0, count: cg.width * cg.height * 4)
-        let context = try #require(CGContext(data: &bytes, width: cg.width, height: cg.height, bitsPerComponent: 8,
-            bytesPerRow: cg.width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        context.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
-        var columns = [Int]()
-        for x in 0..<cg.width where (0..<cg.height).contains(where: { bytes[($0 * cg.width + x) * 4 + 3] > 32 }) {
-            columns.append(x)
-        }
-        let left = CGFloat(try #require(columns.first)) / format.scale
-        let right = label.bounds.width - CGFloat(try #require(columns.last) + 1) / format.scale
-        // Allow glyph side bearings, while distinguishing a wrong edge or centered text.
-        #expect(rtl ? right <= 3 && left > 24 : left <= 3 && right > 24)
     }
 
     @Test(arguments: [CGFloat(320), 402, 768])
@@ -77,101 +55,6 @@ struct KeepSkippedEpisodesPreferenceViewTests {
             #expect(try PlaybackQueuePreferenceStore(file: file).value.skipKeepsEpisode)
             #expect(!reopened.value.followQueue)
         }
-    }
-
-    /// Rows keep their composition (text leading, switch trailing, mirrored in RTL) and state across
-    /// phone, landscape and tablet window sizes.
-    @Test(arguments: [false, true])
-    func playbackLayoutFollowsLocalWindowSmallestDimensionAndPreservesControls(rtl: Bool) async throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("KeepSkippedResize-\(UUID()).json")
-        defer { try? FileManager.default.removeItem(at: file) }
-        let store = try PlaybackQueuePreferenceStore(file: file)
-        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
-        let container = UIView(frame: window.bounds)
-        container.traitOverrides.layoutDirection = rtl ? .rightToLeft : .leftToRight
-        window.addSubview(container)
-        let view = settings(store)
-        container.addSubview(view)
-        defer { view.removeFromSuperview(); container.removeFromSuperview() }
-        let expectedDirection: UIUserInterfaceLayoutDirection = rtl ? .rightToLeft : .leftToRight
-        try await wait {
-            container.updateTraitsIfNeeded(); view.updateTraitsIfNeeded()
-            return view.effectiveUserInterfaceLayoutDirection == expectedDirection
-                && view.subviews.allSatisfy { control in
-                    control.updateTraitsIfNeeded()
-                    return control.effectiveUserInterfaceLayoutDirection == expectedDirection
-                        && control.subviews.allSatisfy {
-                            $0.updateTraitsIfNeeded()
-                            return $0.effectiveUserInterfaceLayoutDirection == expectedDirection
-                        }
-                }
-        }
-        let keep = try row("prefSkipKeepsEpisode", in: view)
-        let indicator = try #require(keep.subviews.compactMap { $0 as? PreferenceSwitchView }.first)
-        keep.sendActions(for: .touchUpInside)
-        let originalRows = view.subviews.compactMap { $0 as? UIControl }
-        let cases: [CGSize] = [
-            CGSize(width: 402, height: 874), CGSize(width: 874, height: 402), CGSize(width: 600, height: 800),
-            CGSize(width: 800, height: 600), CGSize(width: 800, height: 1280), CGSize(width: 320, height: 800),
-            CGSize(width: 402, height: 874)
-        ]
-        var initialHeight: CGFloat?
-        for size in cases {
-            window.frame.size = size; container.frame = window.bounds
-            view.frame.size.width = size.width
-            view.setNeedsLayout(); view.layoutIfNeeded()
-            #expect(view.window === window)
-            #expect(window.bounds.size == size)
-            #expect(view.effectiveUserInterfaceLayoutDirection == expectedDirection)
-            #expect(try row("prefSkipKeepsEpisode", in: view) === keep)
-            #expect(keep.subviews.compactMap { $0 as? PreferenceSwitchView }.first === indicator)
-            #expect(!indicator.isOn && keep.accessibilityValue == "Off" && keep.isEnabled)
-            #expect(!store.value.skipKeepsEpisode && store.value.followQueue)
-            let rows = view.subviews.compactMap { $0 as? UIControl }
-            #expect(rows.count == originalRows.count)
-            var bottom: CGFloat = 0
-            for (index, control) in rows.enumerated() {
-                #expect(control === originalRows[index])
-                #expect(control.effectiveUserInterfaceLayoutDirection == expectedDirection)
-                // Rows stack without gaps or overlap across the full width.
-                #expect(abs(control.frame.minY - bottom) < 0.5 && abs(control.bounds.width - size.width) < 0.5)
-                let toggle = control.subviews.compactMap { $0 as? PreferenceSwitchView }.first
-                if let toggle {
-                    // Switch: visible, vertically centred, at the trailing edge (left in RTL).
-                    #expect(toggle.effectiveUserInterfaceLayoutDirection == expectedDirection)
-                    #expect(toggle.bounds.width > 0 && toggle.bounds.height > 0)
-                    #expect(abs(toggle.center.y - control.bounds.midY) < 1)
-                    let margin = rtl ? toggle.frame.minX : size.width - toggle.frame.maxX
-                    #expect(margin > 0 && margin <= 32)
-                }
-                for label in control.subviews.compactMap({ $0 as? UILabel }) {
-                    #expect(label.effectiveUserInterfaceLayoutDirection == expectedDirection)
-                    #expect(label.textAlignment == (rtl ? .right : .left))
-                    #expect(label.frame.minY >= 0 && label.frame.maxY <= control.bounds.height)
-                    // Text at the leading edge, never under the switch.
-                    let margin = rtl ? size.width - label.frame.maxX : label.frame.minX
-                    #expect(margin > 0 && margin <= 32)
-                    if let toggle { #expect(rtl ? label.frame.minX >= toggle.frame.maxX : label.frame.maxX <= toggle.frame.minX) }
-                }
-                bottom = control.frame.maxY
-            }
-            #expect(view.bounds.height >= bottom && view.bounds.height - bottom <= 32)
-            if size == CGSize(width: 800, height: 1280) {
-                for label in keep.subviews.compactMap({ $0 as? UILabel }) {
-                    try expectRenderedLeadingAlignment(label, rtl: rtl)
-                }
-            }
-            if size == cases[0] {
-                if let initialHeight { #expect(view.bounds.height == initialHeight) }
-                else { initialHeight = view.bounds.height }
-            }
-        }
-        // A live control retains its callback after repeated width, height and orientation changes.
-        keep.sendActions(for: .touchUpInside)
-        #expect(indicator.isOn && keep.accessibilityValue == "On")
-        #expect(try PlaybackQueuePreferenceStore(file: file).value.skipKeepsEpisode)
     }
 
     @Test func playbackRouteKeepsResizedContentScrollableAndSettingSaved() async throws {

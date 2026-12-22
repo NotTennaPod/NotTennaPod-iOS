@@ -13,7 +13,7 @@ struct PlaybackIntervalViewTests {
         (view as? UIControl).map { [$0] } ?? view.subviews.flatMap(controls)
     }
     private func wait(_ condition: () -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(5)
+        let end = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition())
     }

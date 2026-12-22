@@ -14,7 +14,7 @@ import Testing
     }
     private func directory() -> URL { .temporaryDirectory.appendingPathComponent("playback-factory-\(UUID())") }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }
@@ -23,7 +23,7 @@ import Testing
         defer { session.close() }
         let output = try #require(outputs.values.last)
         try await session.prepare(); try session.play()
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
             if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()
@@ -120,7 +120,7 @@ import Testing
                 var value = PlaybackPreferences(); value.end.smartMarkAsPlayedSeconds = 0; return value
             })
             func finish() async throws {
-                let deadline = ContinuousClock.now + .seconds(10)
+                let deadline = ContinuousClock.now + .seconds(30)
                 while player.phase != .idle, player.phase != .failed, ContinuousClock.now < deadline {
                     if let output = outputs.values.last, output.playing {
                         output.currentTime = output.end; output.onTimeChanged?()

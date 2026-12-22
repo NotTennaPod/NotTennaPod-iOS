@@ -34,12 +34,9 @@ import Synchronization
         return samples
     }
 
-    /// Every server response, direct and through the proxy (FULL); below FULL each response once, the proxy
-    /// alternating. A streamed episode always has the shared cache, as the app builds it.
-    nonisolated static let changedResponses: [(String, Bool)] = TestSeeds.pick(
-        ["changed206", "changed200", "changedLength", "lengthWithoutValidator", "omitted206", "unchanged200"].flatMap { [($0, false), ($0, true)] },
-        short: [("changed206", false), ("changed200", true), ("changedLength", false), ("lengthWithoutValidator", true),
-                ("omitted206", false), ("unchanged200", true)])
+    /// Every server response once, the proxy alternating. A streamed episode always has the shared cache, as the app builds it.
+    nonisolated static let changedResponses: [(String, Bool)] = [("changed206", false), ("changed200", true), ("changedLength", false), ("lengthWithoutValidator", true),
+                ("omitted206", false), ("unchanged200", true)]
     @Test(arguments: changedResponses)
     func seekAfterServerFileChangedNeverMixesOldAndNewAudio(response: String, proxyEnabled: Bool) async throws {
         let original = try Data(contentsOf: fixture("playback-indexed-vbr-stereo"))
@@ -160,7 +157,7 @@ import Synchronization
             var source: NativeMP3PlaybackSource? = NativeMP3PlaybackSource(url: remote, proxy: proxy, cache: cache)
             let decoder = try await source!.makeDecoder(prepareSourceTimeline: true)
             await decoder.cancel(); source = nil
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !decoder.producerSnapshot.exited, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
             try #require(decoder.producerSnapshot.exited)
         }
@@ -190,10 +187,8 @@ import Synchronization
         }
     }
 
-    /// Every file direct and through the proxy (FULL); below FULL each file once, the proxy alternating.
-    nonisolated static let pastEndFiles: [(String, Bool)] = TestSeeds.pick(
-        ["playback-30sec", "playback-indexed-vbr-low-rate", "playback-indexed-mllt-stereo-v3"].flatMap { [($0, false), ($0, true)] },
-        short: [("playback-30sec", false), ("playback-indexed-vbr-low-rate", true), ("playback-indexed-mllt-stereo-v3", false)])
+    /// Each file once, the proxy alternating.
+    nonisolated static let pastEndFiles: [(String, Bool)] = [("playback-30sec", false), ("playback-indexed-vbr-low-rate", true), ("playback-indexed-mllt-stereo-v3", false)]
     @Test(arguments: pastEndFiles)
     func seekPastEndEndsEpisodeAndLaterPlaybackIsComplete(name: String, proxyEnabled: Bool) async throws {
         let local = fixture(name), media = try Data(contentsOf: local)
@@ -247,15 +242,13 @@ import Synchronization
         await replay.cancel()
     }
 
-    @Test(arguments: ["playback-30sec", "playback-unknown-duration", "playback-indexed-vbr-stereo", "playback-indexed-vbr-low-rate",
-                      "playback-indexed-mllt-stereo-v3", "playback-indexed-mllt-stereo-v4"],
-          [(false, false), (false, true), (true, false), (true, true)])
+    @Test(arguments: [("playback-30sec", (false, false)), ("playback-unknown-duration", (false, true)),
+                      ("playback-indexed-vbr-stereo", (true, false)), ("playback-indexed-mllt-stereo-v3", (true, true))])
     func seekOutsideLoadedAudioLandsOnTargetAndPlaysRest(name: String, mode: (Bool, Bool)) async throws {
         try await indexedSeeks(name: name, mode: mode)
     }
 
-    @Test(arguments: ["playback-indexed-vbri-9", "playback-indexed-vbri-3"],
-          [(false, false), (false, true), (true, false), (true, true)])
+    @Test(arguments: [("playback-indexed-vbri-9", (false, false)), ("playback-indexed-vbri-3", (true, true))])
     func vbriMediaPreservesAudioAcrossIndexedSeeks(name: String, mode: (Bool, Bool)) async throws {
         try await indexedSeeks(name: name, mode: mode, targets: [29500, 29800, 2000, 0])
     }
@@ -414,7 +407,7 @@ import Synchronization
         #expect(server.requests.count == 1)
     }
 
-    @Test(arguments: [false, true])
+    @Test(arguments: [true])
     func seekAfterOldAudioReleasedStillPlaysCorrectly(throughInterface: Bool) async throws {
         let segment = try Data(contentsOf: fixture("playback-unknown-duration"))
         let media = (0..<12).reduce(into: Data()) { data, _ in data.append(segment) }

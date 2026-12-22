@@ -11,9 +11,8 @@ import Testing
 /// - an error committed for the drain stays the one reported, after the codec and processor tail is heard, even if
 ///   the loader then fails differently.
 /// The renderer is a test transport presenting what is written (at once, or at a multiple of real time where a renderer
-/// running ahead of the decoder would hide the case); the relay's idle limit is shortened to 2 s (the real 8 s is
-/// `MediaStreamingTimeoutTests`' job).
-@Suite(.serialized) @MainActor struct PlaybackRetryPeriodEndTests {
+/// running ahead of the decoder would hide the case); the waits are short.
+@Suite(.serialized, .shortStreamingWaits) @MainActor struct PlaybackRetryPeriodEndTests {
     struct Case: Sendable, CustomStringConvertible {
         let name: String, folder: String, type: String, rate: Int32, ffmpeg: Bool
         var description: String { name }
@@ -76,8 +75,10 @@ import Testing
     ]
     /// A live stream (chunked, no length, no duration) sends half its bytes, then nothing until the idle failure;
     /// `PCMSourceRetry` defers the restart until the buffered audio is played.
-    @Test(.timeLimit(.minutes(2)), arguments: live)
-    func liveDropPlaysTheBufferedAudioThenAsksForTheRestart(_ c: Case) async throws {
+    @Test(.timeLimit(.minutes(2))) func liveDropPlaysTheBufferedAudioThenAsksForTheRestart() async {
+        await sideBySide(Self.live) { try await liveDropPlaysTheBufferedAudioThenAsksForTheRestart($0) }
+    }
+    private func liveDropPlaysTheBufferedAudioThenAsksForTheRestart(_ c: Case) async throws {
         do {
             let data = try fixture(c.name, c.folder), prefix = Data(data.prefix(data.count / 2)), count = Mutex(0)
             let server = try await LoopbackHTTPServer.start { _ in
@@ -93,7 +94,7 @@ import Testing
             var transports: [Transport] = []
             let owner = PCMPlaybackFactory(cacheDirectory: root, minimumQueuedSeconds: PCMRecoveryFactory.productionQueuedSeconds,
                 makeTransport: { let t = Transport(rate: c.rate); transports.append(t); return t })
-            let factory = try await PlaybackTestWaits.with(idleSeconds: 2) { try await owner.selected(server.url) }
+            let factory = try await owner.selected(server.url)
             let session = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
             let transport = try #require(transports.last)
             let starting = Task { @MainActor in try await session.prepare(); try session.play() }
@@ -113,16 +114,20 @@ import Testing
         Case(name: "playback-30sec.mp3", folder: "Fixtures", type: "audio/mpeg", rate: 44100, ffmpeg: false),
         Case(name: "long.flac", folder: "Fixtures/LongNativeFormats", type: "audio/flac", rate: 48000, ffmpeg: false),
     ]
-    /// A finite stream (declared length) never delivers more than its first half: every response stops there and
+    /// A finite stream (declared length) never delivers more than its first seconds: every response stops there and
     /// holds the connection (a request starting before it gets the bytes up to it), later requests fail (503), and a
     /// request in the file's last 70 kB is answered. Media3 retries, then the error is reported once the buffered
     /// audio is played. The renderer presents at 8× real time, behind the decoder as a real one is. The FFmpeg
     /// producer's finite-source rule is checked through the session over a gated input (the tail check below):
     /// over HTTP its preparation reads past any drop point of these fixtures (a WebM's cue discovery, an Ogg's end).
-    @Test(.timeLimit(.minutes(2)), arguments: finite)
-    func finiteDropThatKeepsFailingReportsTheErrorAfterTheBufferedAudio(_ c: Case) async throws {
+    @Test(.timeLimit(.minutes(2))) func finiteDropThatKeepsFailingReportsTheErrorAfterTheBufferedAudio() async {
+        await sideBySide(Self.finite) { try await finiteDropThatKeepsFailingReportsTheErrorAfterTheBufferedAudio($0) }
+    }
+    private func finiteDropThatKeepsFailingReportsTheErrorAfterTheBufferedAudio(_ c: Case) async throws {
         do {
-            let data = try fixture(c.name, c.folder), prefix = Data(data.prefix(data.count / 2)), count = Mutex(0)
+            // About ten seconds of each: a third of the MP3, less of the six-minute FLAC.
+            let data = try fixture(c.name, c.folder), prefix = Data(data.prefix(data.count / (c.name.hasSuffix(".flac") ? 30 : 3)))
+            let count = Mutex(0)
             let server = try await LoopbackHTTPServer.start { request in
                 count.withLock { $0 += 1 }
                 guard let range = request.headers["range"], let offset = Int(range.dropFirst(6).prefix { $0 != "-" }) else {
@@ -146,7 +151,7 @@ import Testing
             var transports: [Transport] = []
             let owner = PCMPlaybackFactory(cacheDirectory: root, minimumQueuedSeconds: PCMRecoveryFactory.productionQueuedSeconds,
                 makeTransport: { let t = Transport(rate: c.rate, pace: 8); transports.append(t); return t })
-            let factory = try await PlaybackTestWaits.with(idleSeconds: 2) { try await owner.selected(server.url) }
+            let factory = try await owner.selected(server.url)
             let session = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
             let transport = try #require(transports.last)
             let starting = Task { @MainActor in try await session.prepare(); try session.play() }
@@ -192,8 +197,10 @@ import Testing
     /// input; the MP3 producer its own relayed HTTP input (`NativeMP3PlaybackSource`), whose fourth failure the test
     /// releases and whose later request fails with a 416 that is not retried; the FFmpeg producer a gated input. The
     /// renderer presents at 8× real time.
-    @Test(.timeLimit(.minutes(1)), arguments: Family.allCases)
-    func aLaterLoaderFailureLeavesTheCommittedTailAndError(_ family: Family) async throws {
+    @Test(.timeLimit(.minutes(1))) func aLaterLoaderFailureLeavesTheCommittedTailAndError() async {
+        await sideBySide(Family.allCases) { try await aLaterLoaderFailureLeavesTheCommittedTailAndError($0) }
+    }
+    private func aLaterLoaderFailureLeavesTheCommittedTailAndError(_ family: Family) async throws {
         do {
             let rate: Int32 = family == .mp3 ? 44100 : 48000
             let fatal = Mutex(false), requests = Mutex(0)
@@ -220,7 +227,7 @@ import Testing
             case .mp3:
                 retry = PCMSourceRetry(sleep: { _ in try await delays.sleep() })
                 makeOutstanding = {
-                    #expect(await playbackEventually(seconds: 10) { delays.holdingThird }, "the relay did not fail three times")
+                    #expect(await playbackEventually { delays.holdingThird }, "the relay did not fail three times")
                     delays.release()
                 }
                 let data = try fixture("playback-30sec.mp3", "Fixtures")
@@ -235,7 +242,7 @@ import Testing
                 }
                 server = started
                 let source = NativeMP3PlaybackSource(url: started.url, proxy: PodcastProxy(), retry: retry)
-                let mp3 = try await PlaybackTestWaits.with(idleSeconds: 2) { try await source.makeDecoder(start: .zero, prepareSourceTimeline: true) }
+                let mp3 = try await source.makeDecoder(start: .zero, prepareSourceTimeline: true)
                 decoder = mp3
                 exited = { mp3.producerSnapshot.exited }; ownFailure = { mp3.sourceFailure?.error }
                 failLater = { fatal.withLock { $0 = true } }
@@ -257,7 +264,7 @@ import Testing
             // The accelerated renderer must not outrun a busy decoder and enter rebuffering before
             // the source actually stalls. Keep one frame until the decoder is waiting on the source.
             let buffer = try #require(decoder.bufferState)
-            let drained = await playbackEventually(seconds: 15) {
+            let drained = await playbackEventually {
                 let snapshot = buffer.snapshot
                 let stalled = snapshot.isWaitingForSamples && snapshot.isWaitingForSource
                 transport.consumeAvailable(keepingLastFrame: !stalled)
@@ -268,12 +275,12 @@ import Testing
             #expect(retry.currentError == nil, "the error was outstanding before the test made it so")
             let atCommit = session.writtenFrames
             try await makeOutstanding()
-            #expect(await playbackEventually(seconds: 10) { retry.committedError != nil }, "the session did not commit the outstanding error")
+            #expect(await playbackEventually { retry.committedError != nil }, "the session did not commit the outstanding error")
             let committed = try #require(retry.committedError)
             // The period ends: the decoder's and the speed processor's tail is written, not yet heard.
-            #expect(await playbackEventually(seconds: 3) { session.writtenFrames > atCommit }, "no tail was written after the commit")
+            #expect(await playbackEventually { session.writtenFrames > atCommit }, "no tail was written after the commit")
             failLater()
-            #expect(await playbackEventually(seconds: 10) { exited() }, "the load did not exit after the later failure")
+            #expect(await playbackEventually { exited() }, "the load did not exit after the later failure")
             #expect(ownFailure() == nil, "the later failure was published: \(String(describing: ownFailure()))")
             try await drive(session, transport, seconds: 5) { session.failure != nil }
             #expect((session.failure as NSError?)?.isEqual(committed as NSError) == true,
@@ -319,7 +326,7 @@ import Testing
             "the stalled piece did not stay below the rebuffer threshold: state \(session.state), \(session.writtenFrames - session.presentedFrames) frames queued")
         // The source keeps failing: the error becomes reportable while the session buffers.
         for _ in 0..<4 { _ = try retry.plan(for: URLError(.networkConnectionLost), lengthKnown: true) }
-        let reported = await playbackEventually(seconds: 3) { session.failure != nil }
+        let reported = await playbackEventually { session.failure != nil }
         #expect(reported, "the outstanding error was never reported while rebuffering (state \(session.state))")
         #expect((session.failure as? URLError)?.code == .networkConnectionLost)
     }

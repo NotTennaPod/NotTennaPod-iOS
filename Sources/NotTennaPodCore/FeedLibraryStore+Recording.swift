@@ -44,7 +44,7 @@ extension FeedLibraryStore {
     /// Runs `body` as one store transaction declaring `intent` (PROTOCOL §15.2).
     func write<T>(_ intent: ServerIntent, durable: Bool = true, now: Date? = nil, _ body: () throws -> T) throws -> T {
         guard isServerLibrary else { return try database.transaction(durable: durable, body) }
-        let capture = ChangeCapture(clientTime: ServerActionClock.time(of: now ?? Date()))
+        let capture = ChangeCapture(clientTime: now ?? Date())
         do { return try recordedWrite(intent, capture: capture, durable: durable, body) }
         catch let error as ServerRecordingError {
             // A cut refused because its flush found listening too large for the server (PROTOCOL §6.13) changed nothing; that
@@ -89,12 +89,6 @@ extension FeedLibraryStore {
                 try database.savepoint { try record(intent, capture: capture, writer: writer) }
 #if NTP_TEST_SEAMS
                 recorderWrites = writer.writes
-#endif
-#if DEBUG
-                if let observer = ServerDebugHooks.observer, !writer.exported.isEmpty {
-                    let exported = writer.exported
-                    capture.afterCommit.append { _ in observer.exported(exported) }
-                }
 #endif
             } catch {
 #if NTP_TEST_SEAMS

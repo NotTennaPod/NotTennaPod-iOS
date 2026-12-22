@@ -20,7 +20,7 @@ import Testing
         catch { runtime.setForeground(false); owner.suspend(); try? await store.close(); throw error }
     }
     private func until(_ condition: () async throws -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(5)
+        let end = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
         try #require(try await condition())
     }

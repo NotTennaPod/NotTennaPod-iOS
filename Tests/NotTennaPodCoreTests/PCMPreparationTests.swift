@@ -149,7 +149,7 @@ import Testing
     }
 
     private func wait(_ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !condition() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition(), sourceLocation: sourceLocation)
     }

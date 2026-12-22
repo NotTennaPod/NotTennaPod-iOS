@@ -25,23 +25,13 @@ import NotTennaPodCore
 @MainActor final class NativePeriodicRefreshLease: PeriodicRefreshBackgroundLease {
     private let task: BGTask
     var expiration: (@MainActor () -> Void)?
-#if DEBUG
-    private var hubLease: String?
-#endif
     init(_ task: BGTask) {
         self.task = task
         task.expirationHandler = { [weak self] in Task { @MainActor in self?.expiration?() } }
-#if DEBUG
-        // The hub bridge may call the task's own expiration handler, as iOS would.
-        hubLease = HubBridge.shared?.leaseTaken(kind: "periodic-refresh") { [weak task] in task?.expirationHandler?() }
-#endif
     }
     func complete(success: Bool) {
         expiration = nil; task.expirationHandler = nil
         task.setTaskCompleted(success: success)
-#if DEBUG
-        if let hubLease { HubBridge.shared?.leaseEnded(hubLease, state: "released", success: success) }
-#endif
     }
 }
 

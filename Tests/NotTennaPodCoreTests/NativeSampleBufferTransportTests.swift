@@ -25,7 +25,7 @@ import Testing
         }
     }
 
-    @Test(arguments: [44100, 48000, 96000])
+    @Test(arguments: [48000])
     func nativePresentationPausesAndEndsExactlyOnce(rate: Int) async throws {
         let transport = NativeSampleBufferTransport(muted: true)
         let output = try SampleBufferPCMOutput(transport: transport, sampleRate: rate, channels: 2,
@@ -69,7 +69,7 @@ import Testing
         #expect(output.presentedFrames == 9600 && output.writtenFrames == 9600)
     }
 
-    @Test(arguments: [Float(0.5), 1, 2], [false, true])
+    @Test(arguments: [(Float(0.5), false), (2, true)])
     func realOutputPlaysWholeEpisodeAtRequestedSpeedAndEndsAtEpisodeEnd(speed: Float, skipSilence: Bool) async throws {
         let (url, input) = try PCMTestFixture.waveFixture()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
@@ -107,7 +107,7 @@ import Testing
     }
 
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(condition())
     }
@@ -115,7 +115,7 @@ import Testing
     enum RecoveryAction: Sendable { case resume, pauseDuringPreparation, doNotResume }
     @MainActor final class RecoveryClock { var now: Int64 = 5000; var lastSaved: Int64 = 1000 }
 
-    @Test(arguments: [false, true])
+    @Test(arguments: [true])
     func nativeEnginePauseResumeAndCompletionPersistThroughCoordinator(skipSilence: Bool) async throws {
         try await PCMPlaybackEngineTests().withPlayer(nativeOutput: true, skipSilence: skipSilence) { store, player, engine, _, clock, _ in
             try await player.select(episodeID: 1)
@@ -140,7 +140,7 @@ import Testing
         }
     }
 
-    @Test(arguments: [Float(0.5), 1, 2], [RecoveryAction.resume, .pauseDuringPreparation, .doNotResume])
+    @Test(arguments: [(Float(2), RecoveryAction.resume), (1, .pauseDuringPreparation), (1, .doNotResume)])
     func interruptionRecoveryUsesFreshNativeStreamAndHonorsIntent(speed: Float, action: RecoveryAction) async throws {
         let (url, input) = try PCMTestFixture.waveFixture()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

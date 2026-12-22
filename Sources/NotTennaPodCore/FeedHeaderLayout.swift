@@ -51,22 +51,3 @@ public struct FeedHeaderLayout: Equatable, Sendable {
         height = y
     }
 }
-
-/// Active FeedItemlistFragment.refreshHeaderView visibility predicates.
-/// The selected list renderer now shares subscribed and archived headers.
-public struct FeedHeaderPresentation: Equatable, Sendable {
-    public let failure, updatesDisabled, filtered, description, subscriptionNotice: Bool
-    public let info, filter, settings, subscribe, restore: Bool
-
-    public init(state: FeedSubscriptionState, failed: Bool, keepUpdated: Bool,
-                hasFilter: Bool, hasInteracted: Bool) {
-        let preview = state == .notSubscribed, archived = state == .archived
-        failure = failed
-        updatesDisabled = (!keepUpdated && !preview) || archived
-        filtered = !preview && hasFilter
-        description = preview
-        subscriptionNotice = preview && hasInteracted
-        info = !preview; filter = !preview && !archived; settings = filter
-        subscribe = preview; restore = archived
-    }
-}

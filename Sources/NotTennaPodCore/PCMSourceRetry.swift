@@ -29,7 +29,7 @@ final class PCMSourceRetry: @unchecked Sendable {
     private var presentations: Set<UUID> = []
     private var subscribers: [UUID: AsyncStream<Void>.Continuation] = [:]
     let sleep: Sleep
-    init(sleep: @escaping Sleep = { try await Task.sleep(for: .milliseconds($0)) }) { self.sleep = sleep }
+    init(sleep: @escaping Sleep = PlaybackHTTPWaits.retryWait) { self.sleep = sleep }
     var snapshot: Snapshot {
         lock.withLock { Snapshot(errorCount: count, extractedSamples: samples, prepared: prepared,
             durationKnown: durationKnown, presentationOwned: !presentations.isEmpty) }

@@ -9,7 +9,7 @@ import Testing
         try #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures/StreamingFormats"))
     }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate() {
             guard ContinuousClock.now < deadline else { throw Failure.deadline }
             try await Task.sleep(for: .milliseconds(10))

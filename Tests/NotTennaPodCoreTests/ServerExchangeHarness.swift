@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import SQLite3
+import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
@@ -16,7 +17,7 @@ final class ExchangeWorld: @unchecked Sendable {
     private(set) var phones: [ExchangePhone] = []
 
     static func start(feeds: [String: Feed] = ExchangeWorld.defaultFeeds) async throws -> ExchangeWorld {
-        let server = try await ExchangeServer.start()
+        let server = try await SpareServer.take()
         let registry = FeedRegistry(feeds)
         let loopback = try await LoopbackHTTPServer.start { request in
             let path = request.path.split(separator: "?").first.map(String.init) ?? request.path
@@ -28,8 +29,6 @@ final class ExchangeWorld: @unchecked Sendable {
         }
         let root = ExchangeServer.throwaway.appendingPathComponent("ExchangeWorld-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        do { try await server.setUp() }
-        catch { loopback.stop(); server.stop(); throw error }
         return ExchangeWorld(server: server, feeds: loopback, root: root, registry: registry)
     }
 
@@ -131,7 +130,11 @@ final class ExchangeServer: @unchecked Sendable {
 
     /// Builds the pinned server once (the script caches it in `.work/ntp-server/<commit>/`). `NTP_SERVER_BINARY` names a
     /// prebuilt one instead: PROTOCOL §16 release candidate (`Tools/acceptance.sh`), as the web's suites take it.
-    static func binary() throws -> URL {
+    static func binary() throws -> URL { try built.get() }
+
+    private static let built = Result { try build() }
+
+    private static func build() throws -> URL {
         if let candidate = ProcessInfo.processInfo.environment["NTP_SERVER_BINARY"], !candidate.isEmpty {
             guard FileManager.default.isExecutableFile(atPath: candidate) else {
                 throw HarnessError.server("NTP_SERVER_BINARY=\(candidate) is not an executable server binary")
@@ -153,19 +156,38 @@ final class ExchangeServer: @unchecked Sendable {
         return URL(fileURLWithPath: String(decoding: path, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    /// This process's own hundred ports, below the range the system gives connections out of. The lock lasts as long as the
+    /// process, so test processes side by side never start two servers on one port.
+    private static let ports = Result { () throws -> Range<UInt16> in
+        for block in (0..<290).shuffled() {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("ntp-test-ports-\(block)")
+            if open(file.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600) >= 0 {
+                let first = UInt16(20_000 + block * 100)
+                return first..<first + 100
+            }
+        }
+        throw HarnessError.server("no free ports")
+    }
+    private static let portsUsed = Mutex(0)
+
+    /// The next of this process's ports that nobody listens on.
     static func freePort() throws -> UInt16 {
-        let socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard socket >= 0 else { throw HarnessError.server("no socket") }
-        defer { close(socket) }
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        address.sin_port = 0
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(socket, $0, length) } }
-        guard bound == 0 else { throw HarnessError.server("bind failed") }
-        _ = withUnsafeMutablePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(socket, $0, &length) } }
-        return UInt16(bigEndian: address.sin_port)
+        let ports = try ports.get()
+        for _ in ports {
+            let next = portsUsed.withLock { used in defer { used += 1 }; return used % ports.count }
+            let port = ports.lowerBound + UInt16(next), socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard socket >= 0 else { throw HarnessError.server("no socket") }
+            defer { close(socket) }
+            var address = sockaddr_in()
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_addr.s_addr = inet_addr("127.0.0.1")
+            address.sin_port = port.bigEndian
+            let bound = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            if bound == 0 { return port }
+        }
+        throw HarnessError.server("no free port")
     }
 
     /// Where a world keeps its throwaway server data and phone libraries: the test run's RAM-backed folder when there is
@@ -174,10 +196,15 @@ final class ExchangeServer: @unchecked Sendable {
     static let throwaway: URL = ProcessInfo.processInfo.environment["NTP_TEST_TMP"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
         ?? FileManager.default.temporaryDirectory
 
-    static func start(offline: Bool = false) async throws -> ExchangeServer {
+    /// An empty server, or one that starts on a copy of `template`'s data (its account set up).
+    static func start(offline: Bool = false, from template: ServerTemplate? = nil) async throws -> ExchangeServer {
         let directory = throwaway.appendingPathComponent("ntp-exchange-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let server = ExchangeServer(port: try freePort(), directory: directory, offline: offline)
+        if let template {
+            try FileManager.default.copyItem(at: template.data, to: server.data)
+            server.signedIn = template.signedIn
+        }
         try await server.launch()
         return server
     }
@@ -186,13 +213,19 @@ final class ExchangeServer: @unchecked Sendable {
     func launch() async throws {
         let process = Process()
         process.executableURL = Self.repositoryRoot.appendingPathComponent("TestSupport/Servers/local-server.sh")
+        // Without ffmpeg: a starting server tries out every media conversion it offers browsers, two seconds of a whole core.
         process.arguments = (offline ? ["--offline"] : [])
             + [try Self.binary().path, "--listen", "127.0.0.1:\(port)", "--data-dir", data.path,
-               "--dev-allow-loopback-feeds", "--refresh-interval", "24h"]
+               "--dev-allow-loopback-feeds", "--refresh-interval", "24h", "--ffmpeg", "/usr/bin/false"]
             + (clockOffset > 0 ? ["--dev-clock-offset", "\(Int(clockOffset))s"] : [])
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        try process.run()
+        _ = Self.stopsLeftServers
+        try Self.running.withLock { running in
+            guard running != nil else { throw HarnessError.server("the tests ended") }
+            try process.run()
+            running?[process.processIdentifier] = directory
+        }
         self.process = process
         let clock = ContinuousClock(), deadline = clock.now.advanced(by: .seconds(30))
         while clock.now < deadline {
@@ -203,11 +236,21 @@ final class ExchangeServer: @unchecked Sendable {
                 return
             }
             guard process.isRunning else { break }
-            try await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(5))
         }
         process.terminate()
         throw HarnessError.server("the server did not start")
     }
+
+    /// The servers running now, by process: those left when the tests end (the spare one, a failed test's) are stopped with
+    /// their data. Nil once the tests ended: none starts any more.
+    private static let running = Mutex<[pid_t: URL]?>([:])
+    private static let stopsLeftServers: Void = {
+        atexit {
+            let left = ExchangeServer.running.withLock { running in defer { running = nil }; return running ?? [:] }
+            for (process, folder) in left { kill(process, SIGKILL); try? FileManager.default.removeItem(at: folder) }
+        }
+    }()
 
     /// Stops the process; the data stays unless `keepingData` is false.
     func stop(keepingData: Bool = false) {
@@ -218,6 +261,7 @@ final class ExchangeServer: @unchecked Sendable {
             while process.isRunning, Date() < deadline { usleep(5_000) }
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }
+        if let process { Self.running.withLock { _ = $0?.removeValue(forKey: process.processIdentifier) } }
         process = nil
         if !keepingData { try? FileManager.default.removeItem(at: directory) }
     }
@@ -226,6 +270,7 @@ final class ExchangeServer: @unchecked Sendable {
     func wipe() throws {
         stop(keepingData: true)
         try FileManager.default.removeItem(at: data)
+        signedIn = []
     }
 
     /// Runs the server binary's own command with the server stopped (`backup`, `restore`).
@@ -255,12 +300,12 @@ final class ExchangeServer: @unchecked Sendable {
         clockOffset += TimeInterval(days) * 86_400
         if running { try recordRunning(until: Date().addingTimeInterval(clockOffset)) }
         try await launch()
-        let clock = ContinuousClock(), deadline = clock.now.advanced(by: .seconds(600))
+        let clock = ContinuousClock(), deadline = clock.now.advanced(by: .seconds(60))
         while true {
             let now = try await compactions()
             if !now.isEmpty, now.allSatisfy({ $0.value > (before[$0.key] ?? 0) }) { return }
-            guard clock.now < deadline else { throw HarnessError.server("the daily job compacted nothing within 600 s: \(now)") }
-            try await Task.sleep(for: .milliseconds(500))
+            guard clock.now < deadline else { throw HarnessError.server("the daily job compacted nothing within a minute: \(now)") }
+            try await Task.sleep(for: .milliseconds(20))
         }
     }
 
@@ -326,6 +371,16 @@ final class ExchangeServer: @unchecked Sendable {
             ["username": .string(username), "password": .string(password), "setup_code": .string(setupCode)], origin: true)
     }
 
+    /// The installations its template signed in, not handed out yet.
+    fileprivate var signedIn: [ServerTemplate.Installation] = []
+
+    /// A new installation of `username`: one the template signed in while it has any, otherwise a sign-in of its own.
+    func newInstallation(username: String = "alice", password: String = "alice-password-1") async throws -> NTPInstallation {
+        guard username == "alice", password == "alice-password-1", let next = signedIn.popLast() else { return try await signIn(username: username, password: password) }
+        return NTPInstallation(client: NTPClient(base: base, token: next.token), installID: next.installID, nonce: next.nonce,
+                               accountID: next.accountID, namespace: next.namespace)
+    }
+
     func signIn(username: String = "alice", password: String = "alice-password-1", installID: String = ContractIdentity.randomUUID(),
                 nonce: String = ContractIdentity.randomUUID()) async throws -> NTPInstallation {
         let answer = try await NTPClient(base: base).send("POST", "v1/auth/device", [
@@ -335,7 +390,59 @@ final class ExchangeServer: @unchecked Sendable {
                        "capabilities": ["favorites", "history", "inbox", "queue", "statistics"]]])
         guard let token = answer["token"]?.stringValue, let account = answer["account"]?["account_id"]?.stringValue,
               let namespace = answer["account"]?["namespace"]?.stringValue else { throw HarnessError.server("sign-in answer \(answer)") }
-        return NTPInstallation(client: NTPClient(base: base, token: token), installID: installID, accountID: account, namespace: namespace)
+        return NTPInstallation(client: NTPClient(base: base, token: token), installID: installID, nonce: nonce,
+                               accountID: account, namespace: namespace)
+    }
+}
+
+/// A server's data with the account set up, phones signed in and its keys exported, made once in a test run and copied for each world: the server
+/// hashes passwords slowly on purpose, so signing in anew for every world would take most of a short test.
+struct ServerTemplate {
+    struct Installation { var installID, nonce, token, accountID, namespace: String }
+    var folder: URL
+    var signedIn: [Installation] = []
+    var data: URL { folder.appendingPathComponent("data") }
+    var keys: URL { folder.appendingPathComponent("keys.bundle") }
+    var passphraseFile: URL { folder.appendingPathComponent("passphrase") }
+
+    private static let made = Task { try await make() }
+    static func shared() async throws -> ServerTemplate { try await made.value }
+
+    private static func make() async throws -> ServerTemplate {
+        let files = FileManager.default
+        var template = ServerTemplate(folder: ExchangeServer.throwaway.appendingPathComponent("ntp-template-\(UUID())"))
+        try files.createDirectory(at: template.folder, withIntermediateDirectories: true)
+        let server = try await ExchangeServer.start()
+        try await server.setUp()
+        for _ in 0..<4 {
+            let phone = try await server.signIn()
+            // It speaks protocol 2: one no world hands out must not hold back its account's compaction (PROTOCOL §17.1).
+            _ = try await NTPClient(base: server.base, token: phone.client.token, protocolVersion: 2).send("GET", "v1/installations")
+            template.signedIn.append(.init(installID: phone.installID, nonce: phone.nonce, token: phone.client.token ?? "",
+                                           accountID: phone.accountID, namespace: phone.namespace))
+        }
+        server.stop(keepingData: true)
+        try Data("a test passphrase\n".utf8).write(to: template.passphraseFile)
+        _ = try server.command(["keys", "export", "--data-dir", server.data.path, "--out", template.keys.path, "--passphrase-file", template.passphraseFile.path])
+        try files.moveItem(at: server.data, to: template.data)
+        server.stop()
+        return template
+    }
+}
+
+/// The next world's server, started from the template while the test before it runs, so a test does not wait for a launch.
+/// Only one waits at a time.
+enum SpareServer {
+    private static let spare = Mutex<Task<ExchangeServer, any Error>?>(nil)
+    static func take() async throws -> ExchangeServer {
+        let ready = spare.withLock { spare in defer { spare = nil }; return spare }
+        let server = try await (ready ?? start()).value
+        spare.withLock { $0 = start() }
+        return server
+    }
+
+    private static func start() -> Task<ExchangeServer, any Error> {
+        Task { try await ExchangeServer.start(from: try await ServerTemplate.shared()) }
     }
 }
 
@@ -389,8 +496,8 @@ final class ExchangePhone: @unchecked Sendable {
                        recoverable: Bool = false, network: (any ServerSyncNetworkGate)? = nil, protocol1: Bool = false,
                        stateAttach: Bool = false) async throws -> ExchangePhone {
         let secrets = recoverable ? MemoryServerSecrets() : nil
-        let nonce = ContractIdentity.randomUUID()
-        let installation = try await server.signIn(username: username, password: password, nonce: nonce)
+        let installation = try await server.newInstallation(username: username, password: password)
+        let nonce = installation.nonce
         let token = installation.client.token ?? ""
         let libraryID = ContractIdentity.randomUUID()
         let location = LibraryLocation(root: root, reference: .server(libraryID))
@@ -484,6 +591,43 @@ final class ExchangePhone: @unchecked Sendable {
 
     /// What this phone shows of the account, keyed by wire IDs (the synced fields of PROTOCOL §15.2).
     func view() async throws -> SyncedView { try await store.syncedViewForTesting() }
+}
+
+/// A phone whose process can die: its engine, and a relaunch.
+protocol RelaunchingPhone: Sendable {
+    var name: String { get }
+    var engine: ServerSyncEngine { get }
+    func relaunch() async throws
+}
+extension ExchangePhone: RelaunchingPhone {}
+extension DevicePhone: RelaunchingPhone {}
+
+extension RelaunchingPhone {
+    /// Exchanges while the process dies once at each of `points` (engine steps, in whatever order the exchanges reach them; one
+    /// named twice dies at its first two occurrences), relaunching after each death: what was persisted at every step carries on
+    /// from there, whatever steps came before it. `meanwhile`: what the person does before each relaunch.
+    @discardableResult
+    func exchange(dyingAt points: [String], meanwhile: () async throws -> Void = {},
+                  sourceLocation: SourceLocation = #_sourceLocation) async throws -> [ServerExchangeReport] {
+        let left = Mutex(points)
+        var reports: [ServerExchangeReport] = []
+        while !left.withLock({ $0.isEmpty }), reports.count < points.count + 8 {
+            await engine.setCrashPoint { name in
+                let dies = left.withLock { left in left.firstIndex(of: name).map { left.remove(at: $0) } != nil }
+                if dies { throw ServerExchangePushPullTests.InjectedCrash() }
+            }
+            let report = await engine.exchange()
+            reports.append(report)
+            if report.error == "InjectedCrash()" {
+                try await meanwhile()
+                try await relaunch()
+            } else if let wait = report.retryAfter { try await Task.sleep(for: .milliseconds(min(wait, 2) * 50)) }
+        }
+        await engine.setCrashPoint(nil)
+        let missed = left.withLock { $0 }
+        #expect(missed.isEmpty, "\(name) never reached \(missed): \(reports.last?.error ?? "no error")", sourceLocation: sourceLocation)
+        return reports
+    }
 }
 
 /// A transport in front of the server: `handler` may answer instead, alter an answer, or fail.

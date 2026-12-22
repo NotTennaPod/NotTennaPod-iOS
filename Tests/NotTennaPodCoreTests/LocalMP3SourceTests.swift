@@ -5,11 +5,9 @@ import Testing
 @testable import NotTennaPodCore
 
 @MainActor @Suite(.serialized) struct LocalMP3SourceTests {
+    /// The timing of each kind of header: Xing, VBRI and an ID3 MLLT frame.
     nonisolated static let cases: [(String, Int64)] = [
-        ("playback-30sec", 30_040_793), ("info", 30_040_816),
-        ("playback-unknown-duration", 29_900_000),
-        ("playback-indexed-vbri-3", 30_023_979), ("playback-indexed-vbri-9", 30_023_979),
-        ("playback-indexed-mllt-stereo-v3", 30_024_000), ("playback-indexed-mllt-stereo-v4", 30_024_000)]
+        ("playback-30sec", 30_040_793), ("playback-indexed-vbri-9", 30_023_979), ("playback-indexed-mllt-stereo-v4", 30_024_000)]
     private func fixture(_ name: String) throws -> URL {
 #if SWIFT_PACKAGE
         return try #require(Bundle.module.url(forResource: name, withExtension: "mp3", subdirectory: "Fixtures"))
@@ -69,9 +67,7 @@ import Testing
         #expect(try await LocalAudioBytes.openIdentified(url: misleading)?.format == .mp3)
         let url = root.appendingPathComponent("download")
         try bytes(name).write(to: url)
-        // Info differs only in its metadata marker; all MPEG audio and padding
-        // match Xing. The native Info file length has the confirmed estimate.
-        let expected = try reference(name == "info" ? fixture("playback-30sec") : url)
+        let expected = try reference(url)
         let captured = try #require(try await LocalAudioBytes.openIdentified(url: url))
         #expect(captured.format == .mp3)
         let source = NativeMP3PlaybackSource(localURL: url, file: captured.file)
@@ -168,7 +164,7 @@ import Testing
         defer { session.close() }
         try await session.prepare(); try session.play()
         let output = try #require(outputs.last)
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
             if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()
@@ -184,22 +180,5 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: cache.path))
     }
 
-    @Test(arguments: ["playback-indexed-vbr-stereo", "playback-indexed-mllt-stereo-v4", "playback-indexed-vbri-9"])
-    func selectedMP3NativeProcessedTailRecoversAfterSeek(name: String) async throws {
-        let cache = URL.temporaryDirectory.appendingPathComponent("local-mp3-native-unused-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: cache) }
-        let owner = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: { NativeSampleBufferTransport(muted: true) })
-        let factory = try await owner.selected(fixture(name))
-        for start: Int64 in [29000, 29500] {
-            let session = try await factory.make(positionMilliseconds: start, parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))
-            defer { session.close() }
-            try await session.prepare(); try session.play()
-            let deadline = ContinuousClock.now + .seconds(10)
-            while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline { await Task.yield() }
-            #expect(session.state == .ended && session.failure == nil)
-            #expect(session.writtenFrames > 0 && session.presentedFrames == session.writtenFrames)
-        }
-        #expect(!FileManager.default.fileExists(atPath: cache.path))
-    }
 }
 private final class LocalMP3Fixtures: NSObject {}

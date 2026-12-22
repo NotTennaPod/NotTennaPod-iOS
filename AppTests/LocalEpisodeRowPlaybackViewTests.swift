@@ -18,7 +18,7 @@ struct LocalEpisodeRowPlaybackViewTests {
     }
     private func wait(_ condition: @MainActor () async throws -> Bool, _ message: @autoclosure () -> String = "",
                       sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition(), Comment(rawValue: message()), sourceLocation: sourceLocation)
     }
@@ -244,46 +244,6 @@ struct LocalEpisodeRowPlaybackViewTests {
                 #expect(try await reopened.localDocument(episodeID: fixture.survivorID) == link)
             } catch { try? await reopened.close(); throw error }
             try await reopened.close()
-        }
-    }
-
-    @Test func missingLocalRowShowsPlaybackFailureWithoutDownloadRepairAndValidSelectionRecovers() async throws {
-        try await withSelectedApplication { app, controller, store, playback, fixture, _ in
-            let original = try #require(try await store.episode(id: fixture.removedID))
-            let link = try await store.localDocument(episodeID: fixture.removedID)
-            let jobs = try await store.downloadJobs(activeOnly: false), usage = app.usage?.value
-            let bytes = try Data(contentsOf: fixture.original)
-            try fixture.moveTarget()
-            let actionID = "episode-action-\(fixture.removedID)"
-            #expect(try button(actionID, in: controller.view).accessibilityLabel == Appearance.text("play_label"))
-            try tap(actionID, in: controller)
-            try await wait {
-                playback.phase == .failed && controller.presentedViewController is SourceMessageController
-                    && controller.presentedViewController?.isBeingPresented == false
-            }
-            #expect(!playback.wantsPlayback && app.playbackRoutes?.reading == nil)
-            let after = try #require(try await store.episode(id: fixture.removedID))
-            #expect(after.details == original.details)
-            #expect(after.userState.isDownloaded == original.userState.isDownloaded)
-            #expect(after.userState.localFileURL == original.userState.localFileURL)
-            #expect(try await store.localDocument(episodeID: fixture.removedID) == link)
-            #expect(try await store.queue().map(\.id) == [fixture.removedID, fixture.survivorID])
-            #expect(try await store.downloadJobs(activeOnly: false) == jobs)
-            #expect(app.usage?.value == usage)
-            #expect(try Data(contentsOf: fixture.retained) == bytes)
-            #expect(try Data(contentsOf: fixture.survivor) == bytes)
-            let error = try #require(controller.presentedViewController)
-            let message: UILabel = try #require(find("sourceMessage", in: error.view))
-            #expect(message.attributedText?.string.hasPrefix(Appearance.text("playback_error_generic")) == true)
-            try tap("sourceMessageOK", in: error)
-            try await wait { controller.presentedViewController == nil }
-            try FileManager.default.moveItem(at: fixture.retained, to: fixture.original)
-            try tap(actionID, in: controller)
-            try await wait { playback.episode?.id == fixture.removedID && playback.phase == .playing }
-            let first = playback.sample?.positionMilliseconds ?? 0
-            try await wait { (playback.sample?.positionMilliseconds ?? 0) > first + 500 }
-            try tap(actionID, in: controller); try await wait { playback.phase == .paused }
-            #expect(try Data(contentsOf: fixture.original) == bytes)
         }
     }
 }

@@ -51,7 +51,9 @@ extension LibraryViewController {
             case .autoDownload: editFeedAutoDownload(feed.id)
             case .downloadFilter: editFeedDownloadFilter(feed.id)
             case .keepUpdated(let value): writeFeedPreference(feedID: feed.id) { $0.keepUpdated = value }
-            case .notification(let value): writeFeedPreference(feedID: feed.id) { $0.showEpisodeNotification = value }
+            case .notification(let value):
+                writeFeedPreference(feedID: feed.id) { $0.showEpisodeNotification = value }
+                if value { Task { [askToNotify] in await askToNotify() } }
             }
         }
         content.addSubview(settings)

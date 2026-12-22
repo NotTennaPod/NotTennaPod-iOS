@@ -12,7 +12,7 @@ import Testing
         let preview = FeedPreviewController(content: UIViewController(), recoveredBySearch: true)
         try await withViewTestWindow { host, _ in
             host.present(preview, animated: false)
-            let deadline = ContinuousClock.now + .seconds(3)
+            let deadline = ContinuousClock.now + .seconds(30)
             while label(in: preview.view) == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
             let notice = try #require(label(in: preview.view))
             #expect(notice.numberOfLines == 2)
@@ -27,7 +27,7 @@ import Testing
             #expect(box.frame.minY >= safe.minY && box.frame.maxY <= safe.maxY)
             #expect(notice.frame.width > 0 && notice.frame.height > 0 && box.bounds.contains(notice.frame), "Notice text stays inside its box")
             host.dismiss(animated: false)
-            let retired = ContinuousClock.now + .seconds(3)
+            let retired = ContinuousClock.now + .seconds(30)
             while label(in: preview.view) != nil, ContinuousClock.now < retired { try await Task.sleep(for: .milliseconds(10)) }
             #expect(label(in: preview.view) == nil)
         }

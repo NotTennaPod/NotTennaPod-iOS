@@ -118,22 +118,6 @@ import Testing
         #expect(try await drain(decoder).samples.isEmpty)
     }
 
-    @MainActor @Test(arguments: files)
-    func nativeFactoryPlaysProcessedTailAndRecoversAfterSeek(path: String) async throws {
-        let factory = try PCMRecoveryFactory(nativeSourceURL: fixture(path), makeTransport: { NativeSampleBufferTransport(muted: true) })
-        for start: Int64 in [7000, 7500] {
-            let session = try await factory.make(positionMilliseconds: start, parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))
-            defer { session.close() }
-            try await session.prepare(); try session.play()
-            let deadline = ContinuousClock.now + .seconds(10)
-            while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline { await Task.yield() }
-            #expect(session.state == .ended && session.failure == nil)
-            #expect(session.writtenFrames > 0 && session.presentedFrames == session.writtenFrames)
-            #expect(session.sourceSeekable == true && (session.sourceDurationMilliseconds ?? 0) >= 8000)
-            session.close()
-        }
-    }
-
     @MainActor @Test(arguments: ["playback-30sec.mp3", "StreamingFormats/tone-vorbis.ogg", "StreamingFormats/tone-opus.webm"])
     func unsupportedNativeSourceDoesNotCreateTransport(path: String) async throws {
         var outputs = 0

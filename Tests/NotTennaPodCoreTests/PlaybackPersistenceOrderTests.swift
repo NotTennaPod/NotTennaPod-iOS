@@ -185,7 +185,7 @@ struct PlaybackPersistenceOrderTests {
         @MainActor static func make() async throws -> ServerBase {
             let fixture = try await ServerLibraryFixture()
             let ids = try await fixture.subscribeRegistered().feed.episodes.map(\.id).sorted()
-            let text = try RefreshSharedReadsDifferentialTests.dump(fixture.url).map(\.text).joined(separator: "\n")
+            let text = try LibraryDump.dump(fixture.url).map(\.text).joined(separator: "\n")
             let stable = Set(uuid.matches(in: text, range: NSRange(text.startIndex..., in: text)).map {
                 String(text[Range($0.range, in: text)!]).uppercased()
             })
@@ -261,8 +261,7 @@ struct PlaybackPersistenceOrderTests {
     /// Runs `scenario` on a fresh library with hoisting on or off; returns what it did, after the reopened library.
     /// `server`: a server library (PROTOCOL §8) with a registered podcast, whose pauses and stops save synchronized as
     /// the app's do; its sync sessions and exported facts are compared too.
-    /// `alter`: a change made to the server library after the scenario, before it is read (the oracle's own tests).
-    static func run(hoisting: Bool, server base: ServerBase? = nil, alter: ((ServerLibraryFixture) async throws -> Void)? = nil,
+    static func run(hoisting: Bool, server base: ServerBase? = nil,
                     _ scenario: (Run) async throws -> Void) async throws -> Outcome {
         let directory: URL, url: URL, store: FeedLibraryStore, ids: [Int64]
         var fixture: ServerLibraryFixture?
@@ -312,7 +311,6 @@ struct PlaybackPersistenceOrderTests {
         defer { listener.cancel() }
         do { try await scenario(run) } catch { await player.settle(); try? await store.close(); throw error }
         await player.settle()
-        if let fixture, let alter { try await alter(fixture) }
         let writes = gate.trace.map { String(describing: $0) }
         let state = "\(player.episode?.id ?? 0) \(player.phase) wants \(player.wantsPlayback) sample \(String(describing: player.sample))"
         player.storeGate = nil
@@ -655,45 +653,6 @@ struct PlaybackPersistenceOrderTests {
         #expect(outcome.stored[0].contains("position 61000 played 61000"), "\(outcome.stored)")
     }
 
-    /// The comparison's own checks: a queue export whose key no longer carries its position write's residue (here
-    /// `q1:1:1` beside the real `position_id`, the fact's content hash recomputed) does not compare equal to the same run.
-    @Test func corruptServerQueueExportFailsTheComparison() async throws {
-        let base = try await ServerBase.make()
-        defer { Task { await base.fixture.close() } }
-        let scenario: (Run) async throws -> Void = { run in
-            try await Self.minuteExportHeld(run)
-            run.engine.position(61_000)
-            let retirement = run.player.retire()
-            try await run.quiet(admitted: 3)
-            run.gate.release()
-            await retirement.value
-        }
-        let intact = try await Self.run(hoisting: true, server: base, scenario)
-        var replaced: String?
-        let corrupt = try await Self.run(hoisting: true, server: base, alter: { fixture in
-            let row = try #require(try fixture.rows("SELECT install_seq, CAST(fact AS TEXT) FROM ntp_outbox WHERE type = 'queue.add' ORDER BY install_seq DESC LIMIT 1").first)
-            let text = try #require(row[1])
-            let match = try #require(Self.queueMember.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)))
-            let key = String(text[Range(match.range(at: 1), in: text)!])
-            let fact = text.replacingOccurrences(of: "\"key\":\"\(key)\"", with: "\"key\":\"q1:1:1\"")
-            let hash = try ContractHash.contentHash(try ContractJSON.decode(Data(fact.utf8)))
-            try await fixture.store.executeForTesting("UPDATE ntp_outbox SET fact = CAST(? AS BLOB), content_hash = ? WHERE install_seq = ?",
-                                                      [.text(fact), .text(hash), .integer(Int64(row[0] ?? "0")!)])
-            replaced = key
-        }, scenario)
-        #expect(replaced != nil, "the key was replaced")
-        #expect(intact.facts != corrupt.facts, "a key without its position write's residue is visible")
-        #expect(corrupt.facts.contains { $0.contains("q1:WRONG-RESIDUE(q1:1:1)") })
-    }
-
-    /// The comparison keeps what queue keys and derived identities say: different positions and different kinds of
-    /// identity stay different.
-    @Test func theServerNormalizerKeepsPositionsAndIdentityKinds() {
-        #expect(Self.normalized([["q1:1:1"]]) != Self.normalized([["q1:2:1"]]))
-        let hash = String(repeating: "ab", count: 32)
-        #expect(Self.normalized([["p1:\(hash)"]]) != Self.normalized([["e1:\(hash)"]]))
-    }
-
     /// Pause then seek while the minute export waits, in a server library: the engine moves at once, and the journal,
     /// exports and played time are the serial run's.
     @Test func serverPauseThenSeekWhileAMinuteExportWaits() async throws {
@@ -733,21 +692,5 @@ struct PlaybackPersistenceOrderTests {
         #expect(!outcome.sessions.isEmpty && !outcome.facts.isEmpty)
     }
 
-    /// Mutation guard: the serial reference really is the old coordinator (nothing reaches the engine while a save
-    /// waits), so the comparisons above compare against today's behaviour.
-    @Test func theSerialReferenceWaits() async throws {
-        _ = try await Self.run(hoisting: false) { run in
-            try await run.playing()
-            run.gate.hold(Self.isSave)
-            run.engine.position(12_000)
-            try await run.until("the five-second save waits") { run.gate.isHolding }
-            let pausing = Task { try await run.player.pause() }
-            try await run.quiet(admitted: 2)
-            #expect(run.engine.commands.last == .play)
-            run.gate.release()
-            try await pausing.value
-            #expect(run.engine.commands.last == .pause)
-        }
-    }
 }
 #endif

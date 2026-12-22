@@ -40,7 +40,7 @@ extension ServerSyncEngine {
                 log("apply", "dropped pending commits after \(live.seq)")
                 return false
             }
-            let input = ServerUnitInput(commit: next.commit, cursor: next.cursor, watermark: pullWatermark, now: now(), crash: stepCrashPoint)
+            let input = ServerUnitInput(commit: next.commit, cursor: next.cursor, watermark: pullWatermark, now: now(), crash: crashPoint)
             let applied: ServerUnitResult?
             // A unit whose secrets the server refused to send waits; pushing goes on.
             do { applied = try await applyUnit(input, report: &report) } catch is ServerRequestGated { return false }
@@ -48,7 +48,7 @@ extension ServerSyncEngine {
             report.appliedUnits += 1
             if !result.alreadyApplied { await record(result, into: &report) }
             // Each unit's change is told at once: a long catch-up shows its progress (PROTOCOL §6.8).
-            if !deferDelivery { await publishChanges(&report) }
+            await publishChanges(&report)
             if result.queueSafeguard != nil { try await drainQueueSafeguards() }
             try archive.dropPendingCommits(through: next.commit.seq, logID: live.logID)
 #if NTP_TEST_SEAMS
@@ -119,7 +119,7 @@ extension ServerSyncEngine {
             report.pause = .transportConflict
             log("paused", "\(ServerPauseReason.transportConflict.rawValue) a slot of this installation holds another library's fact")
         }
-        if !deferDelivery { await publishChanges(&report) }
+        await publishChanges(&report)
     }
 
     /// Deletes the rows of hidden removals in bounded transactions, paced like units while audio

@@ -58,7 +58,7 @@ struct LocalPlaybackAssetLoaderTests {
         } catch { try? await store.close(); throw error }
     }
     private func wait(_ check: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(12)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !check(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(check())
     }

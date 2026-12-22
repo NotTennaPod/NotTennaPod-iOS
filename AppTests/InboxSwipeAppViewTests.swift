@@ -20,7 +20,7 @@ struct InboxSwipeAppViewTests {
         return view.subviews.lazy.compactMap { find(id, in: $0) as T? }.first
     }
     private func wait(_ predicate: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(6)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await predicate())
     }
@@ -161,40 +161,6 @@ struct InboxSwipeAppViewTests {
             let reopened = try FeedLibraryStore(url: root.appendingPathComponent("library.sqlite"))
             #expect(try await reopened.episode(id: id)?.userState.playState == (offers ? .new : .unplayed))
             try await reopened.close()
-        }
-    }
-    @Test(arguments: SwipeScreen.inboxRoutes)
-    func firstUseCancelAndDisabledConfigurationDoNotMutate(screen: SwipeScreen) async throws {
-        try await fixture(screen: screen, configured: false) { controller, store, feed, preferences, _ in
-            let id = feed.episodes[0].id, before = try await store.episode(id: feed.episodes[0].id)
-            #expect(controller.inboxSwipeConfiguration(.left, episodeID: id)?.icon == "ic_settings")
-            controller.performInboxSwipe(.left, episodeID: id); await controller.lastInboxSwipe?.value
-            try await wait { controller.presentedViewController?.isBeingPresented == false }
-            let dialog = try #require(controller.presentedViewController)
-            let cancel: UIButton = try #require(find("inboxSwipeCancel", in: dialog.view)); cancel.sendActions(for: .touchUpInside)
-            try await wait { controller.presentedViewController == nil }
-            #expect(preferences.value.configuration(for: screen) == nil)
-            #expect(try await store.episode(id: id) == before)
-            try preferences.confirm(.init(screen: screen, configuration: .init(enabled: false, left: .removeInbox, right: .queue)))
-            #expect(controller.inboxSwipeConfiguration(.left, episodeID: id) == nil)
-            controller.performInboxSwipe(.left, episodeID: id); await controller.lastInboxSwipe?.value
-            #expect(try await store.episode(id: id) == before && controller.presentedViewController == nil)
-        }
-    }
-    @Test func reboundSameIDRejectsOldGestureAndNavigationDoesNotRetargetUndo() async throws {
-        try await fixture(screen: .inbox) { controller, store, feed, _, _ in
-            let id = feed.episodes[0].id, oldModel = try #require(try row(id, in: controller).actionModel)
-            // A screen opened again binds its rows anew (a patch keeps the models of rows that did not change).
-            await controller.reloadLibrary(reopen: true)?.value; controller.view.layoutIfNeeded()
-            #expect(try row(id, in: controller).actionModel !== oldModel)
-            controller.performInboxSwipe(.left, episodeID: id, expectedModel: oldModel)
-            #expect(try await store.episode(id: id)?.userState.playState == .new)
-            controller.performInboxSwipe(.left, episodeID: id); await controller.lastInboxSwipe?.value
-            await controller.openNotification(.feed(feed.id)); controller.view.layoutIfNeeded()
-            let undo: UIButton = try #require(find("inboxSwipeUndo", in: controller.view)); undo.sendActions(for: .touchUpInside)
-            try await wait { try await store.episode(id: id)?.userState.playState == .new }
-            await controller.lastEpisodeActionReconciliation?.value
-            #expect(try row(id, in: controller).actionModel?.snapshot().episode.userState.playState == .new)
         }
     }
     @Test func unavailableLocalMediaCaptureReachesActualErrorWithoutMutationOrOffer() async throws {

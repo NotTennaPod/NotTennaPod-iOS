@@ -47,4 +47,4 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-ThreadingHTTPServer(("0.0.0.0", PORTS["authenticated"]), Handler).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", PORTS["authenticated"]), Handler).serve_forever()

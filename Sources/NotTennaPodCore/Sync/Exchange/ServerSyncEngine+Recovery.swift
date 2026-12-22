@@ -204,7 +204,7 @@ extension ServerSyncEngine {
         recovery.caughtUp = true
         try await store.updateServerRecovery { $0 = recovery }
         // The fence lifted: every episode's adoption may be decided again, told now.
-        if !deferDelivery { await publishChanges(&report) }
+        await publishChanges(&report)
         log("recovery", "caught up: \(outcome.recovered) changes restored" + (outcome.problems > 0 ? ", \(outcome.problems) could not be restored" : "")
             + (outcome.unresolved > 0 ? ", \(outcome.unresolved) wait for another device to restore what they depend on" : ""))
         caughtUpNow = true

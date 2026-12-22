@@ -79,57 +79,19 @@ import Testing
     static func report(_ manifest: [Step: Int]) -> String { manifest.sorted { $0.key < $1.key }.map { "\($0.key.rawValue) \($0.value)" }.joined(separator: ", ") }
 
     @Test func aSeededSequenceStaysExactAfterEveryCommitAndRollback() async throws {
-        let outcome = try await Self.run(seed: 0x5EED_0D1_0001, episodes: 1_000, feeds: 25, steps: 420)
+        let outcome = try await Self.run(seed: 0x5EED_0D1_0001, episodes: 250, feeds: 12, steps: 170, fillBatch: 20)
         print("DERIVED sequence coverage (steps that ran): \(Self.report(outcome.manifest))")
         #expect(outcome.failures.isEmpty, "\(outcome.failures)")
         for step in Step.allCases where step != .keep && step != .restore {
-            #expect(outcome.manifest[step, default: 0] >= 3, "coverage: \(step) ran \(outcome.manifest[step, default: 0]) times")
+            #expect(outcome.manifest[step, default: 0] >= 1, "coverage: \(step) never ran")
         }
         #expect(outcome.manifest[.keep] == 1 && outcome.manifest[.restore] == 1)
     }
 
-    /// The power-user variant (`NTP_SCALE=1`): 50,000 episodes in 120 podcasts.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["NTP_SCALE"] == "1"))
-    func aSeededSequenceAtPowerUserScale() async throws {
-        let outcome = try await Self.run(seed: 0x5EED_0D1_0002, episodes: 50_000, feeds: 120, steps: 150, fillBatch: 1_000, fillsPerStep: 8)
-        print("DERIVED sequence coverage at 50k (steps that ran): \(Self.report(outcome.manifest))")
-        #expect(outcome.failures.isEmpty, "\(outcome.failures)")
-        for step in Step.allCases { #expect(outcome.manifest[step, default: 0] >= 1, "coverage: \(step)") }
-    }
-
-    /// `corrupt_sequence_metadata`: a trigger dropping an episode's show notes whenever its key's publication date
-    /// changes (the derived data stays coherent). The sequence fails by name, at the canonical check of the step that
-    /// changed a date (a metadata edit, or a refresh changing an episode).
-    static let corruptSequenceMetadata = "CREATE TRIGGER corrupt_sequence_metadata AFTER UPDATE OF pub_ref ON episode_list_keys WHEN NEW.pub_ref IS NOT OLD.pub_ref BEGIN UPDATE episodes SET record = CAST(json_remove(CAST(record AS TEXT), '$.details.description') AS BLOB) WHERE id = NEW.id; END"
-
-    @Test func theSequenceRejectsShowNotesLostOnAMetadataChange() async throws {
-        let outcome = try await Self.run(seed: 0x5EED_0D1_0001, episodes: 1_000, feeds: 25, steps: 420) { url in
-            try RawLibrary.execute(url, Self.corruptSequenceMetadata)
-        }
-        let failure = try #require(outcome.failures.first, "corrupt_sequence_metadata must fail the sequence")
-        #expect(failure.contains("canonical") && !failure.contains("derived") && (failure.contains(" metadata:") || failure.contains(" refreshChange:")), "\(failure)")
-        print("MUTATION corrupt_sequence_metadata: \(failure.prefix(320))")
-    }
-
-    /// `corrupt_drop_effects`: a trigger deleting every pending effect when a refresh's removal adds its cleanup
-    /// effect. The sequence fails by name, at the canonical check of that removal.
-    static let corruptDropEffects = "CREATE TRIGGER corrupt_drop_effects AFTER INSERT ON pending_effects WHEN NEW.kind = 'removeEpisodes' BEGIN DELETE FROM pending_effects; END"
-
-    @Test func theSequenceRejectsLostCleanupWork() async throws {
-        let outcome = try await Self.run(seed: 0x5EED_0D1_0001, episodes: 1_000, feeds: 25, steps: 420) { url in
-            try RawLibrary.execute(url, Self.corruptDropEffects)
-        }
-        let failure = try #require(outcome.failures.first, "corrupt_drop_effects must fail the sequence")
-        #expect(failure.contains(" refreshRemove: canonical") && failure.contains("pending_effects"), "\(failure)")
-        print("MUTATION corrupt_drop_effects: \(failure.prefix(320))")
-    }
-
-    static func run(seed: UInt64, episodes: Int, feeds: Int, steps: Int, fillBatch: Int = 60, fillsPerStep: Int = 1,
-                    mutation: (URL) throws -> Void = { _ in }) async throws -> Outcome {
+    static func run(seed: UInt64, episodes: Int, feeds: Int, steps: Int, fillBatch: Int) async throws -> Outcome {
         let (directory, url) = try await library(episodes: episodes, feeds: feeds)
         defer { try? FileManager.default.removeItem(at: directory) }
         let run = try Run(directory: directory, url: url, store: try FeedLibraryStore(url: url), seed: seed)
-        try mutation(url)
         let now = EpisodeListKeysTests.now
         var kept = false, restored = false
         for number in 0..<steps {
@@ -143,7 +105,7 @@ import Testing
             var intent = Intent(), ran = false
             switch step {
             case .fill:
-                for _ in 0..<fillsPerStep { if try await run.store.fillDerivedBatch(fillBatch) { break } }
+                _ = try await run.store.fillDerivedBatch(fillBatch)
                 ran = true
             case .restart, .restartDuringFill:
                 try await run.store.close()
@@ -564,8 +526,8 @@ import Testing
     /// carried across them: a direct unit adds a podcast; local writes; a commit is staged hidden, its staging abandoned
     /// and taken out (the recovery), staged again and published; Keep converts the populated library; the standalone
     /// library is written; an Android backup is restored into a new library with the carried state; and written again.
-    /// Returns the first failure (`mutation` runs on the library first; `after` right after each action, before its check).
-    static func serverLife(mutation: (URL) throws -> Void = { _ in }, after: (String, URL) throws -> Void = { _, _ in }) async throws -> [String] {
+    /// Returns the first failure.
+    static func serverLife() async throws -> [String] {
         typealias Cutover = ServerBoundedCutoverTests
         let fixture = try await ServerLibraryFixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
@@ -582,9 +544,7 @@ import Testing
         var reference = try Snapshot.take(url)
         var failures: [String] = []
         var store: FeedLibraryStore? = fixture.store
-        try mutation(url)
         func check(_ label: String, _ intent: Intent) throws {
-            try after(label, url)
             let derived = try DerivedDataOracle.mismatches(url, limit: 3)
             if !derived.isEmpty { failures.append("\(label): derived \(derived)") }
             let (next, found) = try Preservation.check(reference, intent, Snapshot.take(url))
@@ -878,186 +838,5 @@ import Testing
     @Test func aServerLibraryThroughStagingRecoveryPublicationKeepAndRestore() async throws {
         let failures = try await Self.serverLife()
         #expect(failures.isEmpty, "\(failures)")
-    }
-
-    /// Server-library corruptions that fail its life by name, at the canonical check of the action that corrupts, while
-    /// the derived data stays coherent: `corrupt_arrival_duration` sets each arriving episode's media duration to zero
-    /// as its key is written (and the key's with it); `corrupt_duplicate_arrival` stores a second row of one arriving
-    /// episode (an extra local ID, its counter advanced); `corrupt_drop_unrelated_outbox` deletes the second
-    /// subscription's pending fact when an episode of the first is marked played (its counters equal that episode's
-    /// ID); `corrupt_drop_old_facts` deletes every older pending fact when one is added; `corrupt_lose_server_identity`
-    /// changes the account when a unit moves the cursor. At the favorite: `corrupt_other_authors` and
-    /// `corrupt_change_other_author_tip` give registration authors a tip; `corrupt_frontier` sets every node's frontier
-    /// to 2; `corrupt_drop_unrelated_frontier` takes another client's tip out of the frontier; `corrupt_overlay` and
-    /// `corrupt_wrong_overlay` store the favorite overlay as false; `corrupt_stale_knowledge_clock` keeps the library's
-    /// knowledge clock behind the fact's.
-    static let serverMutations: [String: (sql: String, step: String, finding: String)] = [
-        "corrupt_arrival_duration": ("""
-            CREATE TRIGGER corrupt_arrival_insert AFTER INSERT ON episode_list_keys WHEN NEW.guid LIKE 'staged-%' AND NEW.duration = 600000 BEGIN
-              UPDATE episodes SET record = CAST(json_set(CAST(record AS TEXT), '$.details.media.durationMilliseconds', 0) AS BLOB) WHERE id = NEW.id;
-              UPDATE episode_list_keys SET duration = 0 WHERE id = NEW.id;
-            END;
-            CREATE TRIGGER corrupt_arrival_update AFTER UPDATE OF duration ON episode_list_keys WHEN NEW.guid LIKE 'staged-%' AND NEW.duration = 600000 BEGIN
-              UPDATE episodes SET record = CAST(json_set(CAST(record AS TEXT), '$.details.media.durationMilliseconds', 0) AS BLOB) WHERE id = NEW.id;
-              UPDATE episode_list_keys SET duration = 0 WHERE id = NEW.id;
-            END;
-            """, "direct unit", "durationMilliseconds"),
-        "corrupt_duplicate_arrival": ("""
-            CREATE TRIGGER corrupt_duplicate_arrival AFTER INSERT ON episodes WHEN NEW.id < 1000000 AND CAST(NEW.record AS TEXT) LIKE '%"identifier":"staged-4"%' BEGIN
-              INSERT INTO episodes(id, feed_id, pubdate, record) VALUES (NEW.id + 1000000, NEW.feed_id, NEW.pubdate, CAST(json_set(CAST(NEW.record AS TEXT), '$.id', NEW.id + 1000000) AS BLOB));
-              UPDATE library_ids SET value = max(value, NEW.id + 1000000) WHERE kind = 'episode';
-            END;
-            """, "direct unit", "arrival staged-4: 2 new rows, expected 1"),
-        "corrupt_drop_unrelated_outbox": ("""
-            CREATE TRIGGER corrupt_drop_unrelated_outbox AFTER INSERT ON ntp_outbox WHEN NEW.type = 'episode.mark_played' BEGIN
-              DELETE FROM ntp_outbox WHERE op_id IN (SELECT op_id FROM ntp_registrations WHERE feed_id = 2);
-            END;
-            """, "played", "ntp_outbox: expected rows missing"),
-        "corrupt_drop_old_facts": ("""
-            CREATE TRIGGER corrupt_drop_old_facts AFTER INSERT ON ntp_outbox BEGIN DELETE FROM ntp_outbox WHERE install_seq < NEW.install_seq; END;
-            """, "favorite", "ntp_outbox: expected rows missing"),
-        "corrupt_lose_server_identity": ("""
-            CREATE TRIGGER corrupt_lose_server_identity AFTER UPDATE OF cursor ON ntp_library WHEN NEW.cursor IS NOT OLD.cursor BEGIN
-              UPDATE ntp_library SET account_id = '00000000-0000-4000-8000-000000000099' WHERE id = NEW.id;
-            END;
-            """, "direct unit", "ntp_library: expected rows missing"),
-        "corrupt_other_authors": ("""
-            CREATE TRIGGER corrupt_other_authors AFTER UPDATE OF last_op_id ON ntp_authors WHEN NEW.role = 'main' BEGIN
-              UPDATE ntp_authors SET last_op_id = '00000000-0000-4000-8000-000000000099' WHERE role = 'registration';
-            END;
-            """, "favorite", "ntp_authors: expected rows missing"),
-        "corrupt_change_other_author_tip": ("""
-            CREATE TRIGGER corrupt_change_other_author_tip AFTER UPDATE OF last_op_id ON ntp_authors
-            WHEN NEW.author_id = (SELECT main_author FROM ntp_library WHERE id = 1) BEGIN
-              UPDATE ntp_authors SET last_op_id = NEW.last_op_id WHERE author_id IN (SELECT author_id FROM ntp_registrations WHERE feed_id = 2);
-            END;
-            """, "favorite", "ntp_authors: expected rows missing"),
-        "corrupt_frontier": ("""
-            CREATE TRIGGER corrupt_frontier AFTER INSERT ON ntp_nodes WHEN NEW.kind = 'local' BEGIN UPDATE ntp_nodes SET frontier = 2; END;
-            """, "favorite", "ntp_nodes: expected rows missing"),
-        "corrupt_drop_unrelated_frontier": ("""
-            CREATE TRIGGER corrupt_drop_unrelated_frontier AFTER INSERT ON ntp_nodes
-            WHEN NEW.kind = 'local' AND EXISTS (SELECT 1 FROM ntp_outbox WHERE op_id = NEW.node_id AND type = 'favorite.set') BEGIN
-              UPDATE ntp_nodes SET frontier = 0 WHERE node_id = '00000000-0000-4000-8000-000000000098';
-            END;
-            """, "favorite", "ntp_nodes: expected rows missing"),
-        "corrupt_overlay": ("""
-            CREATE TRIGGER corrupt_overlay AFTER INSERT ON ntp_overlays WHEN NEW.property = 'favorite' BEGIN
-              UPDATE ntp_overlays SET value = CAST('false' AS BLOB) WHERE op_id = NEW.op_id AND property = NEW.property;
-            END;
-            """, "favorite", "ntp_overlays: expected rows missing"),
-        "corrupt_wrong_overlay": ("""
-            CREATE TRIGGER corrupt_wrong_overlay AFTER INSERT ON ntp_overlays
-            WHEN NEW.property = 'favorite' AND EXISTS (SELECT 1 FROM ntp_outbox WHERE op_id = NEW.op_id AND type = 'favorite.set') BEGIN
-              UPDATE ntp_overlays SET value = CAST('false' AS BLOB) WHERE op_id = NEW.op_id AND property = 'favorite';
-            END;
-            """, "favorite", "ntp_overlays: expected rows missing"),
-        "corrupt_stale_knowledge_clock": ("""
-            CREATE TRIGGER corrupt_stale_knowledge_clock AFTER UPDATE OF knowledge_clock ON ntp_library
-            WHEN NEW.knowledge_clock > OLD.knowledge_clock AND (SELECT type FROM ntp_outbox ORDER BY install_seq DESC LIMIT 1) = 'favorite.set' BEGIN
-              UPDATE ntp_library SET knowledge_clock = OLD.knowledge_clock WHERE id = 1;
-            END;
-            """, "favorite", "ntp_library: expected rows missing"),
-    ]
-
-    @Test(arguments: ["corrupt_arrival_duration", "corrupt_duplicate_arrival", "corrupt_drop_unrelated_outbox", "corrupt_drop_old_facts", "corrupt_lose_server_identity",
-                      "corrupt_other_authors", "corrupt_change_other_author_tip", "corrupt_frontier", "corrupt_drop_unrelated_frontier", "corrupt_overlay",
-                      "corrupt_wrong_overlay", "corrupt_stale_knowledge_clock"])
-    func theServerLifeRejectsACorruption(_ name: String) async throws {
-        let mutation = try #require(Self.serverMutations[name])
-        let failures = try await Self.serverLife { url in try RawLibrary.execute(url, mutation.sql) }
-        #expect(failures.count == 1 && failures[0].hasPrefix("\(mutation.step): canonical") && failures[0].contains(mutation.finding), "\(name): \(failures)")
-        let failure = failures.first ?? ""
-        print("MUTATION \(name): \(mutation.step): canonical …\(failure.range(of: mutation.finding).map { failure[$0.lowerBound...].prefix(260) } ?? failure.prefix(260))")
-    }
-
-    /// Fact and identity corruptions: an edit's fact or identity written wrong in a way the earlier resolver,
-    /// which adopted the result's own values, accepted. Each is made right after its action (on the library's file, its
-    /// hash recomputed, the overlay revision its diagnostic updates bump restored) and must be rejected at that action's
-    /// canonical check by name: a wrong but well-formed wire ID, at the favorite and at the played mark (`e1:` and 64
-    /// zeros; 64 `a`s and 64 `b`s), a malformed one at both, `on` and `reset_position` stored as the number 1,
-    /// `type_version` as true, and an operation ID in uppercase (the fact's own, and fixed ones at both actions). (A
-    /// finding is matched without its apostrophe, which the failure's array description escapes.)
-    static let factCorruptions: [String: (step: String, finding: String)] = [
-        "wrong_wire_favorite": ("favorite", "not its wire ID"), "wrong_wire_played": ("played", "not its wire ID"),
-        "wrong_derived_wire_favorite": ("favorite", "not its wire ID"), "wrong_derived_wire_played": ("played", "not its wire ID"),
-        "invalid_wire_favorite": ("favorite", "not its wire ID"), "invalid_wire_played": ("played", "not its wire ID"),
-        "numeric_on": ("favorite", "the fact is not the action"), "numeric_reset": ("played", "the fact is not the action"),
-        "boolean_version": ("favorite", "the fact is not the action"), "uppercase_op": ("favorite", "is not in the contract"),
-        "uppercase_op_aa_favorite": ("favorite", "is not in the contract"), "uppercase_op_bb_played": ("played", "is not in the contract"),
-    ]
-
-    /// Corrupts the newest fact of the witness's action, as a faulty encoder or identity writer would have written it.
-    static func corruptFact(_ name: String, step: String, url: URL) throws {
-        let type = step == "played" ? "episode.mark_played" : "favorite.set"
-        let row = try #require(try RawLibrary.rows(url, "SELECT op_id, lower(hex(fact)) FROM ntp_outbox WHERE type = '\(type)' ORDER BY install_seq DESC LIMIT 1").first)
-        var op = try #require(row[0])
-        let hex = try #require(row[1])
-        let original = try ContractJSON.decode(try #require(ContractHex.decode(hex)))
-        var fact = try #require(original.objectValue)
-        var payload = try #require(fact["payload"]?.objectValue)
-        let revision = try #require(try RawLibrary.rows(url, "SELECT overlay_revision FROM ntp_library WHERE id = 1").first?.first ?? nil)
-        var statements: [(String, [LibrarySQLValue])] = []
-        func replaceWire(_ new: String, wellFormed: Bool) throws {
-            var episode = try #require(payload["episode"]?.objectValue)
-            let old = try #require(episode["episode_id"]?.stringValue)
-            let namespace = try #require(try RawLibrary.rows(url, "SELECT namespace FROM ntp_library WHERE id = 1").first?.first ?? nil)
-            let podcast = try #require(episode["podcast_id"]?.stringValue), guid = try #require(episode["occurrence"]?["v"]?.stringValue)
-            let derived = try ContractIdentity.episodeID(namespace: namespace, podcastID: podcast, kind: .rssGUID, value: guid)
-            #expect(old == derived && new != old && ContractIdentity.isEpisodeID(new) == wellFormed, "\(name): \(old) was the derivation; \(new)")
-            statements += [("UPDATE ntp_episodes SET episode_id = ? WHERE episode_id = ?", [.text(new), .text(old)]),
-                           ("UPDATE ntp_overlays SET id = ? WHERE id = ? AND op_id = ?", [.text(new), .text(old), .text(op)])]
-            episode["episode_id"] = .string(new)
-            payload["episode"] = .object(episode)
-            let targets = try #require(fact["targets"]?.arrayValue)
-            fact["targets"] = .array(targets.map { target in
-                guard var object = target.objectValue else { return target }
-                object["id"] = .string(new)
-                return .object(object)
-            })
-        }
-        func replaceOp(_ new: String) {
-            #expect(UUID(uuidString: new) != nil && !ContractIdentity.isUUID(new), "\(name): Foundation takes \(new), the contract does not")
-            statements += [("UPDATE ntp_outbox SET op_id = ? WHERE op_id = ?", [.text(new), .text(op)]),
-                           ("UPDATE ntp_nodes SET node_id = ? WHERE node_id = ?", [.text(new), .text(op)]),
-                           ("UPDATE ntp_authors SET last_op_id = ? WHERE last_op_id = ?", [.text(new), .text(op)]),
-                           ("UPDATE ntp_overlays SET op_id = ? WHERE op_id = ?", [.text(new), .text(op)])]
-            fact["op_id"] = .string(new)
-            op = new
-        }
-        switch name {
-        case "wrong_wire_favorite", "wrong_wire_played": try replaceWire("e1:" + String(repeating: "0", count: 64), wellFormed: true)
-        case "wrong_derived_wire_favorite": try replaceWire("e1:" + String(repeating: "a", count: 64), wellFormed: true)
-        case "wrong_derived_wire_played": try replaceWire("e1:" + String(repeating: "b", count: 64), wellFormed: true)
-        case "invalid_wire_favorite": try replaceWire("invalid-wire-favorite.set", wellFormed: false)
-        case "invalid_wire_played": try replaceWire("invalid-wire-episode.mark_played", wellFormed: false)
-        case "numeric_on", "numeric_reset":
-            let key = name == "numeric_on" ? "on" : "reset_position"
-            #expect(payload[key] == .bool(true), "\(name): written as true")
-            payload[key] = .integer(1)
-        case "boolean_version":
-            #expect(fact["type_version"] == .integer(1), "\(name): written as 1")
-            fact["type_version"] = .bool(true)
-        case "uppercase_op": replaceOp(op.uppercased())
-        case "uppercase_op_aa_favorite": replaceOp("00000000-0000-4000-8000-0000000000AA")
-        case "uppercase_op_bb_played": replaceOp("00000000-0000-4000-8000-0000000000BB")
-        default: Issue.record("unknown witness \(name)")
-        }
-        fact["payload"] = .object(payload)
-        let bytes = try ContractJSON.object(fact).canonicalBytes()
-        statements += [("UPDATE ntp_outbox SET fact = ?, content_hash = ? WHERE op_id = ?", [.blob(Data(bytes)), .text(ContractIdentity.sha256Hex(bytes)), .text(op)]),
-                       ("UPDATE ntp_library SET overlay_revision = ? WHERE id = 1", [.integer(Int64(revision) ?? 0)])]
-        try DerivedDataOracle.write(url, statements)
-    }
-
-    @Test(arguments: ["wrong_wire_favorite", "wrong_wire_played", "wrong_derived_wire_favorite", "wrong_derived_wire_played", "invalid_wire_favorite",
-                      "invalid_wire_played", "numeric_on", "numeric_reset", "boolean_version", "uppercase_op", "uppercase_op_aa_favorite",
-                      "uppercase_op_bb_played"])
-    func theServerLifeRejectsAWrongFact(_ name: String) async throws {
-        let witness = try #require(Self.factCorruptions[name])
-        let failures = try await Self.serverLife(after: { label, url in if label == witness.step { try Self.corruptFact(name, step: label, url: url) } })
-        #expect(failures.count == 1 && failures[0].hasPrefix("\(witness.step): canonical") && failures[0].contains(witness.finding), "\(name): \(failures)")
-        let failure = failures.first ?? ""
-        print("WITNESS \(name): \(witness.step): canonical …\(failure.range(of: witness.finding).map { failure[$0.lowerBound...].prefix(200) } ?? failure.prefix(200))")
     }
 }

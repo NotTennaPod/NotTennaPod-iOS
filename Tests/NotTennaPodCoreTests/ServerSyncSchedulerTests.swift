@@ -251,9 +251,12 @@ import Testing
     /// Moves `clock` on by `step` until `condition` holds, the scheduler settling after each step.
     func advance(_ clock: TestClock, by step: Duration, until condition: @MainActor () -> Bool, _ scheduler: ServerSyncScheduler,
                  sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        for _ in 0..<100 where !condition() {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !condition(), ContinuousClock.now < deadline {
             try await advance(clock, by: step, sourceLocation: sourceLocation)
             try await settled(scheduler, sourceLocation: sourceLocation)
+            // What the step woke runs before the next one.
+            try await Task.sleep(for: .milliseconds(5))
         }
         #expect(condition(), sourceLocation: sourceLocation)
     }

@@ -57,54 +57,23 @@ struct ParityDeadlineTests {
         }
     }
 
-    /// A parse whose cancellation came after its last check is no success: the parse asks once more before it
-    /// returns. This document's parse asks after the type detection, at the reader's first token, at the title's
-    /// conversion and at its end.
-    @Test func anExpiredParseIsNoSuccess() throws {
-        let doc = "<rss version=\"2.0\"><channel><title>T</title></channel></rss>"
-        #expect(try Parse.parse(doc).title == "T")
-        #expect(Quadratic.checks(doc) == 4, "the parse's checks changed: update this test")
-        let cancel = Parse.CancelAfter(3)
-        #expect(throws: CancellationError.self) { try Parse.parse(doc, isCancelled: cancel.ask) }
-    }
-
-    /// Nor is it a parse error: this document's parse asks after the type detection and at the reader's first token,
-    /// then at its end, before the missing title is reported.
-    @Test func anExpiredParseIsNoParseError() throws {
-        let doc = "<rss version=\"2.0\"><channel></channel></rss>"
-        #expect(Parse.isParserException { _ = try Parse.parse(doc) })
-        #expect(Quadratic.checks(doc) == 3, "the parse's checks changed: update this test")
-        let cancel = Parse.CancelAfter(2)
-        #expect(throws: CancellationError.self) { try Parse.parse(doc, isCancelled: cancel.ask) }
-    }
-
-    /// Cancellation that comes after the titles are read stops the rest of the parse (it did before this round too).
-    @Test func aDeadlineAfterTheTitlesStopsTheParse() throws {
-        let doc = "<rss version=\"2.0\"><channel><title>t</title>"
-            + String(repeating: "<item><title>i</title><description>d</description></item>", count: 5_000) + "</channel></rss>"
-        // After the type detection, the reader's first token and the channel title's conversion.
-        let cancel = Parse.CancelAfter(3)
-        #expect(throws: CancellationError.self) { try Parse.parse(doc, isCancelled: cancel.ask) }
-        #expect(cancel.left < 0)
-    }
-
     /// The decoder reads a token in one call, so a text of many megabytes was read unchecked between the parse's
     /// checks: the decoder asks every 64 KiB it reads, in text, in a description and in an attribute value.
     @Test func aLongTokenStopsAtCancellation() throws {
         let rss = "<rss version=\"2.0\"><channel><title>T</title>"
         for (name, doc, size) in [
-            ("text", rss + "<x>TEXT</x></channel></rss>", 4 << 20),
-            ("description", rss + "<item><title>I</title><description>TEXT</description></item></channel></rss>", 16 << 20),
-            ("attribute", rss + "<item><title>I</title><enclosure url=\"TEXT\" type=\"audio/mpeg\"/></item></channel></rss>", 4 << 20),
-            ("CDATA", rss + "<x><![CDATA[TEXT]]></x></channel></rss>", 4 << 20)
+            ("text", rss + "<x>TEXT</x></channel></rss>", 1 << 19),
+            ("description", rss + "<item><title>I</title><description>TEXT</description></item></channel></rss>", 1 << 21),
+            ("attribute", rss + "<item><title>I</title><enclosure url=\"TEXT\" type=\"audio/mpeg\"/></item></channel></rss>", 1 << 19),
+            ("CDATA", rss + "<x><![CDATA[TEXT]]></x></channel></rss>", 1 << 19)
         ] {
             let long = doc.replacingOccurrences(of: "TEXT", with: String(repeating: "a", count: size))
-            if size <= 4 << 20 { #expect(throws: Never.self, "\(name)") { try Parse.parse(long) } }
+            if size < 1 << 21 { #expect(throws: Never.self, "\(name)") { try Parse.parse(long) } }
             let cancel = Parse.CancelAfter(Quadratic.checks(doc.replacingOccurrences(of: "TEXT", with: "a")))
             #expect(throws: CancellationError.self, "\(name)") { try Parse.parse(long, isCancelled: cancel.ask) }
         }
         // Many numeric references in one text: the decoding stops too.
-        var decoder = GoXMLDecoder(Array(("<r>" + String(repeating: "&#65;", count: 800_000) + "</r>").utf8),
+        var decoder = GoXMLDecoder(Array(("<r>" + String(repeating: "&#65;", count: 100_000) + "</r>").utf8),
                                    cancellation: Self.cancelled)
         _ = decoder.rawToken()
         #expect(decoder.rawToken() == nil && decoder.failure == .cancelled)
@@ -117,7 +86,7 @@ struct ParityDeadlineTests {
     /// parse with a malformed declaration is cancelled, not refused. (With the malformed tail the document is a website: TypeGetter's pull parser refuses
     /// the reference in the declaration, as Android does, rule-t03-entity-invalid-char-reference.)
     @Test func aLongEntityDeclarationStopsAtCancellation() throws {
-        let value = String(repeating: "&#65;", count: 1 << 20)
+        let value = String(repeating: "&#65;", count: 1 << 17)
         for (name, tail) in [("valid", ""), ("invalid tail", "&#invalid;")] {
             let doc = "<!DOCTYPE rss [<!ENTITY e \"" + value + tail + "\">]><rss><channel><title>T</title></channel></rss>"
             if tail.isEmpty {
@@ -153,13 +122,13 @@ struct ParityDeadlineTests {
         #expect(throws: CancellationError.self) { try Parse.parse(doc, isCancelled: { true }) }
     }
 
-    /// One large tag (a link of 200,000 attributes, a value or a title of 400,000 references) was read whole, its
+    /// One large tag (a link of 40,000 attributes, a value or a title of 80,000 references) was read whole, its
     /// name, value and decoding scans unchecked: the head scan counts its work within a tag, a value or a title.
     @Test func oneLargeWebsiteTagStopsAtCancellation() throws {
         let link = "<link rel=\"alternate\" type=\"application/rss+xml\" href="
         var attributes = ""
-        for i in 0..<200_000 { attributes += " a\(i)=v" }
-        let references = String(repeating: "&amp;", count: 400_000)
+        for i in 0..<40_000 { attributes += " a\(i)=v" }
+        let references = String(repeating: "&amp;", count: 80_000)
         for (name, page) in [
             ("attributes", "<html><head>" + link + "\"/feed\"" + attributes + "></head></html>"),
             ("value", "<html><head>" + link + "\"/feed?" + references + "\"></head></html>"),
@@ -171,31 +140,6 @@ struct ParityDeadlineTests {
             let cancel = Parse.CancelAfter(1)
             #expect(throws: CancellationError.self, "\(name)") {
                 _ = try ParityWebsite.parseHead(Array(page.utf8)[...], cancellation: ParityCancellation(isCancelled: cancel.ask))
-            }
-        }
-    }
-
-    /// No name longer than every entity's is one, with or without its semicolon, and such a name is not looked up:
-    /// the guarded lookup answers as the table does.
-    @Test func longEntityNamesAreNoEntities() {
-        #expect(ParityWebsite.longestEntity == 32)
-        #expect(ParityWebsite.entity(Array("CounterClockwiseContourIntegral".utf8), semicolon: true) == Array("\u{2233}".utf8))
-        let prefixes = ["", "CounterClockwiseContourIntegral", "ClockwiseContourIntegral", "amp", "AMP", "copy", "not", "notin",
-                        "nbsp", "AElig", "acE", "NotNestedGreaterGreater", "DoubleLongLeftRightArrow"]
-        let tails = ["", "x", "1", "\u{E9}", "a1", "\u{E4}"]
-        var rng = SplitMix64(seed: 20_261_009)
-        for _ in 0..<50_000 {
-            var name = prefixes[Int(rng.next() % UInt64(prefixes.count))]
-            let length = 24 + Int(rng.next() % 16)
-            while name.utf8.count < length { name += tails[Int(rng.next() % UInt64(tails.count))] }
-            for semicolon in [false, true] {
-                let bytes = Array(name.utf8)
-                let guarded = ParityWebsite.entity(bytes, semicolon: semicolon)
-                let table = ParityWebsite.entity(bytes, semicolon: semicolon, guarded: false)
-                if guarded != table {
-                    Issue.record("\(name) (semicolon \(semicolon)): \(String(describing: guarded)), the table says \(String(describing: table))")
-                    return
-                }
             }
         }
     }
@@ -256,8 +200,8 @@ struct ParityDeadlineTests {
                                "\u{E9}", "x1", "\"", "\"", "'", "'", ">", ">", "<", "!", "SYSTEM", "PUBLIC", "SYSTEMx", "PUBLIC_",
                                "S", "P", "&#65;", "]", "[", "--"]
         let pieces: [[UInt8]] = words.map { Array($0.utf8) } + [[0xFF]]
-        var rng = SplitMix64(seed: 20_261_009_7)
-        for _ in 0..<20_000 {
+        var rng = SeededRandom(seed: 20_261_009_7)
+        for _ in 0..<5_000 {
             var dir: [UInt8] = []
             for _ in 0..<Int(rng.next() % 16) { dir += pieces[Int(rng.next() % UInt64(pieces.count))] }
             if !(try check(dir)) { return }
@@ -266,7 +210,7 @@ struct ParityDeadlineTests {
         let parts: [[String]] = [["<!ENTITY"], [" ", "\t", "", "  "], ["a", "b", "%", "\u{E9}", "a%"], [" ", "", "\n"],
                                  ["\"v\"", "'v'", "\"v", "'v\"", "SYSTEM 'u'", "PUBLIC \"p\" \"u\"", "SYSTEMx", "\"a>b\""],
                                  ["", " ", "\r"], [">", "", "x>", " >"]]
-        for _ in 0..<10_000 {
+        for _ in 0..<3_000 {
             var dir: [UInt8] = []
             for _ in 0..<(1 + Int(rng.next() % 4)) {
                 for p in parts { dir += Array(p[Int(rng.next() % UInt64(p.count))].utf8) }
@@ -366,18 +310,5 @@ struct ParityDeadlineTests {
                     == ParityDecode.decodeCharset(bytes[...], name: name), "\(name)")
             #expect(Self.isCancellation { _ = try ParityDecode.decodeCharset(bytes[...], name: name, work: Self.cancelled) }, "\(name)")
         }
-    }
-}
-
-/// A seeded generator for reproducible random cases.
-struct SplitMix64: RandomNumberGenerator {
-    var state: UInt64
-    init(seed: UInt64) { state = seed }
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
     }
 }

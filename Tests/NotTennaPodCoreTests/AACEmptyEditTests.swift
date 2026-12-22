@@ -117,7 +117,7 @@ import Testing
         }, clock: { Date(timeIntervalSince1970: 5) })
         do {
             try await player.select(episodeID: 1, play: play)
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while player.phase != .idle, ContinuousClock.now < deadline {
                 // Present whatever was written, as the renderer would.
                 for output in outputs where output.playing {

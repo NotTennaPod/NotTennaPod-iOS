@@ -140,7 +140,7 @@ import Testing
     @Test func blockedReadCancellationAndOriginalErrorRemainObservable() async throws {
         let input = Blocked()
         let task = Task { try await NativeAudioSourceTimeline.read(input: input, format: .mp4) }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !input.state.withLock({ $0.entered }), ContinuousClock.now < deadline { await Task.yield() }
         #expect(input.state.withLock { $0.entered })
         task.cancel()

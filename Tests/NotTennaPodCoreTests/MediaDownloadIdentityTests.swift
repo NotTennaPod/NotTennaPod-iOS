@@ -135,7 +135,7 @@ struct MediaDownloadIdentityTests {
                 acceptRepresentation: { _ in await gate.hold() }), progress: { value in progress.withLock { $0.append(value) } })
         }
         defer { task.cancel() }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(await gate.entered) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         let entered = await gate.entered
         try #require(entered)

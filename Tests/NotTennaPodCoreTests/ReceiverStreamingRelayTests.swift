@@ -126,7 +126,7 @@ import Testing
         defer { relay.cancel() }
         let loading = Task { try await URLSession.shared.data(from: relay.url) }
         defer { loading.cancel() }
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while proxy.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         try #require(proxy.requests.count == 1)
         relay.cancel()

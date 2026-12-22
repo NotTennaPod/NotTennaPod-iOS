@@ -50,7 +50,7 @@ import Testing
         #expect(actual.contains { abs(Int($0)) > 64 }, "decoded audio is silent", sourceLocation: sourceLocation)
     }
     private func wait(_ predicate: @Sendable () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while ContinuousClock.now < deadline {
             if predicate() { return }
             await Task.yield()
@@ -145,7 +145,7 @@ import Testing
         let prefix = Data(data.prefix(32768))
         let server = try await LoopbackHTTPServer.start { _ in
             // Hold the unknown-length body until the upstream idle timeout (shortened to 1 s for this test;
-            // `MediaStreamingTimeoutTests` checks the real eight seconds). Foundation can accept a closed
+            // `MediaStreamingTimeoutTests` holds the limit itself). Foundation can accept a closed
             // unterminated chunked body as EOF.
             .init(headers: ["Content-Type": "audio/aac", "Transfer-Encoding": "chunked"],
                 body: Data("\(String(prefix.count, radix: 16))\r\n".utf8) + prefix + Data("\r\n".utf8), keepConnectionOpen: true, includeAutomaticContentLength: false)
@@ -281,7 +281,7 @@ import Testing
 
     private static func chunk(_ data: Data) -> Data { Data("\(String(data.count, radix: 16))\r\n".utf8) + data + Data("\r\n".utf8) }
     @MainActor private func waitMain(_ predicate: @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }

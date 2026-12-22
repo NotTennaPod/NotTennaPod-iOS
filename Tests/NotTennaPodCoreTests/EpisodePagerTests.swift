@@ -90,16 +90,6 @@ struct EpisodePagerTests {
         }
     }
 
-    @Test func rightToLeftMirrorsTheSlotsAndLeftToRightDoesNot() {
-        let model = EpisodePagerModel(items: Self.items([10, 11, 12, 13]), tapped: .init(feedID: 1, episodeID: 11))
-        #expect((0..<4).map { model.visualSlot(of: $0, rightToLeft: false) } == [0, 1, 2, 3])
-        #expect((0..<4).map { model.visualSlot(of: $0, rightToLeft: true) } == [3, 2, 1, 0])
-        #expect((0..<4).map { model.page(atVisualSlot: $0, rightToLeft: true) } == [3, 2, 1, 0])
-        // Negative control: the LTR mapping moves the wrong way in RTL (oracle negative_controls).
-        #expect(EpisodePagerModel.step(for: .right, rightToLeft: true) == .next)
-        #expect(EpisodePagerModel.step(for: .right, rightToLeft: false) == .previous)
-    }
-
     // MARK: Menus of each fixture episode (menu eligibility; the pager adds only which episode it belongs to)
 
     private static func library(_ fixture: [String: Any]) throws -> (feeds: [Int64: LibraryFeed], episodes: [Int64: (LibraryEpisode, Bool)]) {

@@ -117,7 +117,7 @@ struct MobileImageLimitTests {
                 defer { finished.withLock { $0 = true } }
                 return try await access.load(server.url.deletingLastPathComponent().appendingPathComponent("endless"))
             }
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while server.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
             var sent = 1
             while sent < 40, !finished.withLock({ $0 }) {

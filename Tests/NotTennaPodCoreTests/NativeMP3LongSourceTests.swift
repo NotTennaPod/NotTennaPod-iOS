@@ -101,7 +101,7 @@ import Testing
         let source = NativeMP3PlaybackSource(url: url, proxy: proxy, credentials: credentials)
         let opening = Task { try await source.makeDecoder(start: CMTime(value: 1798, timescale: 1), prepareSourceTimeline: true) }
         defer { opening.cancel() }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !server.requests.contains(where: { $0.headers["range"] != nil }), ContinuousClock.now < deadline { await Task.yield() }
         if !server.requests.contains(where: { $0.headers["range"] != nil }) {
             opening.cancel(); _ = await opening.result
@@ -191,7 +191,7 @@ import Testing
     }
 
     private func wait(_ predicate: @Sendable () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(15)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }

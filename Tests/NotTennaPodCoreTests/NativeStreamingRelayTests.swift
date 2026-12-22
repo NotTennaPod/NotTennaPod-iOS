@@ -13,7 +13,7 @@ import Testing
 #endif
     }
     private func wait(_ predicate: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(predicate(), sourceLocation: sourceLocation)
     }
@@ -21,10 +21,7 @@ import Testing
     /// AVPlayer-on-relay variant was removed: it repeated these
     /// proxy and credential assertions one layer down without exercising an app route.
     @Test(arguments: [false, true]) func nativePlaybackUsesProxyForPlaylistAndOpenEndedMedia(playlist: Bool) async throws {
-        try await playbackCase(playlist: playlist, speed: 1)
-    }
-    @Test func selectedNativeProxyPlaylistPlaybackAtOneAndAHalfSpeed() async throws {
-        try await playbackCase(playlist: true, speed: 1.5)
+        try await playbackCase(playlist: playlist, speed: playlist ? 1.5 : 1)
     }
     /// An open-ended (live) stream behind an authenticated proxy at 1.5×, through the route the
     /// app selects for it. AVPlayer refuses every rate above 1× for an item of indefinite
@@ -60,7 +57,8 @@ import Testing
         try #require(failures.isEmpty, "\(failures)")
         #expect(engine.reading?.speed == 1.5 && engine.reading?.sample.status == .playing)
         let speed = try await ApplicationStreamRoute.measuredSpeed(engine)
-        #expect(abs(speed - 1.5) <= 1.5 * 0.05, "measured playback speed \(speed)")
+        // Faster than 1×, which is all the player gives such an item by itself; how exact, `HeardPlaybackRateTests` measures.
+        #expect(abs(speed - 1.5) <= 0.25, "measured playback speed \(speed)")
         engine.pause(commandID: UUID())
         #expect(engine.reading?.sample.status == .paused)
         #expect(failures.isEmpty, "\(failures)")
@@ -501,36 +499,18 @@ import Testing
     /// The first answer of a segment without a validator: half the segment under its Content-Length, a chunked half, or a
     /// range from byte 1000 (AVPlayer asked for `bytes=1000-`).
     enum UnvalidatedFirst: String, CaseIterable, Sendable { case length, chunked, range }
-    /// What the upstream would answer a resume with: another version's range (from where the relay asks, or from the
-    /// cut-off), the relayed bytes' own range, a range or a whole answer of another version that ends at the cut-off (the
-    /// representation shrank to the bytes relayed), or the whole of another version or of the segment itself.
-    enum UnvalidatedResume: String, CaseIterable, Sendable {
-        case otherRange, otherRangeFromTheCutOff, sameRange, shorterRange, otherWhole, sameWhole, shorterWhole
-    }
-    /// Without a validator, no answer can show that it continues the bytes already relayed (for example,
-    /// another version's range of the same length; an unknown length resumed by a shorter answer, whose end falls at the
-    /// cut-off). So a segment cut off after bytes were relayed fails there, without another request, whatever the
-    /// upstream would answer, even the same bytes again: a Content-Length body stays short, a chunked one ends inside a
-    /// chunk, and nothing follows the relayed bytes.
-    @Test(arguments: UnvalidatedFirst.allCases, UnvalidatedResume.allCases)
-    func aSegmentWithoutAValidatorCutOffAfterRelayedBytesFails(first: UnvalidatedFirst, resume: UnvalidatedResume) async throws {
-        let start = first == .range ? 1000 : 0, cut = start + Self.half
-        let result = try await relayedSegment(range: first == .range ? "bytes=\(start)-" : nil) { attempt, request in
-            guard attempt > 1 else {
-                switch first {
-                case .length: return Self.cutOff(etag: nil)
-                case .chunked: return Self.chunkedCutOff(etag: nil)
-                case .range: return Self.cutOffRange(from: start)
-                }
-            }
-            switch resume {
-            case .otherRange: return Self.partial(request, of: Self.otherVersion, etag: nil)
-            case .otherRangeFromTheCutOff: return Self.partial(request, of: Self.otherVersion, etag: nil, from: cut)
-            case .sameRange: return Self.partial(request, etag: nil)
-            case .shorterRange: return Self.partial(request, of: Self.otherVersion.prefix(cut), etag: nil, from: start)
-            case .otherWhole: return Self.whole(Self.otherVersion, etag: nil)
-            case .sameWhole: return Self.whole(Self.segment, etag: nil)
-            case .shorterWhole: return Self.whole(Self.otherVersion.prefix(cut), etag: nil)
+    /// Without a validator, no answer can show that it continues the bytes already relayed (another version's range of the
+    /// same length, or a shorter whole one). So a segment cut off after bytes were relayed fails there, without another
+    /// request: a Content-Length body stays short, a chunked one ends inside a chunk, and nothing follows the relayed bytes.
+    @Test(arguments: UnvalidatedFirst.allCases)
+    func aSegmentWithoutAValidatorCutOffAfterRelayedBytesFails(first: UnvalidatedFirst) async throws {
+        let start = first == .range ? 1000 : 0
+        let result = try await relayedSegment(range: first == .range ? "bytes=\(start)-" : nil) { attempt, _ in
+            guard attempt == 1 else { return Self.whole(Self.segment, etag: nil) }
+            switch first {
+            case .length: return Self.cutOff(etag: nil)
+            case .chunked: return Self.chunkedCutOff(etag: nil)
+            case .range: return Self.cutOffRange(from: start)
             }
         }
         expectFailedWithoutSplicing(result, from: start, requests: 1)
@@ -545,7 +525,10 @@ import Testing
     }
     /// A chunked segment (no Content-Length) cut off once, or silent past the idle limit (2 s here) once, is resumed with
     /// an open-ended range from the bytes relayed, and AVPlayer receives the segment itself, chunked.
-    @Test(arguments: [false, true]) func aChunkedSegmentInterruptedOnceIsResumed(silent: Bool) async throws {
+    @Test func aChunkedSegmentInterruptedOnceIsResumed() async {
+        await sideBySide([false, true]) { try await aChunkedSegmentInterruptedOnceIsResumed(silent: $0) }
+    }
+    private func aChunkedSegmentInterruptedOnceIsResumed(silent: Bool) async throws {
         let result = try await relayedSegment { attempt, request in
             attempt == 1 ? Self.chunkedCutOff(etag: "\"v1\"", silent: silent) : Self.partial(request, etag: "\"v1\"")
         }

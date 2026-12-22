@@ -21,7 +21,7 @@ private actor OnlineUIRequests {
         return root.subviews.lazy.compactMap { find(id, $0, as: T.self) }.first
     }
     private func wait(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(await predicate()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(await predicate())
     }

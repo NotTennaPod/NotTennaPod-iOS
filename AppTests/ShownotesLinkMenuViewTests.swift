@@ -11,7 +11,7 @@ struct ShownotesLinkMenuViewTests {
         return view.subviews.lazy.compactMap { find(id, in: $0) as T? }.first
     }
     private func wait(_ ready: () -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(5)
+        let end = ContinuousClock.now + .seconds(30)
         while !ready(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         try #require(ready())
     }

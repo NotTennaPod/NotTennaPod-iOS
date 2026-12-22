@@ -18,7 +18,7 @@ import Testing
             source: source, responseURL: URL(string: source)!, validator: "etag", permanentRedirectURL: nil)
     }
     private func until(_ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(try await condition())
     }
@@ -221,7 +221,7 @@ import Testing
                 await events.seen(feed.id); return .unchanged
             }
             let blocked = Task { try await worker.run(request) }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while network.pendingWaitCount == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
             #expect(network.pendingWaitCount == 1, "the remote refresh waits for an unrestricted network")
             blocked.cancel()

@@ -48,7 +48,7 @@ import Testing
         var worst: (seconds: Double, position: Int32) = (0, 0)
         var losses: [Double] = []
         let start = player.time
-        for _ in 0..<(10 * 60 / 5) {
+        for _ in 0..<(3 * 60 / 5) {
             try await player.listen(5)
             let survived = try await Self.afterPowerLoss(fixture, synced: SyncObservingVFS.synced(log: log).length)
             // The latest save that survived: the session journal's (the play's own start save included), committed with

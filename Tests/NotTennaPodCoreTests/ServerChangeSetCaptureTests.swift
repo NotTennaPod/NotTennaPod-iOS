@@ -52,12 +52,18 @@ import Testing
             player = StorePlayer(phone.store, realTime: ())
         }
 
+        /// The relations the oracles saw changing, over every relaunch.
+        private(set) var coverage: [String: Int] = [:]
+
         func install() async {
+            noteCoverage()
             oracle = ChangeSetOracle()
             await phone.store.installChangeOracleForTesting(oracle)
             log = await phone.store.recordCommitsForTesting()
             await phone.engine.recordPublishedChangesForTesting()
         }
+
+        func noteCoverage() { coverage.merge(oracle.coverage, uniquingKeysWith: +) }
     }
 
     enum Op: String, CaseIterable {
@@ -67,20 +73,15 @@ import Testing
              pullOnly, shadowExchange, releasePins, relaunch, forceFull, crash, guidChange, restore, stagingAndRemoval
     }
 
-    /// The fixture feeds: 18 episodes by default; `NTP_CHANGESET_EPISODES` (for example 2000, the routine S variant) scales
-    /// them, in the same proportions.
-    static let feeds: [String: ExchangeWorld.Feed] = {
-        let total = Int(ProcessInfo.processInfo.environment["NTP_CHANGESET_EPISODES"] ?? "") ?? 18
-        func share(_ base: Int) -> Int { max(1, total * base / 18) }
-        return ["/one.xml": ("One", "one", share(6)), "/two.xml": ("Two", "two", share(4)), "/three.xml": ("Three", "three", share(3)),
-                "/four.xml": ("Four", "four", share(5))]
-    }()
-    /// The seeds: six by default, two under `NTP_SEEDS=short`; `NTP_CHANGESET_SEEDS` (for example 12
-    /// variant) sets the count.
-    static let seeds: [UInt64] = {
-        if let count = Int(ProcessInfo.processInfo.environment["NTP_CHANGESET_SEEDS"] ?? "") { return Array(1...UInt64(count)) }
-        return TestSeeds.pick(Array(1...6), short: [1, 2])
-    }()
+    static let feeds: [String: ExchangeWorld.Feed] = ["/one.xml": ("One", "one", 6), "/two.xml": ("Two", "two", 4), "/three.xml": ("Three", "three", 3),
+                                                      "/four.xml": ("Four", "four", 5)]
+
+    /// The engine's steps a process can die at: outside any live transaction, inside a unit's (rolled back), and the shadow
+    /// path's.
+    static let crashPoints = ["push.barrier", "push.response", "push.recorded", "pull.spooled", "pull.archived", "apply.before",
+                              "unit.base", "unit.retired", "unit.written", "apply.after",
+                              "shadow.built", "publish.base", "publish.written", "shadow.published"]
+    static func shadowed(_ point: String) -> Bool { point.hasPrefix("shadow") || point.hasPrefix("publish") }
 
     final class Run: @unchecked Sendable {
         let world: ExchangeWorld
@@ -94,8 +95,6 @@ import Testing
         var trace: [String] = []
         /// The episode the last operation picked.
         var picked: Int64?
-        /// Rebuild differences while this phone's own facts were pending (reported, not gating).
-        var observations: [String] = []
         /// The server's read API, the semantic oracle's truth.
         var reader: ServerReadOracle?
         var semanticChecks = 0
@@ -394,13 +393,6 @@ import Testing
 
     struct CaptureFailure: Error {}
 
-    /// Rebuild differences set aside as the known refresh-status and local-completion gaps (reported, not fixed here).
-    static let knownStatusGaps = Mutex(0)
-    static let knownCompletionGaps = Mutex(0)
-    static let knownRegistrationGaps = Mutex(0)
-    static let knownDownloadSizes = Mutex(0)
-    static let totalCoverage = Mutex<[String: Int]>([:])
-
     /// The incremental library rebuilt from its own base records (Force full synchronization's reprojection, on a copy)
     /// must show exactly what it shows: the visible model before and after are compared.
     static func rebuildDifferences(_ phone: ExchangePhone) async throws -> [String] {
@@ -519,7 +511,7 @@ import Testing
             default: false
             }
         }
-        // Named exception "own parse" (counted): a podcast this phone registered keeps its own parse's header (the feed's
+        // Named exception "own parse": a podcast this phone registered keeps its own parse's header (the feed's
         // metadata and title) and shows no server refresh status until those records next change, while a rebuild applies
         // the stored canonical metadata and status at once (PROTOCOL §6.8). Only a feed with this phone's registration and a
         // known saved parse; only its metadata, title and refresh status; each equal to that parse (the status not shown).
@@ -536,7 +528,7 @@ import Testing
             }
             let titles = before.feedRows[id].map { ChangeSetOracle.bytes($0.title) } == after.feedRows[id].map { ChangeSetOracle.bytes($0.title) }
                 || before.feedRows[id].map { ChangeSetOracle.bytes($0.title) } == ChangeSetOracle.bytes(parse.title.map(LibrarySQLValue.text) ?? .null)
-            if excused, titles { difference.feeds[id] = nil; knownStatusGaps.withLock { $0 += 1 } }
+            if excused, titles { difference.feeds[id] = nil }
         }
         // Pending registration: a feed the full projection adds for the address of a feed whose registration is pending, or
         // of one being removed (the podcast registered again, or removed, while its facts are unsent); nothing of it is live.
@@ -553,9 +545,8 @@ import Testing
             for id in added { difference.feeds[id] = nil }
             for (id, change) in difference.episodes where change.change == .added && added.contains(change.feed ?? -1) { difference.episodes[id] = nil }
             for (id, change) in difference.statistics where change.change == .added && added.contains(change.feed ?? -1) { difference.statistics[id] = nil }
-            if !added.isEmpty { knownRegistrationGaps.withLock { $0 += 1 } }
         }
-        // Named exception "pending registration" for a live feed (counted, reported as a full-projection gap): while this
+        // Named exception "pending registration" for a live feed (a full-projection gap): while this
         // phone's registration of the feed is pending, a full projection matches it by its address to the podcast it
         // registers again and shows that podcast's earlier records; the live library shows the new subscription until the
         // server resolves it (PROTOCOL §15.2). Each user-state or feed field set aside must equal what this phone stored for
@@ -580,9 +571,9 @@ import Testing
             let excused = Set((old.allKeys + new.allKeys).compactMap { $0 as? String }).filter { !equal(old[$0], new[$0]) }
                 .allSatisfy { key in key != "id" && key != "lastRefreshAttempt"
                     && (equal(old[key], parse.feed[key]) || (key == "serverRefresh" && old[key] == nil) || ownPending(key, old[key])) }
-            if excused { difference.feeds[id] = nil; knownRegistrationGaps.withLock { $0 += 1 } }
+            if excused { difference.feeds[id] = nil }
         }
-        // Named exception "superseded own claim" (counted, reported as a pending-state gap): this phone's pending end or
+        // Named exception "superseded own claim" (a pending-state gap): this phone's pending end or
         // checkpoint under a claim that no longer owns the episode's position (another device's claim arrived since the
         // load) still shows what this phone decided (played at 0 for a completion, its own listening position), while the
         // projection of those pending facts shows the record's owner; they agree once the facts' receipts arrive. Only the
@@ -652,14 +643,6 @@ import Testing
             guard excused, !reasons.isEmpty else { continue }
             difference.episodes[id] = nil
             if difference.statistics[id]?.change == .changed { difference.statistics[id] = nil }
-            for reason in reasons {
-                switch reason {
-                case "own parse": knownStatusGaps.withLock { $0 += 1 }
-                case "downloaded size": knownDownloadSizes.withLock { $0 += 1 }
-                case "pending registration": knownRegistrationGaps.withLock { $0 += 1 }
-                default: knownCompletionGaps.withLock { $0 += 1 }
-                }
-            }
         }
         guard !difference.isEmpty else { return [] }
         let recordsAfter = try records()
@@ -697,9 +680,6 @@ import Testing
             let old = (try? ContractJSON.decode(Array((recordsBefore[id] ?? "").utf8))), new = (try? ContractJSON.decode(Array((recordsAfter[id] ?? "").utf8)))
             let overlays = try ServerLibraryFixture.read(copy, "SELECT o.clock, substr(o.op_id, 1, 4), o.property, o.kind, CAST(o.value AS TEXT) FROM ntp_overlays o JOIN ntp_episodes n ON n.episode_id = o.id WHERE n.local_id = \(id) ORDER BY o.clock, o.op_id, o.property").map { $0.map { $0 ?? "-" }.joined(separator: " ") }
             let sessions = try ServerLibraryFixture.read(copy, "SELECT state, json_extract(CAST(record AS TEXT), '$.startRecorded'), json_extract(CAST(record AS TEXT), '$.end.completed') FROM ntp_sessions WHERE episode_id = \(id)")
-            if ProcessInfo.processInfo.environment["NTP_REBUILD_DETAIL"] != nil {
-                print("REBUILD-DETAIL episode \(id) sessions \(sessions) overlays:\n" + overlays.joined(separator: "\n"))
-            }
             let selection = try ServerLibraryFixture.read(copy, "SELECT episode_id FROM playback_selection")
             let pins = try ServerLibraryFixture.read(copy, "SELECT p.fields FROM ntp_deferred_pins p JOIN ntp_episodes n ON n.episode_id = p.episode_id WHERE n.local_id = \(id)")
             let records = try ServerLibraryFixture.read(copy, "SELECT r.field_group, CAST(r.value AS TEXT) FROM ntp_records r JOIN ntp_episodes n ON n.episode_id = r.id WHERE n.local_id = \(id) AND r.field_group IN ('position', 'play_state', 'last_played')")
@@ -753,12 +733,11 @@ import Testing
             var plan: [(Op, Side)] = []
             for op in Op.allCases where ![.relaunch, .forceFull, .crash, .restore, .stagingAndRemoval].contains(op) { plan.append((op, a)); plan.append((op, b)) }
             plan += [(.exchange, a), (.exchange, b), (.relaunch, a), (.forceFull, a), (.exchange, b)]
-            // Named crash points per seed, at least three and enough that the seeds together reach every one (PROTOCOL §16
-            // scenarios 2 and 29): three for six seeds, seven for the short set's two.
-            let points = ServerExchangeCrashTests.points
-            let perSeed = max(3, (points.count + Self.seeds.count - 1) / Self.seeds.count)
-            run.crashQueue = (0..<perSeed).map { points[(Int(seed) * perSeed + $0) % points.count] }
-            plan += (0..<perSeed).map { (Op.crash, $0 % 2 == 0 ? a : b) } + [(.restore, a), (.stagingAndRemoval, a)]
+            // Once there is a history and a swipe to undo.
+            plan += [.historyRemove, .historyUndo, .swipe, .swipeUndo].map { ($0, a) }
+            // Every named crash point (PROTOCOL §16 scenarios 2 and 29).
+            run.crashQueue = Self.crashPoints
+            plan += Self.crashPoints.indices.map { (Op.crash, $0 % 2 == 0 ? a : b) } + [(.restore, a), (.stagingAndRemoval, a)]
             for _ in 0..<steps {
                 let op = run.random.pick(Op.allCases.filter { ![.restore, .stagingAndRemoval].contains($0) && ($0 != .relaunch || run.random.chance(10)) })!
                 plan.append((op, run.random.chance(60) ? a : b))
@@ -780,7 +759,7 @@ import Testing
                 if performed { run.note(op.rawValue); run.trace.append("\(run.steps) \(op.rawValue) \(side.name) e\(run.picked ?? 0) p\(side.player.episodeID ?? 0)") }
                 // The app releases the pins when the player leaves an episode (its scheduler's `playerLeftEpisode`).
                 if side.player.episodeID != playing { try await run.releasePins(side, "the player left an episode") }
-                try await run.verify("\(op.rawValue) on \(side.name)")
+                try await run.verify("\(op.rawValue) on \(side.name)", only: [.restore, .stagingAndRemoval].contains(op) ? nil : side)
                 if run.steps % quiesceEvery == 0 {
                     // A quiescent point (every fact retired) now and then: the semantic oracle compares each phone with the
                     // server's read API (the player's own episode, whose session may hold unexported listening, left out).
@@ -788,7 +767,7 @@ import Testing
                     for _ in 0..<2 {
                         for side in run.sides {
                             try await run.synchronize(side)
-                            try await run.verify("a quiescing exchange of \(side.name) after step \(run.steps)")
+                            try await run.verify("a quiescing exchange of \(side.name) after step \(run.steps)", only: side)
                         }
                     }
                     try await run.checkSemantics(final: false)
@@ -811,7 +790,7 @@ import Testing
             for _ in 0..<2 {
                 for side in run.sides {
                     try await run.synchronize(side)
-                    try await run.verify("a final exchange of \(side.name)")
+                    try await run.verify("a final exchange of \(side.name)", only: side)
                 }
             }
             let fresh = try await world.attach("fresh")
@@ -847,7 +826,8 @@ import Testing
             let differences = try await Self.rebuildDifferences(a.phone)
             if !differences.isEmpty { run.problems.append("final rebuild: \(differences.joined(separator: "; "))") }
             for side in run.sides {
-                for (name, count) in side.oracle.coverage { run.coverage["relation \(name)", default: 0] += count }
+                side.noteCoverage()
+                for (name, count) in side.coverage { run.coverage["relation \(name)", default: 0] += count }
             }
         } } catch is CaptureFailure {}
         return outcome!
@@ -878,10 +858,31 @@ import Testing
         }
     }
 
-    @Test(arguments: Self.seeds) func everyTransactionOfASeededSequenceMatchesTheOracle(seed: UInt64) async throws {
-        if let only = ProcessInfo.processInfo.environment["NTP_CHANGESET_SEED"].flatMap(UInt64.init), only != seed { return }
-        let steps = Int(ProcessInfo.processInfo.environment["NTP_CHANGESET_STEPS"] ?? "") ?? 60
-        let run = try await Self.run(seed: seed, steps: steps)
+    /// The oracles see a wrong value: a field changed behind the records' back is a difference for the rebuild and for the server's read API.
+    @Test func theOraclesReportAWrongValue() async throws {
+        try await ExchangeWorld.run { world in
+            let (a, b, _, ids, _) = try await ServerExchangeConcurrencyTests.twoPhones(world)
+            for _ in 0..<2 { await a.exchange(); await b.exchange() }
+            let reader = try await ServerReadOracle(world.server)
+            func differences() async throws -> (rebuild: Int, server: Int) {
+                var positions: [String: Int32] = [:]
+                return (try await Self.rebuildDifferences(b).count, try await reader.differences(b, devicePositions: &positions, excluded: []).count)
+            }
+            #expect(try await differences() == (0, 0))
+            let episode = try await ServerExchangeConcurrencyTests.same(ids[0], from: a, on: b)
+            for (path, value) in [("$.userState.isFavorite", "json('true')"), ("$.details.title", "'Wrong'"), ("$.userState.playedDurationMilliseconds", "777777")] {
+                func record(_ sql: String) async throws { try await b.store.databaseForTesting { db in try db.execute("UPDATE episodes SET record = \(sql) WHERE id = \(episode)") } }
+                let kept = try await b.store.databaseForTesting { db in try db.rows("SELECT hex(record) FROM episodes WHERE id = \(episode)").first?.first?.text ?? "" }
+                try await record("CAST(json_set(CAST(record AS TEXT), '\(path)', \(value)) AS BLOB)")
+                let found = try await differences()
+                #expect(found.rebuild > 0 && found.server > 0, "a wrong \(path): \(found)")
+                try await record("x'\(kept)'")
+            }
+        }
+    }
+
+    @Test func everyTransactionOfASequenceOfEveryOperationMatchesTheOracle() async throws {
+        let run = try await Self.run(seed: 1, steps: 8)
         #expect(run.problems.isEmpty, "\(run.problems.prefix(6).joined(separator: "\n"))")
         // No row is shown half-made while a unit stages (each batch against its own unit), and the check ran on staged
         // episodes (the mandatory prefix's large podcast).
@@ -889,36 +890,18 @@ import Testing
         if run.problems.isEmpty {
             #expect((run.coverage["staged episodes checked"] ?? 0) > 0, "no staging batch with staged episodes was checked")
         }
-        for observation in run.observations { print("CHANGESET-PENDING seed \(seed) \(observation.prefix(400))") }
-        print("CHANGESET seed \(seed): reference \(run.reference.compared) registers compared, \(run.reference.undecided) undecided, \(run.reference.downloadsCompared) downloads compared")
-        print("CHANGESET seed \(seed): \(run.steps) steps, \(run.observations.count) pending-state rebuild differences, known status gaps \(Self.knownStatusGaps.withLock { $0 }), superseded own claims \(Self.knownCompletionGaps.withLock { $0 }), pending registrations \(Self.knownRegistrationGaps.withLock { $0 }), downloaded sizes \(Self.knownDownloadSizes.withLock { $0 }), semantic checks \(run.semanticChecks), coverage \(run.coverage.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
-        // Coverage: every relation and the engine's told sets were exercised (the rarer ones over all seeds).
-        for relation in ["feed", "episode", "statistics", "queue"] {
-            #expect((run.coverage["relation \(relation)"] ?? 0) > 0, "relation \(relation) never changed")
-        }
-        let total = Self.totalCoverage.withLock { total in
-            for (key, count) in run.coverage { total[key, default: 0] += count }
-            total["seeds", default: 0] += 1
-            return total
-        }
-        if total["seeds"] == Self.seeds.count {
-            // The coverage manifest: every relation, operation family and engine path was reached across the seeds.
-            for relation in ["download", "undo"] { #expect((total["relation \(relation)"] ?? 0) > 0, "relation \(relation) never changed in any seed") }
-            for op in Op.allCases where op != .relaunch { #expect((total[op.rawValue] ?? 0) > 0, "operation \(op.rawValue) never applied") }
-            // (Staging, shown ahead and hidden removal are reached by the mandatory prefix's large podcast and rename.)
-            for path in ["path direct unit", "path shadow publication", "path full publication"] {
-                #expect((total[path] ?? 0) > 0, "\(path) never reached")
-            }
-            // The generator families and every named crash point, each counted only where it was observed: the import
-            // published and adopted, a GUID change served and fetched, a crash that happened at its point.
-            for family in ["family import", "family guid change", "family restore recovery", "family failed finish", "family receipt replacement", "reference",
-                           "path staging", "path shown ahead", "shown ahead checked", "path hidden removal"]
-                + ServerExchangeCrashTests.points.map({ "crash \($0)" }) {
-                #expect((total[family] ?? 0) > 0, "\(family) never reached")
-            }
-            print("CHANGESET coverage manifest: \(total.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
-        }
-        #expect((run.coverage["told"] ?? 0) > 0 && (run.coverage["rebuild"] ?? 0) > 0)
+        // The coverage manifest: every relation, operation and engine path, the generator families and every named crash
+        // point, each counted only where it was observed: the import published and adopted, a GUID change served and
+        // fetched, a crash that happened at its point.
+        let coverage = ["feed", "episode", "statistics", "queue", "download", "undo"].map { "relation \($0)" }
+            + Op.allCases.filter { $0 != .relaunch }.map(\.rawValue)
+            + ["path direct unit", "path shadow publication", "path full publication", "path staging", "path shown ahead", "shown ahead checked",
+               "path hidden removal", "family import", "family guid change", "family restore recovery", "family failed finish",
+               "family receipt replacement", "reference", "told", "rebuild"]
+            + Self.crashPoints.map { "crash \($0)" }
+        let missed = coverage.filter { (run.coverage[$0] ?? 0) == 0 }
+        #expect(missed.isEmpty || !run.problems.isEmpty, "never reached: \(missed)")
+        print("CHANGESET \(run.steps) steps, \(run.reference.compared) reference registers and \(run.semanticChecks) server views compared")
     }
 }
 

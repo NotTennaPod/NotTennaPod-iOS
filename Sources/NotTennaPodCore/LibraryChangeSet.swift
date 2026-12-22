@@ -172,8 +172,8 @@ public final class LibraryChangeHub: Sendable {
         let id = UUID()
         let (stream, continuation) = AsyncStream<LibraryChangeSet>.makeStream(bufferingPolicy: .unbounded)
         let (baseline, open) = state.withLock { state in
-            if !state.finished || keepsNoTerminalState { state.subscribers[id] = continuation }
-            return (state.emitted, !state.finished || keepsNoTerminalState)
+            if !state.finished { state.subscribers[id] = continuation }
+            return (state.emitted, !state.finished)
         }
         if open {
             continuation.onTermination = { [weak self] _ in self?.state.withLock { _ = $0.subscribers.removeValue(forKey: id) } }
@@ -186,7 +186,6 @@ public final class LibraryChangeHub: Sendable {
     func emit(_ set: LibraryChangeSet) {
         state.withLock { state in
             state.emitted = max(state.emitted, set.sequence)
-            guard !dropsDelivery else { return }
             for continuation in state.subscribers.values { continuation.yield(set) }
         }
     }
@@ -199,20 +198,6 @@ public final class LibraryChangeHub: Sendable {
         }
         for continuation in subscribers { continuation.finish() }
     }
-
-#if NTP_TEST_SEAMS
-    /// Test-only faults (mutation checks): delivery dropped while the sequence still moves on; no terminal state kept.
-    /// Test builds only; in the app both are off.
-    enum Fault: Hashable, Sendable { case dropDelivery, noTerminalFlag }
-    private let faultState = Mutex<Set<Fault>>([])
-    private var faults: Set<Fault> { faultState.withLock { $0 } }
-    func setFaultsForTesting(_ faults: Set<Fault>) { faultState.withLock { $0 = faults } }
-    private var dropsDelivery: Bool { faults.contains(.dropDelivery) }
-    private var keepsNoTerminalState: Bool { faults.contains(.noTerminalFlag) }
-#else
-    private var dropsDelivery: Bool { false }
-    private var keepsNoTerminalState: Bool { false }
-#endif
 }
 
 /// Sync-origin commits not yet taken by the sync engine: it publishes them after each step it runs.

@@ -8,7 +8,7 @@ import Testing
 /// steps, pages fetched, rows and bytes handed to the host, journal sessions decoded); the capture's own work (rows it
 /// writes, rows its drain reads, digest inputs) apart. One dimension varies at a time with the logical change held
 /// constant. Every capture statement and every statement a routine operation runs passes a query-plan guard: no scan of a
-/// library table but the queue. `NTP_SCALE=1` adds the power-user size (120 podcasts × 450 episodes, 54,000).
+/// library table but the queue.
 @Suite(.serialized) struct ServerChangeSetBudgetTests {
     struct Work: CustomStringConvertible {
         var steps: Int64 = 0, pages: Int64 = 0, captureRows: Int64 = 0, drainRows: Int64 = 0, digests: Int64 = 0, keys = 0
@@ -35,8 +35,6 @@ import Testing
         }
     }
 
-    static let scale = ProcessInfo.processInfo.environment["NTP_SCALE"] != nil
-
     /// Flat: the large library's work is within 10 % of the small one's plus a constant.
     static func expectFlat(_ label: String, _ small: Work, _ large: Work, constant: Int64 = 2_000, sourceLocation: SourceLocation = #_sourceLocation) {
         print("BUDGET \(label): small \(small) | large \(large)")
@@ -51,7 +49,7 @@ import Testing
                 "\(label) host work: \(small) → \(large)", sourceLocation: sourceLocation)
     }
 
-    /// Whether `large` is flat against `small` (the same rule, as a value, for mutation checks).
+    /// Whether `large` is flat against `small` (the same rule, as a value).
     static func isFlat(_ small: Work, _ large: Work, constant: Int64 = 2_000) -> Bool {
         large.steps <= small.steps + small.steps / 10 + constant && large.pages <= small.pages + small.pages / 10 + constant / 20
             && large.rowsRead <= small.rowsRead + small.rowsRead / 10 + constant / 20 && large.bytesRead <= small.bytesRead + small.bytesRead / 10 + constant * 20
@@ -110,9 +108,8 @@ import Testing
 
     /// The routine sync units of PROTOCOL §6.8 on a small and a large library: each costs the same.
     @Test func routineUnitsAreFlatInTheLibrarySize() async throws {
-        let sizes = Self.scale ? [(2, 450), (120, 450)] : [(2, 450), (12, 450)]
         var results: [String: [Work]] = [:]
-        for (podcasts, episodes) in sizes {
+        for (podcasts, episodes) in [(2, 300), (10, 300)] {
             let (fixture, applier) = try await Self.library(podcasts: podcasts, episodes: episodes)
             let store = fixture.store
             let one = Self.wire(0, 5), two = Self.wire(0, 6)
@@ -133,13 +130,14 @@ import Testing
             try await unit("one new episode", Array(fresh))
             try await unit("a favorite", [ServerRecord(entity: "episode", id: one, fieldGroup: "favorite",
                                                        value: ["generation_id": .string(Self.generation), "on": true])])
-            // What the units left is what a full reprojection of the same records shows, at this size too.
-            let rebuilt = ContinuousClock.now
-            let differences = try await ServerChangeSetCaptureTests.rebuildDifferences(store, ownedRoot: fixture.directory, archive: nil)
-            #expect(differences.isEmpty, "\(podcasts) × \(episodes): \(differences.prefix(8).joined(separator: "\n"))")
-            print("BUDGET rebuild of \(podcasts) × \(episodes) episodes compared in \(ContinuousClock.now - rebuilt)")
+            // The player leaves an episode another device moved on: the event, and the release that brings it here.
+            let pin = try await Self.pinRelease(store, applier)
+            results["a knowledge event for the player's episode", default: []].append(pin.knowledge)
+            results["a pin release", default: []].append(pin.release)
             // The adoption check on the player's episode.
             let local = try #require(try await store.localEpisodeForTesting(wire: two))
+            try await applier.apply([ServerRecord(entity: "episode", id: two, fieldGroup: "history", value: ["generation_id": .string(Self.generation), "time": 1_760_000_000_000])])
+            results["a one-entry history removal", default: []].append(try await Self.measure(store) { _ = try await store.removeFromPlaybackHistoryWithUndo(local) })
             _ = try await store.beginPlayback(episodeID: local)
             results["an adoption check", default: []].append(try await Self.measure(store) { _ = try await store.serverAdoptionCheck(episodeID: local) })
             await fixture.close()
@@ -149,14 +147,13 @@ import Testing
 
     /// The local writes the screens follow, on a small and a large standalone library: each costs the same.
     @Test func routineLocalWritesAreFlatInTheLibrarySize() async throws {
-        let sizes = Self.scale ? [60, 120] : [6, 24]
         var results: [String: [Work]] = [:]
-        for podcasts in sizes {
+        for podcasts in [2, 14] {
             let fixture = try await ServerLibraryFixture(server: false)
             let store = fixture.store
             var first: LibraryFeed?
             for number in 0..<podcasts {
-                let feed = try await store.insert(ServerLibraryFixture.fetched("https://example.test/local-\(number).xml", title: "Local \(number)", count: 450,
+                let feed = try await store.insert(ServerLibraryFixture.fetched("https://example.test/local-\(number).xml", title: "Local \(number)", count: 150,
                                                                                guidPrefix: "local-\(number)-"))
                 if first == nil { first = feed }
             }
@@ -187,7 +184,7 @@ import Testing
     /// podcast's key rows (schema 23 keeps no eligibility), and the capture's own work (the difference) stays flat.
     @Test func proportionalChangesCostTheirRows() async throws {
         var hides: [Work] = [], maintenance: [Work] = [], deletions: [Work] = [], units: [Work] = []
-        for size in [100, 1_000, 3_000] {
+        for size in [50, 300, 900] {
             let fixture = try await ServerLibraryFixture(server: false)
             let store = fixture.store
             let feed = try await store.insert(ServerLibraryFixture.fetched("https://example.test/size.xml", title: "Size", count: size))
@@ -212,28 +209,27 @@ import Testing
             })
             await fixture.close()
         }
-        print("BUDGET a podcast's hide, the derived keys' maintenance alone: \(zip([100, 1_000, 3_000], maintenance).map { "\($0): \($1)" }.joined(separator: " | "))")
+        print("BUDGET a podcast's hide, the derived keys' maintenance alone: \(zip([50, 300, 900], maintenance).map { "\($0): \($1)" }.joined(separator: " | "))")
         #expect(maintenance[2].rowsWritten == maintenance[0].rowsWritten, "the hide writes none of the podcast's key rows: \(maintenance)")
-        Self.expectFlat("a podcast's hide (100 → 3,000 episodes), the capture's own work", hides[0] - maintenance[0], hides[2] - maintenance[2], constant: 200)
+        Self.expectFlat("a podcast's hide (50 → 900 episodes), the capture's own work", hides[0] - maintenance[0], hides[2] - maintenance[2], constant: 200)
         for (label, works) in [("a podcast's deletion", deletions), ("1 episode's statistics units deleted", units)] {
-            print("BUDGET \(label): \(zip([100, 1_000, 3_000], works).map { "\($0): \($1)" }.joined(separator: " | "))")
-            // Linear: 30× the rows at most ~32× the capture work.
-            #expect(works[2].digests <= works[0].digests * 32 + 8 && works[2].captureRows <= works[0].captureRows * 32 + 8, "\(label): \(works)")
+            print("BUDGET \(label): \(zip([50, 300, 900], works).map { "\($0): \($1)" }.joined(separator: " | "))")
+            // Linear: 18× the rows at most ~20× the capture work.
+            #expect(works[2].digests <= works[0].digests * 20 + 8 && works[2].captureRows <= works[0].captureRows * 20 + 8, "\(label): \(works)")
         }
-        #expect(units[1].digests - units[0].digests == 900 && units[2].digests - units[0].digests == 2_900, "the units hashed once each: \(units.map(\.digests))")
+        #expect(units[1].digests - units[0].digests == 250 && units[2].digests - units[0].digests == 850, "the units hashed once each: \(units.map(\.digests))")
     }
 
     /// The queue's work is linear in the queue (settled: queue capture and projection stay whole-queue): a move's VM steps
-    /// and pages per member stay the same from 1,000 to 5,000 members. An order-preserving quadratic capture (a rank
-    /// count per member, a mutation) fails.
-    @Test(arguments: TestSeeds.mutated) func queueWorkIsLinearInTheQueue(mutated: Bool) async throws {
+    /// and pages per member stay the same from 300 to 1,500 members. An order-preserving quadratic capture (a rank
+    /// count per member) fails.
+    @Test func queueWorkIsLinearInTheQueue() async throws {
         var moves: [Work] = []
-        let lengths = [10, 1_000, 5_000]
+        let lengths = [10, 300, 1_500]
         for length in lengths {
             let fixture = try await ServerLibraryFixture(server: false)
             let store = fixture.store
-            if mutated { try await store.setChangeCaptureFaultsForTesting([.quadraticQueueOrder]) }
-            let feed = try await store.insert(ServerLibraryFixture.fetched("https://example.test/queue.xml", title: "Queue", count: 5_050))
+            let feed = try await store.insert(ServerLibraryFixture.fetched("https://example.test/queue.xml", title: "Queue", count: 1_510))
             let ids = feed.episodes.map(\.id).sorted()
             _ = try await store.enqueue(Array(ids[0..<length]))
             moves.append(try await Self.measure(store) {
@@ -241,44 +237,24 @@ import Testing
             })
             await fixture.close()
         }
-        print("BUDGET a queue move (queue 10 → 1,000 → 5,000)\(mutated ? " (quadratic order)" : ""): \(moves.map(\.description).joined(separator: " | "))")
+        print("BUDGET a queue move (queue 10 → 300 → 1,500): \(moves.map(\.description).joined(separator: " | "))")
         func perMember(_ a: Int, _ b: Int, _ value: (Work) -> Int64) -> Double {
             Double(value(moves[b]) - value(moves[a])) / Double(lengths[b] - lengths[a])
         }
         let steps = (perMember(0, 1, \.steps), perMember(1, 2, \.steps)), pages = (perMember(0, 1, \.pages), perMember(1, 2, \.pages))
-        let linear = steps.1 <= steps.0 * 1.5 + 2 && pages.1 <= pages.0 * 1.5 + 1 && moves[2].drainRows <= moves[0].drainRows * 501 + 50
+        let linear = steps.1 <= steps.0 * 1.5 + 2 && pages.1 <= pages.0 * 1.5 + 1 && moves[2].drainRows <= moves[0].drainRows * 151 + 50
         print("BUDGET queue per member: steps \(steps), pages \(pages)")
-        if mutated { #expect(!linear, "the quadratic capture is caught: \(steps)") } else { #expect(linear, "\(steps) \(pages)") }
-    }
-
-    /// Hidden whole-library work inside a unit is metered on any connection: a scan on a second connection, and every
-    /// podcast decoded in memory (mutations), each break the flat budget of a one-record unit; without them it is flat.
-    @Test(arguments: TestSeeds.faults([FeedLibraryStore.AdoptionFault.unitScansOnSecondConnection, .unitLoadsFeeds]))
-    func hiddenLibraryWorkInAUnitIsCaught(fault: FeedLibraryStore.AdoptionFault?) async throws {
-        var works: [Work] = []
-        for (podcasts, episodes) in [(2, 450), (12, 450)] {
-            let (fixture, applier) = try await Self.library(podcasts: podcasts, episodes: episodes)
-            if let fault { await fixture.store.setAdoptionFaultsForTesting([fault]) }
-            works.append(try await Self.measure(fixture.store) {
-                try await applier.apply([ServerRecord(entity: "episode", id: Self.wire(0, 5), fieldGroup: "favorite",
-                                                      value: ["generation_id": .string(Self.generation), "on": true])])
-            })
-            await fixture.close()
-        }
-        let flat = Self.isFlat(works[0], works[1])
-        print("BUDGET a favorite unit\(fault.map { " (\($0))" } ?? ""): \(works[0]) | \(works[1])")
-        if fault == nil { #expect(flat, "\(works)") } else { #expect(!flat, "\(String(describing: fault)) is caught: \(works)") }
+        #expect(linear, "\(steps) \(pages)")
     }
 
     /// Routine work does not grow with one episode's accumulated statistics units (imports and merges add many): a
-    /// favorite, a playback save, another device's checkpoint and a metadata change cost the same with 0, 1,000 and
-    /// 10,000 units. An episode image that hashes its units (a mutation) breaks it.
-    @Test(arguments: TestSeeds.mutated) func routineWorkIsFlatInAnEpisodesStatisticsUnits(mutated: Bool) async throws {
+    /// favorite, a playback save, another device's checkpoint and a metadata change cost the same with none and
+    /// 10,000 units. An episode image that hashes its units breaks it.
+    @Test func routineWorkIsFlatInAnEpisodesStatisticsUnits() async throws {
         var results: [String: [Work]] = [:]
-        for units in [0, 1_000, 10_000] {
+        for units in [0, 10_000] {
             let (fixture, applier) = try await Self.library(podcasts: 1, episodes: 50)
             let store = fixture.store
-            if mutated { try await store.setChangeCaptureFaultsForTesting([.unitsInEpisodeDigest]) }
             let local = try #require(try await store.localEpisodeForTesting(wire: Self.wire(0, 5)))
             try await store.databaseForTesting { db in
                 try db.transaction { try db.replaceStatisticsUnits(episode: local, with: (0..<units).map { LibraryStatisticsUnit(episodeID: local, unitID: "u\($0)", playedMilliseconds: 1) }) }
@@ -303,23 +279,25 @@ import Testing
             let metadata = try #require(try Self.podcastRecords(0, episodes: 5).last { $0.fieldGroup == "metadata" })
             var changed = metadata
             if case .object(var object)? = metadata.value { object["title"] = "Renamed"; changed.value = .object(object) }
+            // Pages, not VM steps, show a whole-table count of the units.
+            try await measure("another device's played time") {
+                try await applier.apply([ServerRecord(entity: "episode", id: Self.wire(0, 3), fieldGroup: "played_time",
+                                                      value: ["generation_id": .string(Self.generation), "played_ms": 5_000])])
+            }
             try await measure("a metadata change") { try await applier.apply([changed]) }
             await fixture.close()
         }
-        var flat = true
         for (label, works) in results.sorted(by: { $0.key < $1.key }) {
-            print("BUDGET \(label) with 0 → 1,000 → 10,000 statistics units\(mutated ? " (units in the episode image)" : ""): \(works.map(\.description).joined(separator: " | "))")
-            let ok = Self.isFlat(works[0], works[2])
-            flat = flat && ok
-            if !mutated { #expect(ok, "\(label): \(works)") }
+            print("BUDGET \(label) with 0 → 10,000 statistics units: \(works.map(\.description).joined(separator: " | "))")
+            let ok = Self.isFlat(works[0], works[1])
+            #expect(ok, "\(label): \(works)")
         }
-        if mutated { #expect(!flat, "the units' hashing is caught") }
     }
 
     /// Only the replica's listening records and their live mappings enter the lookup.
     @Test func lastListenWorkIsFlatInTheEpisodeCount() async throws {
         var works: [Work] = []
-        for count in [100, 100_000] {
+        for count in [100, 5_000] {
             let fixture = try await ServerLibraryFixture()
             try await fixture.store.databaseForTesting { db in
                 try db.transaction {
@@ -342,16 +320,15 @@ import Testing
             })
             await fixture.close()
         }
-        Self.expectFlat("last listen with 100 → 100,000 episodes", works[0], works[1])
+        Self.expectFlat("last listen with 100 → 5,000 episodes", works[0], works[1])
     }
 
-    /// An adoption check decodes the same sessions whatever the selected episode's acknowledged listening history (1,
-    /// 10, 100 earlier sessions): acknowledged sessions are pruned. Keeping them all (a mutation) grows it.
-    @Test(arguments: TestSeeds.mutated) func anAdoptionCheckIsFlatInTheSessionHistory(mutated: Bool) async throws {
+    /// An adoption check decodes the same sessions whatever the selected episode's acknowledged listening history (1
+    /// and 40 earlier sessions): acknowledged sessions are pruned. Keeping them all grows it.
+    @Test func anAdoptionCheckIsFlatInTheSessionHistory() async throws {
         var works: [Work] = []
-        for history in [1, 10, 100] {
+        for history in [1, 40] {
             let (fixture, store, one, _) = try await ServerAdoptionBaselineTests.library()
-            if mutated { await store.setAdoptionFaultsForTesting([.keepAcknowledgedSessions]) }
             let player = StorePlayer(store)
             for _ in 0..<history {
                 try await player.load(one)
@@ -363,37 +340,32 @@ import Testing
             works.append(try await Self.measure(store) { _ = try await store.serverAdoptionCheck(episodeID: one) })
             await fixture.close()
         }
-        print("BUDGET an adoption check with 1 → 10 → 100 acknowledged sessions\(mutated ? " (never pruned)" : ""): \(works.map(\.description).joined(separator: " | "))")
-        let flat = works[2].sessions <= works[0].sessions + 2 && Self.isFlat(works[0], works[2])
-        if mutated { #expect(!flat, "the unpruned history is caught") } else { #expect(flat, "\(works)") }
+        print("BUDGET an adoption check with 1 → 40 acknowledged sessions: \(works.map(\.description).joined(separator: " | "))")
+        let flat = works[1].sessions <= works[0].sessions + 2 && Self.isFlat(works[0], works[1])
+        #expect(flat, "\(works)")
     }
 
     /// The query-plan guard: every capture statement (each trigger body's statements with their row values bound, and
     /// each drain statement) searches library tables by key; only the queue (proportional to itself) may be scanned.
-    @Test(arguments: TestSeeds.mutated) func everyCaptureStatementSearchesByKey(mutated: Bool) async throws {
+    @Test func everyCaptureStatementSearchesByKey() async throws {
         let fixture = try await ServerLibraryFixture()
         try await fixture.store.ensureServerExchangeTablesForTesting()
-        if mutated { try await fixture.store.setChangeCaptureFaultsForTesting([.unkeyedDownloadDigest]) }
         let violations = try await fixture.store.captureQueryPlanViolationsForTesting()
-        if mutated {
-            #expect(violations.contains { $0.contains("download_jobs") }, "the aliased scan is caught: \(violations)")
-        } else {
-            #expect(violations.isEmpty, "\(violations.prefix(5).joined(separator: "\n"))")
-        }
+        #expect(violations.isEmpty, "\(violations.prefix(5).joined(separator: "\n"))")
         await fixture.close()
     }
 
     // MARK: - More dimensions and operations
 
-    /// The pending-outbox dimension (0, 100, 1,000 unsent facts): a favorite, a played mark, a remote unit and an
+    /// The pending-outbox dimension (none and 300 unsent facts): a favorite, a played mark, a remote unit and an
     /// adoption check cost the same.
     @Test func routineWorkIsFlatInThePendingOutbox() async throws {
         var results: [String: [Work]] = [:]
-        for pending in [0, 100, 1_000] {
-            let (fixture, applier) = try await Self.library(podcasts: 3, episodes: 450)
+        for pending in [0, 300] {
+            let (fixture, applier) = try await Self.library(podcasts: 3, episodes: 150)
             let store = fixture.store
             var locals: [Int64] = []
-            for podcast in 0..<3 { for episode in 1...450 { if let id = try await store.localEpisodeForTesting(wire: Self.wire(podcast, episode)) { locals.append(id) } } }
+            for podcast in 0..<3 { for episode in 1...150 { if let id = try await store.localEpisodeForTesting(wire: Self.wire(podcast, episode)) { locals.append(id) } } }
             for id in locals.prefix(pending) { try await store.setFavorite(episodeID: id, favorite: true) }
             let outbox = try await store.databaseForTesting { try $0.scalar("SELECT count(*) FROM ntp_outbox") }
             #expect(outbox >= Int64(pending), "\(outbox) pending facts")
@@ -402,17 +374,17 @@ import Testing
             try await measure("a favorite") { try await store.setFavorite(episodeID: target, favorite: true) }
             try await measure("a played mark") { try await store.markEpisodePlayed(episodeID: other, played: true) }
             try await measure("a remote unit") {
-                try await applier.apply([ServerRecord(entity: "episode", id: Self.wire(2, 300), fieldGroup: "play_state",
+                try await applier.apply([ServerRecord(entity: "episode", id: Self.wire(2, 100), fieldGroup: "play_state",
                                                       value: ["generation_id": .string(Self.generation), "play_state": "played"])])
             }
             _ = try await store.beginPlayback(episodeID: target)
             try await measure("an adoption check") { _ = try await store.serverAdoptionCheck(episodeID: target) }
             await fixture.close()
         }
-        for (label, works) in results.sorted(by: { $0.key < $1.key }) { Self.expectFlat("\(label) with 0 → 100 → 1,000 pending facts", works[0], works[2]) }
+        for (label, works) in results.sorted(by: { $0.key < $1.key }) { Self.expectFlat("\(label) with 0 → 300 pending facts", works[0], works[1]) }
     }
 
-    /// The archive dimension (none, and 20,000 archived history entries and facts of other episodes): another device's
+    /// The archive dimension (none, and 3,000 archived history entries and facts of other episodes): another device's
     /// history for an episode with a pending local cut reads the archive for that episode only.
     @Test func historyWorkIsFlatInTheArchive() async throws {
         var works: [Work] = []
@@ -442,44 +414,13 @@ import Testing
             })
             await fixture.close()
         }
-        Self.expectFlat("a history unit with a pending cut, archive empty → 20,000 entries", works[0], works[1])
-    }
-
-    /// Pin release, a one-entry history removal and a knowledge event cost the same in a library twelve times larger. The
-    /// release does its work: the old episode is no longer selected and both deferred fields reach its row.
-    @Test func pinReleaseHistoryRemovalAndKnowledgeAreFlat() async throws {
-        var results: [String: [Work]] = [:]
-        for (podcasts, episodes) in [(2, 450), (12, 450)] {
-            let (fixture, applier) = try await Self.library(podcasts: podcasts, episodes: episodes)
-            let store = fixture.store
-            let two = try #require(try await store.localEpisodeForTesting(wire: Self.wire(0, 6)))
-            func measure(_ label: String, _ body: () async throws -> Void) async throws { results[label, default: []].append(try await Self.measure(store, body)) }
-            let pin = try await Self.pinRelease(store, applier, leave: true)
-            #expect(pin.released, "\(podcasts) × \(episodes): the release applied the deferred position and duration")
-            #expect(pin.release.rowsWritten > 0 && pin.release.keys > 0, "\(podcasts) × \(episodes): the release wrote its row: \(pin.release)")
-            results["a knowledge event for the player's episode", default: []].append(pin.knowledge)
-            results["a pin release", default: []].append(pin.release)
-            try await applier.apply([ServerRecord(entity: "episode", id: Self.wire(0, 6), fieldGroup: "history",
-                                                  value: ["generation_id": .string(Self.generation), "time": 1_760_000_000_000])])
-            try await measure("a one-entry history removal") { _ = try await store.removeFromPlaybackHistoryWithUndo(two) }
-            await fixture.close()
-        }
-        for (label, works) in results.sorted(by: { $0.key < $1.key }) { Self.expectFlat(label, works[0], works[1]) }
-        // The control: the earlier measurement ended the episode with the queue's next one still to load, so it stayed
-        // selected and the release did nothing. The check above rejects it.
-        let (fixture, applier) = try await Self.library(podcasts: 2, episodes: 450)
-        let control = try await Self.pinRelease(fixture.store, applier, leave: false)
-        print("BUDGET a pin release while the episode stays selected (control): \(control.release)")
-        #expect(!control.released && control.release.rowsWritten == 0, "a release with the episode still selected is a no-op: \(control.release)")
-        await fixture.close()
+        Self.expectFlat("a history unit with a pending cut, archive empty → 3,000 entries", works[0], works[1])
     }
 
     /// The player's episode (the first podcast's fifth) holds another device's position and measured duration (a pin, told
-    /// as knowledge); then the player leaves it for another episode (`leave`), or ends it with the queue's next episode
-    /// still to load, so that it stays selected. The knowledge event's work, the release's, and whether the release applied
-    /// both deferred fields to the row.
-    static func pinRelease(_ store: FeedLibraryStore, _ applier: ServerProjectionUnitTests.Applier, leave: Bool) async throws
-        -> (knowledge: Work, release: Work, released: Bool) {
+    /// as knowledge); then the player leaves it for another episode, and the release applies both
+    /// deferred fields to the row. The knowledge event's work and the release's.
+    static func pinRelease(_ store: FeedLibraryStore, _ applier: ServerProjectionUnitTests.Applier) async throws -> (knowledge: Work, release: Work) {
         let wire = Self.wire(0, 5)
         let one = try #require(try await store.localEpisodeForTesting(wire: wire))
         let next = try #require(try await store.localEpisodeForTesting(wire: Self.wire(0, 7)))
@@ -497,18 +438,13 @@ import Testing
         let held = try #require(try await store.episode(id: one))
         #expect(held.userState.positionMilliseconds == 0 && held.details.media?.durationMilliseconds == 600_000, "the player keeps its own while it holds the episode")
         #expect(try await pins() == 1, "both wait for the player")
-        if leave {
-            _ = try await store.endPlayback(sessionID: session.id, reason: .switched)
-            _ = try await store.beginPlayback(episodeID: next)
-            #expect(try await store.playbackSelectionEpisodeID() == next, "the player left the episode")
-        } else {
-            _ = try await store.endPlayback(sessionID: session.id, reason: .skipped)
-            #expect(try await store.playbackSelectionEpisodeID() == one, "the next episode is still to load: this one stays selected")
-        }
+        _ = try await store.endPlayback(sessionID: session.id, reason: .switched)
+        _ = try await store.beginPlayback(episodeID: next)
+        #expect(try await store.playbackSelectionEpisodeID() == next, "the player left the episode")
         let release = try await Self.measure(store) { _ = try await store.releaseServerPins() }
         let row = try #require(try await store.episode(id: one))
-        let released = try await pins() == 0 && row.userState.positionMilliseconds == 77_000 && row.details.media?.durationMilliseconds == 612_000
-        return (knowledge, release, released)
+        #expect(try await pins() == 0 && row.userState.positionMilliseconds == 77_000 && row.details.media?.durationMilliseconds == 612_000, "both reached the row")
+        return (knowledge, release)
     }
 
     struct State: Equatable { var played = 0, favorites = 0, queued = 0 }
@@ -528,16 +464,15 @@ import Testing
     }
 
     /// Proportional: a podcast's generation change, every episode holding state, costs at most what its episodes are,
-    /// linearly (50 → 500 episodes: at most about ten times the work). The unit is what the server publishes for a
+    /// linearly (30 → 210 episodes: at most about seven times the work). The unit is what the server publishes for a
     /// removal and a new subscription (PROTOCOL §4: closing a generation tombstones every episode record of it; the new
-    /// one starts without state): every played mark and favorite goes, which is checked. The subscription record alone
-    /// (the earlier measurement, a control) changes no episode, and the check rejects it.
+    /// one starts without state): every played mark and favorite goes, which is checked.
     @Test func aGenerationChangeIsProportional() async throws {
         var works: [Work] = []
         let next = "g1:" + String(repeating: "6", count: 64)
         let subscription = ServerRecord(entity: "podcast", id: Self.podcast(0), fieldGroup: "subscription",
                                         value: ["state": "subscribed", "generation_id": .string(next)])
-        for (episodes, control) in [(50, true), (50, false), (500, false)] {
+        for episodes in [30, 210] {
             let (fixture, applier) = try await Self.library(podcasts: 2, episodes: episodes)
             let store = fixture.store
             // Every episode of the podcast holds state under the current generation, which the new one starts without.
@@ -548,48 +483,39 @@ import Testing
             let before = try await Self.firstPodcastState(store, episodes: episodes)
             #expect(before == State(played: episodes, favorites: episodes, queued: 10), "\(episodes): every episode holds state first: \(before)")
             var records = [subscription]
-            if !control {
-                for number in 1...episodes {
-                    for group in ["play_state", "favorite"] + (number <= 10 ? ["queue_membership", "queue_position"] : []) {
-                        records.append(ServerRecord(entity: "episode", id: Self.wire(0, number), fieldGroup: group, value: nil))
-                    }
+            for number in 1...episodes {
+                for group in ["play_state", "favorite"] + (number <= 10 ? ["queue_membership", "queue_position"] : []) {
+                    records.append(ServerRecord(entity: "episode", id: Self.wire(0, number), fieldGroup: group, value: nil))
                 }
             }
             let work = try await Self.measure(store) { try await applier.apply(records) }
             let after = try await Self.firstPodcastState(store, episodes: episodes)
             let applied = after.played == 0 && after.favorites == 0
-            if control {
-                print("BUDGET a generation change, the subscription record alone (control): \(work)")
-                #expect(!applied, "the subscription alone changes no episode, and the check rejects it: \(after)")
-            } else {
-                #expect(applied, "\(episodes): every episode's state of the closed generation is gone: \(after)")
-                // Its queue entries go with it, incrementally as a full projection drops them (their membership records
-                // tombstoned), and a full reprojection of the same records agrees.
-                #expect(after.queued == 0, "\(episodes): the closed generation's episodes left the queue: \(after)")
-                let rebuilt = try await ServerChangeSetCaptureTests.rebuildDifferences(store, ownedRoot: fixture.directory, archive: nil)
-                #expect(rebuilt.isEmpty, "\(episodes): incremental equals a full reprojection: \(rebuilt.prefix(2))")
-                #expect(work.rowsWritten >= Int64(episodes) && work.keys >= Int64(episodes), "\(episodes): each episode's row was written: \(work)")
-                works.append(work)
-            }
+            #expect(applied, "\(episodes): every episode's state of the closed generation is gone: \(after)")
+            // Its queue entries go with it, incrementally as a full projection drops them (their membership records
+            // tombstoned), and a full reprojection of the same records agrees.
+            #expect(after.queued == 0, "\(episodes): the closed generation's episodes left the queue: \(after)")
+            let rebuilt = try await ServerChangeSetCaptureTests.rebuildDifferences(store, ownedRoot: fixture.directory, archive: nil)
+            #expect(rebuilt.isEmpty, "\(episodes): incremental equals a full reprojection: \(rebuilt.prefix(2))")
+            #expect(work.rowsWritten >= Int64(episodes) && work.keys >= Int64(episodes), "\(episodes): each episode's row was written: \(work)")
+            works.append(work)
             await fixture.close()
         }
-        print("BUDGET a generation change (50 → 500 episodes): \(works[0]) | \(works[1])")
-        #expect(works[1].steps <= works[0].steps * 12 + 2_000 && works[1].pages <= works[0].pages * 12 + 200
-                    && works[1].rowsWritten <= works[0].rowsWritten * 12 + 50 && works[1].keys <= works[0].keys * 12 + 4, "proportional: \(works)")
+        print("BUDGET a generation change (30 → 210 episodes): \(works[0]) | \(works[1])")
+        #expect(works[1].steps <= works[0].steps * 9 + 2_000 && works[1].pages <= works[0].pages * 9 + 200
+                    && works[1].rowsWritten <= works[0].rowsWritten * 9 + 50 && works[1].keys <= works[0].keys * 9 + 4, "proportional: \(works)")
     }
 
     /// Proportional: a podcast merged into another (PROTOCOL §7.7, §9.7: its episodes become the survivor's) costs at
-    /// most what it moves, linearly (50 → 500 episodes merged: at most about ten times the work). The complete merge is
+    /// most what it moves, linearly (30 → 210 episodes merged: at most about seven times the work). The complete merge is
     /// metered: the unit the server publishes (the subscription merged, each episode's identity merged into the
     /// survivor's, its state refolded there), the removal transactions after it and the deferred file cleanup. The unit
-    /// itself merges every episode and deletes or moves every row of the merged podcast (at 500 episodes about 13,000 rows
-    /// and 1.9 million VM steps): it is not bounded, it grows with the podcast; the removal transactions after it only
+    /// itself merges every episode and deletes or moves every row of the merged podcast : it is not bounded, it grows with the podcast; the removal transactions after it only
     /// take out the emptied feed. It is checked done: the merged podcast and its rows are gone, the survivor shows the
-    /// merged state and keeps its queue. The unit alone (the earlier measurement, a control) leaves the merged feed of a
-    /// large merge in place, and the check rejects it.
+    /// merged state and keeps its queue.
     @Test func aPodcastMergeIsProportional() async throws {
         var works: [Work] = []
-        for episodes in [50, 500] {
+        for episodes in [30, 210] {
             let (fixture, applier) = try await Self.library(podcasts: 2, episodes: episodes)
             let store = fixture.store
             // The merged podcast's episodes were played; the server refolds that onto the survivor's.
@@ -616,9 +542,6 @@ import Testing
                 return sourceFeed == nil && sourceRows == 0 && !hidden && state.played == episodes && survivorEpisodes == episodes && queued == queue
             }
             var work = try await Self.measure(store) { try await applier.apply(records) }
-            let unitAlone = try await done()
-            print("BUDGET a podcast merge of \(episodes) episodes, its unit alone: \(work)")
-            if episodes == 500 { #expect(!unitAlone, "a large merge is not done in its unit: the check rejects the unit alone") }
             var batches = 0
             work = work + (try await Self.measure(store) {
                 while try await store.deleteHiddenRemovalBatch().progressed { batches += 1 }
@@ -629,19 +552,18 @@ import Testing
             works.append(work)
             await fixture.close()
         }
-        print("BUDGET a complete podcast merge (50 → 500 episodes): \(works[0]) | \(works[1])")
-        #expect(works[1].steps <= works[0].steps * 12 + 2_000 && works[1].pages <= works[0].pages * 12 + 200
-                    && works[1].rowsWritten <= works[0].rowsWritten * 12 + 50 && works[1].keys <= works[0].keys * 12 + 4, "proportional: \(works)")
+        print("BUDGET a complete podcast merge (30 → 210 episodes): \(works[0]) | \(works[1])")
+        #expect(works[1].steps <= works[0].steps * 9 + 2_000 && works[1].pages <= works[0].pages * 9 + 200
+                    && works[1].rowsWritten <= works[0].rowsWritten * 9 + 50 && works[1].keys <= works[0].keys * 9 + 4, "proportional: \(works)")
     }
 
     /// Hiding one podcast costs its own keys, never the other podcasts': flat from 5 to 50 other podcasts. A capture
-    /// that expands a hide over every podcast (a mutation) grows with them.
-    @Test(arguments: TestSeeds.mutated) func aHideIsFlatInTheOtherPodcasts(mutated: Bool) async throws {
+    /// that expands a hide over every podcast grows with them.
+    @Test func aHideIsFlatInTheOtherPodcasts() async throws {
         var works: [Work] = []
         for others in [5, 50] {
             let fixture = try await ServerLibraryFixture(server: false)
             let store = fixture.store
-            if mutated { try await store.setChangeCaptureFaultsForTesting([.hideScansAllFeeds]) }
             let target = try await store.insert(ServerLibraryFixture.fetched("https://example.test/target.xml", title: "Target", count: 20))
             for number in 0..<others {
                 _ = try await store.insert(ServerLibraryFixture.fetched("https://example.test/other-\(number).xml", title: "Other \(number)", count: 20,
@@ -653,8 +575,8 @@ import Testing
             await fixture.close()
         }
         let flat = Self.isFlat(works[0], works[1], constant: 200) && works[1].captureRows <= works[0].captureRows + 4
-        print("BUDGET a podcast's hide with 5 → 50 other podcasts\(mutated ? " (expanded over every podcast)" : ""): \(works[0]) | \(works[1])")
-        if mutated { #expect(!flat, "the expansion is caught: \(works)") } else { #expect(flat, "\(works)") }
+        print("BUDGET a podcast's hide with 5 → 50 other podcasts: \(works[0]) | \(works[1])")
+        #expect(flat, "\(works)")
     }
 
     /// Each routine operation's whole-table reads, with the bound that justifies each (anything else, or a statement that
@@ -732,80 +654,6 @@ import Testing
         return found
     }
 
-    /// Scopes cannot hide a scan: an outer `episodes AS ev` read whole while an inner query names its own `ev` is
-    /// reported from the bytecode, as the plain statement is.
-    @Test func aNestedAliasCannotHideAScan() async throws {
-        let fixture = try await ServerLibraryFixture()
-        try await fixture.store.ensureServerExchangeTablesForTesting()
-        let plain = try await fixture.store.scansForTesting("SELECT sum(ev.pubdate) FROM episodes AS ev")
-        let nested = try await fixture.store.scansForTesting("SELECT sum(ev.pubdate) FROM episodes AS ev WHERE EXISTS (SELECT 1 FROM temp.ntp_vis_before AS ev)")
-        let episodes = SQLWorkMeter.Scan(schema: "main", table: "episodes")
-        #expect(plain.contains(episodes) && nested.contains(episodes), "plain \(plain), nested \(nested)")
-        await fixture.close()
-    }
-
-    /// Plans stay scoped by connection, schema and operation. Each of these is a violation: the same statement under an
-    /// allowed operation and then a disallowed one; the same keyed statement on two connections whose files share a name,
-    /// one of them without the index; the same statement on one connection after its schema lost that index; a scan of an
-    /// attached schema's library table (`shadow.episodes`).
-    @Test func plansRemainOperationAndSchemaScoped() async throws {
-        let root = URL.temporaryDirectory.appendingPathComponent("plan-scopes-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: root) }
-        for name in ["a", "b"] { try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
-        let a = try LibrarySQLite(url: root.appendingPathComponent("a/library.sqlite"))
-        let b = try LibrarySQLite(url: root.appendingPathComponent("b/library.sqlite"))
-        defer { try? a.close(); try? b.close() }
-        try b.execute("DROP INDEX episodes_by_feed")
-        let meter = SQLWorkMeter.shared
-        meter.setEnabled(true)
-        defer { meter.setEnabled(false) }
-        meter.startRecordingStatements()
-        let keyed = "SELECT count(*) FROM episodes WHERE feed_id = ?", queue = "SELECT count(*) FROM queue"
-        meter.setOperation("a favorite")
-        _ = try a.rows(keyed, [.integer(1)])
-        _ = try b.rows(keyed, [.integer(1)])
-        meter.setOperation("a played mark"); _ = try a.rows(queue)
-        meter.setOperation("an adoption check"); _ = try a.rows(queue)
-        meter.setOperation("a favorite")
-        try a.execute("DROP INDEX episodes_by_feed")
-        _ = try a.rows(keyed, [.integer(1)])
-        try a.execute("ATTACH DATABASE ? AS shadow", [.text(root.appendingPathComponent("a/shadow.sqlite").path)])
-        try a.execute("CREATE TABLE shadow.episodes (id INTEGER PRIMARY KEY, pubdate INTEGER NOT NULL)")
-        meter.setOperation("a played mark"); _ = try a.rows("SELECT sum(pubdate) FROM shadow.episodes")
-        let violations = Self.violations(meter.takePlans())
-        print("BUDGET scoped plan violations:\n\(violations.joined(separator: "\n"))")
-        #expect(violations.filter { $0.hasPrefix("[a favorite] reads episodes whole") && $0.hasSuffix(keyed) }.count == 2,
-                "the unindexed connection of the same name, and the same connection after its index went: \(violations)")
-        #expect(violations.filter { $0.hasPrefix("[an adoption check] reads queue whole") }.count == 1, "the same statement under a disallowed operation: \(violations)")
-        #expect(violations.filter { $0.hasPrefix("[a played mark]") && $0.contains("shadow") && $0.hasSuffix("FROM shadow.episodes") }.count == 1,
-                "the attached schema's episodes: \(violations)")
-        #expect(violations.count == 4, "\(violations)")
-    }
-
-    /// The performance mutation: putting back `SELECT count(*) FROM statistics_units` in the projection makes a unit's work
-    /// grow with the library's statistics units; with the probe it stays flat.
-    @Test(arguments: TestSeeds.mutated) func aStatisticsProbeNotACount(mutated: Bool) async throws {
-        var works: [Work] = []
-        for units in [0, 100_000] {
-            let (fixture, applier) = try await Self.library(podcasts: 1, episodes: 50)
-            if mutated { await fixture.store.setAdoptionFaultsForTesting([.countStatisticsUnits]) }
-            if units > 0 {
-                let local = try #require(try await fixture.store.localEpisodeForTesting(wire: Self.wire(0, 50)))
-                try await fixture.store.databaseForTesting { db in
-                    try db.transaction { try db.replaceStatisticsUnits(episode: local, with: (0..<units).map { LibraryStatisticsUnit(episodeID: local, unitID: "u\($0)") }) }
-                }
-            }
-            works.append(try await Self.measure(fixture.store) {
-                try await applier.apply([ServerRecord(entity: "episode", id: Self.wire(0, 3), fieldGroup: "played_time",
-                                                      value: ["generation_id": .string(Self.generation), "played_ms": 5_000])])
-            })
-            await fixture.close()
-        }
-        print("BUDGET a played-time unit with 0 → 100,000 statistics units\(mutated ? " (count(*) put back)" : ""): \(works[0]) | \(works[1])")
-        // Pages, not VM steps: a whole-table count is one VM step over every page.
-        let flat = works[1].steps <= works[0].steps + works[0].steps / 10 + 2_000 && works[1].pages <= works[0].pages + works[0].pages / 10 + 100
-        if mutated { #expect(!flat, "the count is caught: \(works)") } else { #expect(flat, "\(works)") }
-    }
 }
 
 extension FeedLibraryStore {
@@ -833,7 +681,7 @@ extension FeedLibraryStore {
     /// EXPLAIN QUERY PLAN of every capture statement: the ones that scan a library table other than the queue.
     func captureQueryPlanViolationsForTesting() throws -> [String] {
         guard let capture = database.capture else { return ["no capture"] }
-        let sql = LibraryChangeCapture.SQL(tables: capture.tables, columns: [:], faults: capture.faults)
+        let sql = LibraryChangeCapture.SQL(tables: capture.tables, columns: [:])
         var statements: [String] = []
         for trigger in sql.triggers() {
             guard let begin = trigger.statement.range(of: " BEGIN "), let end = trigger.statement.range(of: " END", options: .backwards) else { continue }

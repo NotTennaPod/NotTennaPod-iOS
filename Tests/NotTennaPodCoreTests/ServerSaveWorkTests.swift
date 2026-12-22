@@ -4,8 +4,7 @@ import Testing
 
 /// What a server library's steady-state playback save costs in statements and VM steps: a work ceiling, not a
 /// time. Plain five-second saves and the minute's checkpoint saves (which export a `session.checkpoint`) are two classes,
-/// each bounded by its own frozen baseline plus one read of `ntp_library`'s context row. `ServerPlaybackSaveLatencyTests`
-/// (`NTP_SAVE_LATENCY`) measures the latency of the same saves, compared by hand before and after a change to them.
+/// each bounded by its own frozen baseline plus one read of `ntp_library`'s context row.
 @Suite(.serialized) struct ServerSaveWorkTests {
     /// The most statements and VM steps one save of each class made on the frozen baseline.
     static let plainBaseline = (statements: 54, steps: Int64(3340))

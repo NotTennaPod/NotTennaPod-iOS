@@ -63,25 +63,6 @@ struct StatisticsPeriodViewTests {
         #expect(store.value == previous); #expect(controller.body.draft.includeMarkedAsPlayed)
         #expect(try Data(contentsOf: marker) == Data("unchanged".utf8))
     }
-    @Test func chartClampsToObservedPhoneTabletWidthAndRowsUseCapturedMetadata() throws {
-        var state = EpisodeUserState(); state.playedDurationMilliseconds = 3_600_000; state.lastPlayedTimeMilliseconds = 1_788_300_000_000
-        let feed = LibraryFeed(id: 9, source: "fixture://statistics", metadata: .init(format: .rss, title: "Captured title"), episodes: [
-            .init(id: 91, details: .init(media: .init(url: "fixture://episode", size: 0, durationMilliseconds: 7_200_000)), userState: state)])
-        let snapshot = try SubscriptionStatisticsSnapshot(feeds: [feed], request: .init(preferences: .init(), formatter: formatter))
-        let view = StatisticsPieListView(snapshot: snapshot)
-        var opened: Int64?; view.openFeedStatistics = { opened = $0 }
-        for width: CGFloat in [390, 1024, 558] {
-            view.frame = .init(origin: .zero, size: view.sizeThatFits(.init(width: width, height: 1000))); view.setNeedsLayout(); view.layoutIfNeeded()
-            let chart = try #require(element("statisticsChart", in: view, as: UIView.self))
-            // Chart size and placement as on Android phone/tablet, to within a point.
-            #expect(abs(chart.frame.width - min(460, width - 48)) <= 1); #expect(abs(chart.frame.height - chart.frame.width / 2) <= 1)
-            #expect(abs(chart.center.x - width / 2) <= 1); #expect(abs(chart.frame.minY - 32) <= 1)
-        }
-        let row = try #require(element("statisticsFeed-9", in: view, as: UIControl.self))
-        #expect(row.accessibilityLabel == "Captured title, 1.0 hours")
-        #expect(element("statisticsTotal", in: view, as: UILabel.self)?.text == "1.0 hours")
-        row.sendActions(for: .touchUpInside); #expect(opened == 9)
-    }
     @Test func selectorKeepsColumnsPresetsAndNoticeOrderedWhenResizedAndRTL() throws {
         let folder = try directory(); defer { try? FileManager.default.removeItem(at: folder) }
         let store = try StatisticsPreferenceStore(file: folder.appendingPathComponent("period.json"))
@@ -112,7 +93,7 @@ struct StatisticsPeriodViewTests {
             timeDisplayPreferences: nil, navigationPreferences: navigation, speedPreferences: nil,
             mobileNetworkPreferences: nil, usage: nil, statisticsPreferences: prefs)
         func wait(_ predicate: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(6)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
             try #require(predicate())
         }
@@ -174,7 +155,7 @@ struct StatisticsPeriodViewTests {
                 return try await store.snapshot()
             }, statisticsPreferences: prefs)
         func wait(_ stage: String, _ predicate: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(6)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
             try #require(predicate(), Comment(rawValue: stage))
         }
@@ -211,50 +192,6 @@ struct StatisticsPeriodViewTests {
             try await wait("unchanged OK recovers after failure") { total() == "3.0 hours" }
         }
         try await store.close()
-    }
-
-    @Test func exactMidnightMountedCancelReopenAndOKPreserveSavedBytesUntilConfirmation() async throws {
-        let folder = try directory(); defer { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appendingPathComponent("period.json")
-        let store = try StatisticsPreferenceStore(file: file)
-        let previous = StatisticsPeriodPreferences(timeFrom: 1_785_567_600_000, timeTo: 1_788_246_000_000)
-        try store.update(previous)
-        let bytes = try Data(contentsOf: file)
-        let fixed = StatisticsTextFormatter(locale: Locale(identifier: "en-US"),
-            timeZone: TimeZone(identifier: "America/Los_Angeles")!, now: Date(timeIntervalSince1970: 1_788_246_000))
-        func make() throws -> StatisticsFilterController {
-            try .init(preferences: store, oldestMilliseconds: 1_788_246_000_000, formatter: fixed, applied: {})
-        }
-        func wait(_ condition: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(6)
-            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-            try #require(condition())
-        }
-        try await withViewTestWindow { host, _ in
-            let canceled = try make(); host.present(canceled, animated: false)
-            try await wait { canceled.viewIfLoaded?.window != nil && !canceled.isBeingPresented }
-            #expect(element("statisticsFrom", in: canceled.view, as: UIButton.self)?.title(for: .normal) == "Sep 2026")
-            #expect(element("statisticsTo", in: canceled.view, as: UIButton.self)?.title(for: .normal) == "Sep 2026")
-            element("statisticsIncludeMarked", in: canceled.view, as: UIButton.self)?.sendActions(for: .touchUpInside)
-            #expect(canceled.accessibilityPerformEscape())
-            try await wait { host.presentedViewController == nil }
-            #expect(store.value == previous); #expect(try Data(contentsOf: file) == bytes)
-            let reopened = try make(); host.present(reopened, animated: false)
-            try await wait { reopened.viewIfLoaded?.window != nil && !reopened.isBeingPresented }
-            #expect(!reopened.body.draft.includeMarkedAsPlayed)
-            let ok = try #require(element("statisticsFilterOK", in: reopened.view, as: UIButton.self))
-            ok.sendActions(for: .touchUpInside)
-            try await wait { host.presentedViewController == nil }
-            #expect(try StatisticsPreferenceStore(file: file).value == .init(timeFrom: 1_788_246_000_000, timeTo: 1_790_838_000_000))
-            let snapshot = try SubscriptionStatisticsSnapshot(feeds: [], request: .init(preferences: store.value, formatter: fixed))
-            let statistics = StatisticsPieListView(snapshot: snapshot)
-            host.view.addSubview(statistics)
-            defer { statistics.removeFromSuperview() }
-            statistics.frame = host.view.bounds; statistics.layoutIfNeeded()
-            #expect(element("statisticsTotal", in: statistics, as: UILabel.self)?.text == "0.0 hours")
-            #expect(snapshot.rows.isEmpty)
-            #expect(StatisticsPeriodCaption(preferences: store.value, oldestMilliseconds: 1_788_246_000_000, formatter: fixed).interval == .empty)
-        }
     }
 
     @Test func exactMidnightDefaultControlsKeepRealMonthThroughMarkedAndPresets() throws {

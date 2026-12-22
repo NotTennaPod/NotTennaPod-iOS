@@ -148,9 +148,6 @@ public actor FeedLibraryStore {
     var snapshotReads = 0
     /// Durable write commits made by this store, for tests of batched work.
     var writeCommits: Int { database.writeCommits }
-    /// A refresh reads each of its feed's server tables once and hands what it read on (the merge's observed hashes to the
-    /// recorder, the decoded feed to the capture). Tests turn it off for the differential reference.
-    var refreshSharesReads = true
     /// Library records (feeds, episodes, effects, logs) decoded from JSON, for tests of work budgets.
     private(set) var recordsDecoded = 0
     /// Of `recordsDecoded`, the episode records (the budget: an unchanged refresh decodes none).
@@ -171,8 +168,6 @@ public actor FeedLibraryStore {
     var recorderFailureInjection: Int?
     /// Test-only: the fact bound in place of the one the server advertised (PROTOCOL §6.13).
     var factBoundOverride: Int?
-    /// Test-only faults in the adoption decision (mutation checks).
-    var adoptionFaults: Set<AdoptionFault> = []
     /// The recorder's writes in the last server-library transaction, for tests.
     var recorderWrites = 0
     /// The owed-fact replay's transactions: how many have finished, readable without the store, and,
@@ -181,8 +176,7 @@ public actor FeedLibraryStore {
     var owedReplayTrace: [OwedReplayTransaction]?
     var owedTransactionWrites = 0
 #else
-    /// The app's refreshes share their reads and keep the refresh memo (the switched-off forms are tests' references).
-    var refreshSharesReads: Bool { true }
+    /// The app's refreshes keep the refresh memo (switched off, it is the tests' reference).
     var refreshMemoEnabled: Bool { true }
 #endif
 
@@ -696,7 +690,7 @@ public actor FeedLibraryStore {
         let cleanup = result.removedEpisodes.isEmpty ? nil : try captureEpisodeRemoval(
             result.removedEpisodes, feed: current, now: options.now)
         // `current` was read in this transaction and nothing wrote its episodes since: the capture takes their before from it.
-        try save(result.feed, previous: current, previousIsStored: refreshSharesReads)
+        try save(result.feed, previous: current, previousIsStored: true)
         if let before = reconciliation, let after = result.reconciliation {
             try saveReconciliation(feedID: feedID, before: before, after: after)
         }

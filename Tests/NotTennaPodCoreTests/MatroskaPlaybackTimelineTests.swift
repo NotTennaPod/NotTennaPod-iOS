@@ -93,7 +93,7 @@ struct MatroskaPlaybackTimelineTests {
             try await PCMPlaybackEngineTests().wait { input.snapshot().waitingReaders == 0 }
             #expect(outputs == 0 && !input.snapshot().cancelled && input.sourceFailure?.error == nil)
         } else {
-            try await server.appendResponseBody(Data(data.suffix(from: 86250)), toConnectionAt: 1)
+            try await server.appendResponseBody(Data(data.suffix(from: 86250)), toLatestRequestFor: "/feed", isFinal: false)
             let session = try await opening.value
             defer { session.close() }
             try await session.prepare()

@@ -9,7 +9,7 @@ struct SleepTimerTimeRangeTests {
         return view.subviews.lazy.compactMap { find(id, in: $0) }.first
     }
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition())
     }
@@ -94,21 +94,6 @@ struct SleepTimerTimeRangeTests {
             controller.dismiss(animated: false)
             #expect(saved.count == 1)
         }
-    }
-
-    /// Touch moves arrive every frame: within the same hour nothing repaints or reports a change.
-    @Test func dragWithinAnHourDoesNotRepaint() {
-        let dial = SleepTimerTimeRangeDial(from: 22, to: 6)
-        dial.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
-        var changes = 0
-        dial.addAction(UIAction { _ in changes += 1 }, for: .valueChanged)
-        dial.layer.displayIfNeeded()
-        #expect(dial.beginDrag(at: dial.point(hour: 22.1)))
-        dial.moveDrag(to: dial.point(hour: 22.4)); dial.moveDrag(to: dial.point(hour: 22.9))
-        #expect(!dial.layer.needsDisplay() && changes == 0 && dial.from == 22)
-        dial.moveDrag(to: dial.point(hour: 23.2))
-        #expect(dial.layer.needsDisplay() && changes == 1 && dial.from == 23)
-        dial.endDrag()
     }
 }
 

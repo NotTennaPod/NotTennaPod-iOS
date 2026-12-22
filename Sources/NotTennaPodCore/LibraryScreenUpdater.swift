@@ -53,14 +53,6 @@ import Foundation
     /// The clock the sync pacing is measured on (tests give their own, with `sleep`, so no wait depends on real time).
     var now: () -> ContinuousClock.Instant = { .now }
 
-#if DEBUG
-    /// Test-only mutations (`LibraryScreenMutationTests`). `applyMixedReads`: a read is applied whatever sequence it saw.
-    /// `dropDuringOpen`: sets delivered while the screen opens are dropped. `settleEarly`: settle returns at once.
-    /// `paceLocal`: local sets wait for the sync pacing. `dropOvertakenSync`: sync sets held by the pacing are dropped
-    /// when a local set overtakes them.
-    enum Fault: Hashable, Sendable { case applyMixedReads, dropDuringOpen, settleEarly, paceLocal, dropOvertakenSync }
-    var faults: Set<Fault> = []
-#endif
     private var pending: [LibraryChangeSet] = []
     private var listener: Task<Void, Never>?
     private var running: Task<Void, Never>?
@@ -116,9 +108,6 @@ import Foundation
         delivered = max(delivered, set.sequence)
         wakeDeliveryWaiters()
         guard set.sequence > covered else { return }
-#if DEBUG
-        if faults.contains(.dropDuringOpen), opening > 0 { return }
-#endif
         pending.append(set)
         awaitingOpen = false
         unpark()
@@ -169,9 +158,6 @@ import Foundation
     /// Returns once the screen covers `receipt`; `.deferred` at once for a screen in the background, `.cancelled` when the
     /// updater stops first.
     public func settle(receipt: Int64) async -> Settled {
-#if DEBUG
-        if faults.contains(.settleEarly) { return .settled }
-#endif
         if covered >= receipt { return .settled }
         if stopped { return .cancelled }
         if !isActive() { return .deferred }
@@ -195,10 +181,7 @@ import Foundation
 
     private func schedule() {
         guard !stopped, opening == 0, !awaitingOpen, !parked, running == nil, !pending.isEmpty, isActive() else { return }
-        var local = pending.contains { $0.origin == .local } || !waiters.isEmpty
-#if DEBUG
-        if faults.contains(.paceLocal) { local = false }
-#endif
+        let local = pending.contains { $0.origin == .local } || !waiters.isEmpty
         if !local, let last = lastSyncPatch {
             let wait = configuration.syncPacing - last.duration(to: now())
             if wait > .zero {
@@ -214,11 +197,6 @@ import Foundation
             }
         }
         pacing?.cancel(); pacing = nil
-#if DEBUG
-        if faults.contains(.dropOvertakenSync), pending.contains(where: { $0.origin == .local }), let last = pending.last?.sequence {
-            pending.removeAll { $0.origin == .sync && $0.sequence < last }
-        }
-#endif
         running = Task { [weak self] in
             await self?.run()
             self?.running = nil
@@ -253,11 +231,7 @@ import Foundation
             }
             guard !stopped, started == generation, opening == 0 else { metrics.discarded += 1; return }
             failures = 0; failureShown = false
-            var mixed = result.sequence != target
-#if DEBUG
-            if faults.contains(.applyMixedReads) { mixed = false }
-#endif
-            if mixed {
+            if result.sequence != target {
                 // The read saw commits not delivered yet: read again once they are (never apply mixed inputs).
                 metrics.races += 1
                 races += 1

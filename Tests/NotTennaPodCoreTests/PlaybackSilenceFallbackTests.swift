@@ -7,7 +7,7 @@ import Testing
 /// skips silence (without a notice).
 @MainActor @Suite(.serialized) struct PlaybackSilenceFallbackTests {
     private func wait(_ check: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(15)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !check(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(check())
     }

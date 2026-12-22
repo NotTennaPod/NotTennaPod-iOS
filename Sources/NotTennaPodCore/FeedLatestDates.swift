@@ -42,9 +42,6 @@ public struct FeedLatestDates: Sendable {
     }
 
     public mutating func apply(_ delta: LibraryMirrorDelta, mirror: LibraryScreenMirror) {
-#if DEBUG
-        if otherScreenFaults.contains(.latestNotPatched) { return }
-#endif
         var stale: Set<Int64> = delta.feedStates
         // Each podcast's dates as a multiset with its maximum and the maximum's multiplicity: the new values join first, so
         // an episode whose date did not change (a played mark, a position) never empties the maximum.

@@ -184,281 +184,30 @@ targets:
       - AppTests
       # The widget extension's configuration intent, so its saved-data identifiers are pinned where it is declared.
       - Widget/PlayerWidgetConfigurationIntent.swift
-      - Tests/NotTennaPodCoreTests/OPMLReaderTests.swift
+      # The two playback suites that need iOS: the public engine on AVFoundation and AVAudioSession, and video on UIKit.
+      - Tests/NotTennaPodCoreTests/ApplicationPlaybackSourceTests.swift
+      - Tests/NotTennaPodCoreTests/PlaybackVideoPresentationTests.swift
+      # What these and the view tests share with the host tests.
+      - Tests/NotTennaPodCoreTests/LoopbackHTTPServer.swift
+      - Tests/NotTennaPodCoreTests/HandBuiltFetch.swift
+      - Tests/NotTennaPodCoreTests/PlaybackApplicationPreferencesTests.swift
+      - Tests/NotTennaPodCoreTests/PlaybackVideoProcessingTests.swift
+      - Tests/NotTennaPodCoreTests/PCMTestSources.swift
+      - Tests/NotTennaPodCoreTests/RoutedPlaybackEngineTests.swift
       - Tests/NotTennaPodCoreTests/LargeAndroidLibrary.swift
       # The frozen full reads the incremental screens are compared with (the drawer's order and counters).
       - Tests/NotTennaPodCoreTests/Reference/FullReloadReference.swift
       - Tests/NotTennaPodCoreTests/Reference/ScreenReference.swift
-      - Tests/NotTennaPodCoreTests/OPMLImportTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/OPMLFixtures
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/OPMLNamespaceFixtures
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/OPMLExportWriterTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/OPMLExportFixtures
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/StatisticsTextFormatterTests.swift
-      - Tests/NotTennaPodCoreTests/FeedInformationLinksTests.swift
-      - Tests/NotTennaPodCoreTests/ProxyRecipientTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackURLResolverTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackResolvedSourceTests.swift
-      - Tests/NotTennaPodCoreTests/ProxyMediaDownloadTests.swift
-      - Tests/NotTennaPodCoreTests/ProxyStreamingTests.swift
-      - Tests/NotTennaPodCoreTests/ReceiverNetworkRouteTests.swift
-      - Tests/NotTennaPodCoreTests/ReceiverStreamingRelayTests.swift
-      - Tests/NotTennaPodCoreTests/NativeStreamingRelayTests.swift
-      - Tests/NotTennaPodCoreTests/NativeRelayBodyTests.swift
-      - Tests/NotTennaPodCoreTests/HTTPCodecDemandTests.swift
-      - Tests/NotTennaPodCoreTests/HTTPRangeEndTests.swift
-      - Tests/NotTennaPodCoreTests/HTTPMediaByteRangesTests.swift
-      - Tests/NotTennaPodCoreTests/HTTPMediaRangeValidationTests.swift
-      - Tests/NotTennaPodCoreTests/HTTPMemoryBackingTests.swift
-      - Tests/NotTennaPodCoreTests/PCMSourceRetryTests.swift
-      - Tests/NotTennaPodCoreTests/PCMDeferredRetryTests.swift
-      - Tests/NotTennaPodCoreTests/PCMNativeDeferredRetryTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackTimelineResetTests.swift
-      - Tests/NotTennaPodCoreTests/SharedStreamingCacheTests.swift
-      - Tests/NotTennaPodCoreTests/MediaStreamingTimeoutTests.swift
-      - Tests/NotTennaPodCoreTests/TestSeeds.swift
-      - Tests/NotTennaPodCoreTests/HandBuiltFetch.swift
-      - Tests/NotTennaPodCoreTests/ProgressiveStreamingRecoveryTests.swift
-      - Tests/NotTennaPodCoreTests/UnknownDurationStreamingRecoveryTests.swift
-      - Tests/NotTennaPodCoreTests/MP3XingMetadataTests.swift
-      - Tests/NotTennaPodCoreTests/NativeMP3PlaybackSourceTests.swift
-      - Tests/NotTennaPodCoreTests/PCIndexedMP3TailOracle.swift
-      - Tests/NotTennaPodCoreTests/MP3SourceTimelineTests.swift
-      - Tests/NotTennaPodCoreTests/MP3RequiredID3MetadataTests.swift
-      - Tests/NotTennaPodCoreTests/NativeMP3LoadingTests.swift
-      - Tests/NotTennaPodCoreTests/PCMMP3RecoveryTests.swift
-      - Tests/NotTennaPodCoreTests/VolumeControlledPCMTransportTests.swift
-      - Tests/NotTennaPodCoreTests/PCMVolumeRecoveryTests.swift
-      - Tests/NotTennaPodCoreTests/VolumeOracle.swift
-      - Tests/NotTennaPodCoreTests/PCMNativeRecoveryTests.swift
-      - Tests/NotTennaPodCoreTests/PCMPlaybackEngineTests.swift
-      - Tests/NotTennaPodCoreTests/PCMPlaybackFactoryTests.swift
-      - Tests/NotTennaPodCoreTests/PCMRecoveryFactoryTests.swift
-      - Tests/NotTennaPodCoreTests/PCMSourceResolutionTests.swift
-      - Tests/NotTennaPodCoreTests/PCMFileRoutingTests.swift
-      - Tests/NotTennaPodCoreTests/PCMRemoteRoutingTests.swift
-      - Tests/NotTennaPodCoreTests/NativeIncrementalPCMDecoderTests.swift
-      - Tests/NotTennaPodCoreTests/NativeAudioSourceTimelineTests.swift
-      - Tests/NotTennaPodCoreTests/ADTSTruncationTests.swift
-      - Tests/NotTennaPodCoreTests/AACGaplessTests.swift
-      - Tests/NotTennaPodCoreTests/AACEditSequenceTests.swift
-      - Tests/NotTennaPodCoreTests/AACEmptyEditTests.swift
-      - Tests/NotTennaPodCoreTests/MP4GaplessMetadataTests.swift
-      - Tests/NotTennaPodCoreTests/LocalMP3SourceTests.swift
-      - Tests/NotTennaPodCoreTests/LargeID3TagRoutingTests.swift
-      - Tests/NotTennaPodCoreTests/MP3LeadingMetadataTests.swift
-      - Tests/NotTennaPodCoreTests/NativeMP3LongSourceTests.swift
-      - Tests/NotTennaPodCoreTests/ApplicationPlaybackEngineTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackSilenceFallbackTests.swift
-      - Tests/NotTennaPodCoreTests/RoutedPlaybackEngineTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackCoordinatorTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackApplicationPreferencesTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackSystemControlsTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackVideoCommandTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackVideoTimelineTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackVideoProcessingTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackVideoPresentationTests.swift
-      - Tests/NotTennaPodCoreTests/FFmpegMediaReaderTests.swift
-      - Tests/NotTennaPodCoreTests/FFmpegPlaybackMediaAdapterTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackSourceIdentificationTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackProcessedSelectionTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackHardwarePreferenceStoreTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackDisconnectPreferenceTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackRecoveryControllerTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackInputRecoveryTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackRequestContextTests.swift
-      - Tests/NotTennaPodCoreTests/AudioSessionActivationControllerTests.swift
-      - Tests/NotTennaPodCoreTests/AudioSessionEventSourceTests.swift
-      - Tests/NotTennaPodCoreTests/SleepTimerTests.swift
-      - Tests/NotTennaPodCoreTests/TranscriptTests.swift
-      - Tests/NotTennaPodCoreTests/TranscriptScrollTests.swift
-      - Tests/NotTennaPodCoreTests/TranscriptLoaderTests.swift
-      - Tests/NotTennaPodCoreTests/PlayerOverflowTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/transcript-oracle.json
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/transcript-scroll-ordinary.json
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/transcript-scroll-tall.json
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/sleep-timer-oracle.json
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/ApplicationPlaybackSourceTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/LongMP3
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/AACLocalSourceSelectionTests.swift
-      - Tests/NotTennaPodCoreTests/PCMLocalSourceSelectionTests.swift
-      # Heard speed and skip-silence on the iOS renderer.
-      - Tests/NotTennaPodCoreTests/HeardPlaybackRateTests.swift
-      # Elementary MP3, ADTS and FLAC that AudioFileStream refuses, identified as Android does, and played.
-      - Tests/NotTennaPodCoreTests/ElementaryIdentificationTests.swift
-      - Tests/NotTennaPodCoreTests/PrefixedElementaryRouteTests.swift
-      # An HLS episode through the app's routing: one detection, AVPlayer on the playlist's address.
-      - Tests/NotTennaPodCoreTests/HLSRouteTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/HeardRate
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/NativeLocalAudioSourceTests.swift
-      - Tests/NotTennaPodCoreTests/MP4StartupSourceTests.swift
-      - Tests/NotTennaPodCoreTests/MP4EditedStartupTests.swift
-      - Tests/NotTennaPodCoreTests/PCMReferenceDecoderTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/silence-processor-oracle.json
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/PCMInputTimelineTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/pcm-input-timeline.json
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/MP4Gapless
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/MP4EditedStartup
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/AACEmptyEdits
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/AACEdits
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/AACGapless
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/NativeAACProfileTests.swift
-      - Tests/NotTennaPodCoreTests/AACSeekOracle.swift
-      - Tests/NotTennaPodCoreTests/AACDeterministicTests.swift
-      - Tests/NotTennaPodCoreTests/PCNativeAACSeekDiagnostics.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/AACProfiles
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/ADTSTruncation
-        type: folder
-        buildPhase: resources
-      # ADTS configuration changes and surround as stereo. The FFmpeg channel-layout
-      # cases (PCMStereoDownmixLayoutTests) import the codec module directly and stay SwiftPM-only.
-      - Tests/NotTennaPodCoreTests/ADTSFormatChangeTests.swift
-      - Tests/NotTennaPodCoreTests/SurroundDownmixTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/Surround
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/NativeMP4InputTests.swift
-      - Tests/NotTennaPodCoreTests/NativeMP4SourceTimelineTests.swift
-      - Tests/NotTennaPodCoreTests/NativeAudioPlaybackSourceTests.swift
-      - Tests/NotTennaPodCoreTests/NativeAudioRetainedSeekTests.swift
-      - Tests/NotTennaPodCoreTests/NativeAudioRecoveryTests.swift
-      - Tests/NotTennaPodCoreTests/NativeAudioPacketProducerTests.swift
-      - Tests/NotTennaPodCoreTests/NativeAudioIndexedPacketTests.swift
-      - Tests/NotTennaPodCoreTests/NativeFLACSourceVariantsTests.swift
-      - Tests/NotTennaPodCoreTests/NativeFLACLoadingTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackLoadControlTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/stream-loading-oracle.json
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/NativeBuffering
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/FLACVariants
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/EncodedAudioQueueTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/NativeMP4Timeline
-        type: folder
-      - path: Tests/NotTennaPodCoreTests/Fixtures/NativeFormatReference
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/FFmpegPlaybackSourceTests.swift
-      - Tests/NotTennaPodCoreTests/FFmpegBufferedSeekReferenceTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/BufferedCodecReference
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/SampleBufferPCMOutputTests.swift
-      - Tests/NotTennaPodCoreTests/SampleBufferPlaybackSessionTests.swift
-      - Tests/NotTennaPodCoreTests/PCMParameterTransitionTests.swift
-      - Tests/NotTennaPodCoreTests/NativePCMFileEndTests.swift
-      - Tests/NotTennaPodCoreTests/PCMTestFixture.swift
-      - Tests/NotTennaPodCoreTests/PCMTestSources.swift
-      - Tests/NotTennaPodCoreTests/PlaybackTestWaits.swift
-      - Tests/NotTennaPodCoreTests/NativeMP3PCMDecoderTests.swift
-      - Tests/NotTennaPodCoreTests/NativeMP3PacketParserTests.swift
-      - Tests/NotTennaPodCoreTests/MP3SeekAdmissionTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/MP3SeekMarkers
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/MP3FormatChangeTests.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/MP3FormatChanges
-        type: folder
-        buildPhase: resources
-      - Tests/NotTennaPodCoreTests/ProxyNetworkEnvironmentTests.swift
-      - Tests/NotTennaPodCoreTests/AuthenticatedPlaybackTests.swift
-      - Tests/NotTennaPodCoreTests/PausedHLSBufferingTests.swift
-      - Tests/NotTennaPodCoreTests/PlaybackVolumeTapTests.swift
-      - Tests/NotTennaPodCoreTests/LoopbackHTTPServer.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone-vorbis.ogg
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone-opus.ogg
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone-opus.webm
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone.wav
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone.m4a
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone-tail.m4a
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone.aac
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone.flac
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/LongNativeFormats/long.aac
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/LongNativeFormats/long.m4a
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/LongNativeFormats/long-tail.m4a
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/LongNativeFormats/long.flac
-        buildPhase: resources
       - path: Tests/NotTennaPodCoreTests/Fixtures/playback-30sec.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-silence.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-vbr-low-rate.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-indexed-mllt-stereo-v3.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-indexed-mllt-stereo-v4.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-indexed-vbr-stereo.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-indexed-vbri-9.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-indexed-vbri-3.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-indexed-vbr-low-rate.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-vbr-stereo.mp3
         buildPhase: resources
       - path: Tests/NotTennaPodCoreTests/Fixtures/playback-unknown-duration.mp3
         buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/PlaybackDecoder
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/AACDeterministic
-        type: folder
+      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingFormats/tone.wav
         buildPhase: resources
       - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingHLS
         type: folder
         buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingHLSAES
-        type: folder
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/feed-information-links.json
-        buildPhase: resources
       - path: Tests/NotTennaPodCoreTests/Fixtures/feed-tag-order.json
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/statistics-format-runtime.json
         buildPhase: resources
     dependencies:
       - target: NotTennaPod
@@ -468,28 +217,13 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-  NotTennaPodProbeTests:
-    type: bundle.unit-test
-    platform: iOS
-    sources:
-      - ProbeTests
-      - Tests/NotTennaPodCoreTests/LoopbackHTTPServer.swift
-      - path: Tests/NotTennaPodCoreTests/Fixtures/playback-30sec.mp3
-        buildPhase: resources
-      - path: Tests/NotTennaPodCoreTests/Fixtures/StreamingHLS
-        type: folder
-        buildPhase: resources
-    dependencies:
-      - target: NotTennaPod
-      - package: NotTennaPodCore
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
+        # Speeds up animations for the whole bundle (ViewTestWindow.swift).
+        INFOPLIST_KEY_NSPrincipalClass: ViewTestAnimationSpeed
   NotTennaPodUITests:
     type: bundle.ui-testing
     platform: iOS
     sources:
-      # The fixture servers in AppUITests/Fixtures run on the Mac (Tools/test-fixtures.sh), so neither they, their media
+      # The fixture servers in AppUITests/Fixtures run on the Mac (Tools/test-fixtures.py), so neither they, their media
       # nor their Python cache belong in the runner's bundle.
       - path: AppUITests
         excludes: ["**/__pycache__", "Fixtures/**"]
@@ -503,16 +237,6 @@ targets:
         # Restores portrait after every test, also when a failure skips the test's own restore (OrientationGuard.swift).
         INFOPLIST_KEY_NSPrincipalClass: UITestOrientationGuard
 schemes:
-  NotTennaPodProbeTests:
-    build:
-      targets:
-        NotTennaPod: all
-        NotTennaPodProbeTests: [test]
-    test:
-      targets: [NotTennaPodProbeTests]
-      commandLineArguments:
-        "-test-library-id 7C96A453-51F6-4676-A9F5-C7C5D03A4C75": true
-        "-test-muted-playback": true
   NotTennaPod:
     build:
       targets:
@@ -520,24 +244,6 @@ schemes:
         NotTennaPodUITests: [test]
     test:
       targets: [NotTennaPodUITests]
-      # The UI tests' loopback fixture servers (Tools/test-fixtures.sh) start before and stop after
-      # every test run, for the Simulator that runs it.
-      preActions:
-        - name: Start UI-test fixture servers
-          settingsTarget: NotTennaPod
-          # Xcode ignores a pre-action's exit status, so the start leaves a receipt the UI test bundle checks before
-          # any test runs (AppUITests/FixtureRunGate.swift). The run is named by the command that runs xcodebuild:
-          # TEST_RUNNER_NTP_FIXTURE_RUN, a new value for every invocation, which this script inherits and xcodebuild
-          # passes to the test runner as NTP_FIXTURE_RUN. Any earlier receipt for this Simulator is removed first; a
-          # run without a value, or with one already used here, starts nothing; only a verified start publishes a
-          # receipt, naming this run and the process running it (this script's parent).
-          script: |
-            NTP_FIXTURE_INVOKER=$PPID "$SRCROOT/Tools/test-fixtures.sh" pre-action "$TARGET_DEVICE_IDENTIFIER"
-      postActions:
-        - name: Stop UI-test fixture servers
-          settingsTarget: NotTennaPod
-          script: |
-            "$SRCROOT/Tools/test-fixtures.sh" post-action "$TARGET_DEVICE_IDENTIFIER"
   NotTennaPodViewTests:
     build:
       targets:

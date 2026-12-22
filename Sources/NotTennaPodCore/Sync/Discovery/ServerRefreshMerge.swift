@@ -187,11 +187,8 @@ extension FeedLibraryStore {
             }
         }
         // The local identities and which of them have a row, in one read.
-        var (locals, stored) = try serverLocalItemsAndStored(of: saved)
-        if !refreshSharesReads {
-            stored = Set(try database.rows("SELECT local_id FROM ntp_local_items WHERE feed_id = ?", [.integer(saved.id)]).compactMap { $0[0].integer })
-        }
-        let original = locals
+        let (original, stored) = try serverLocalItemsAndStored(of: saved)
+        var locals = original
         func wire(_ key: ServerEpisodeKey) throws -> String? {
             guard let registered, !key.isNone else { return nil }
             return try ServerEpisodeIdentity.id(key, namespace: context.namespace, podcast: registered.podcast)
@@ -385,7 +382,7 @@ extension FeedLibraryStore {
             feedID: saved.id, batchID: batchID, fetchTime: try milliseconds(options.refreshAttempt), newestBeforeBatch: newestBefore,
             feedFields: catalog.feedFields, feedHash: catalog.feedHash, feedCanonical: catalog.feedCanonical, items: resolved.compactMap { localOf[$0.index].flatMap { batchItems[$0] } },
             releases: releases, firstPopulation: false,
-            observedHashes: registered != nil && refreshSharesReads ? observedHashes : nil)
+            observedHashes: registered != nil ? observedHashes : nil)
         var result = FeedRefreshResult(feed: feed, queueEpisodeIDs: queue, removedEpisodes: [], duplicates: [], completedEpisodeSync: [])
         result.serverItems = Dictionary(localOf.map { ($0.value, $0.key) }, uniquingKeysWith: { first, _ in first })
         // Only identities that are new or whose evidence changed are written.

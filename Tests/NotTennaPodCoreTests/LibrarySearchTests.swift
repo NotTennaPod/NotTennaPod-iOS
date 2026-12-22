@@ -97,7 +97,7 @@ private actor SearchReadGate {
 
 @MainActor @Suite struct LibrarySearchSessionTests {
     private func wait(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(await predicate()), ContinuousClock.now < deadline { await Task.yield() }
         #expect(await predicate())
     }

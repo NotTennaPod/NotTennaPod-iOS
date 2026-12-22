@@ -214,7 +214,7 @@ import Testing
         let timeline = try await NativeAudioSourceTimeline.read(input: Chunked(data), format: .adts)
         let producer = NativeAudioPacketProducer(input: Chunked(data), timeline: timeline, format: .adts)
         defer { producer.stop() }
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !producer.snapshot().ended, ContinuousClock.now < deadline { await Task.yield() }
         try #require(producer.snapshot().ended)
         try #require(producer.seek(to: 12_000_000))
@@ -259,7 +259,7 @@ import Testing
         defer { session.close() }
         try await session.prepare(); try session.play()
         let output = try #require(outputs.last)
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
             if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()

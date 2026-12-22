@@ -22,7 +22,7 @@ import Testing
 ///   (`DefaultLoadErrorHandlingPolicy`) and its fourth failure ends preparation with that error
 ///   (`Loader.maybeThrowError`: `errorCount > 3`, thrown by `maybeThrowPrepareError` while the period prepares); one
 ///   that fails once plays.
-@MainActor @Suite(.serialized) struct StreamedBufferedStartupTests {
+@MainActor @Suite(.serialized, .shortStreamingWaits) struct StreamedBufferedStartupTests {
     enum Server: String, CaseIterable, Sendable { case ranges, noRanges }
     /// What one request may read beyond what the demuxer asked for (see above).
     static let readAheadAllowance = 65_536 + 32_768 + 16_384
@@ -177,7 +177,7 @@ import Testing
             pace: 16_384, paceIntervalMilliseconds: interval)
     }
 
-    @Test(.timeLimit(.minutes(2)), arguments: ["long-opus.webm", "long-opus.ogg", "long-vorbis.ogg"], Server.allCases)
+    @Test(.timeLimit(.minutes(2)), arguments: [("long-opus.webm", Server.ranges), ("long-vorbis.ogg", Server.noRanges)])
     func startupReadsNoMoreThanMedia3(name: String, server mode: Server) async throws {
         let bytes = try Self.media(name), type = name.hasSuffix(".webm") ? "audio/webm" : "audio/ogg"
         let server = try await LoopbackHTTPServer.start { Self.respond(bytes, $0, mode, type: type) }
@@ -246,15 +246,17 @@ import Testing
         return (server, { failed.withLock { $0 } })
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: HostFailure.allCases)
-    func aHostThatKeepsFailingDuringCueDiscoveryEndsInTheLoadError(failure: HostFailure) async throws {
+    @Test(.timeLimit(.minutes(1))) func aHostThatKeepsFailingDuringCueDiscoveryEndsInTheLoadError() async {
+        await sideBySide(HostFailure.allCases) { try await aHostThatKeepsFailingDuringCueDiscoveryEndsInTheLoadError(failure: $0) }
+    }
+    private func aHostThatKeepsFailingDuringCueDiscoveryEndsInTheLoadError(failure: HostFailure) async throws {
         let bytes = try Self.media("long-opus.webm")
         let (server, failed) = try await Self.failingHost(bytes, failure, once: false)
         defer { server.stop() }
         let root = URL.temporaryDirectory.appendingPathComponent("buffered-cue-failure-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let factories = PCMPlaybackFactory(cacheDirectory: root, makeTransport: { SampleBufferPCMOutputTests.Transport() })
-        let factory = try await PlaybackTestWaits.with(idleSeconds: 2) { try await factories.selected(server.url) }
+        let factory = try await factories.selected(server.url)
         let began = ContinuousClock.now
         if failure == .stoppedServer { server.stop() }
         let outcome = Mutex<Result<Void, any Error>?>(nil)
@@ -267,15 +269,15 @@ import Testing
             } catch { outcome.withLock { $0 = .failure(error) } }
         }
         defer { preparing.cancel() }
-        // Media3 reports the fourth failure after retry delays of 0, 1 and 2 s.
-        let ended = await playbackEventually(seconds: 12) { outcome.withLock { $0 } != nil }
+        // Media3 reports the fourth failure after retry delays of 0, 1 and 2 s, here a tenth of them.
+        let ended = await playbackEventually { outcome.withLock { $0 } != nil }
         let elapsed = began.duration(to: .now)
         try #require(ended, "\(failure): still preparing after \(elapsed); failed requests \(failed())")
         guard case .failure(let error) = try #require(outcome.withLock { $0 }) else {
             Issue.record("\(failure): prepared from a failing host"); return
         }
         #expect(!(error is CancellationError), "\(failure): \(error)")
-        #expect(elapsed >= .seconds(3), "\(failure): failed after \(elapsed), before Media3's retries")
+        #expect(elapsed >= .milliseconds(300), "\(failure): failed after \(elapsed), before Media3's retries")
         #expect(PlaybackFailureExplanation(details: error.localizedDescription) == .generic)
         if failure != .stoppedServer {
             // The Cues' request fails four times: the first three are retried, the fourth is reported.
@@ -298,12 +300,12 @@ import Testing
         let factories = PCMPlaybackFactory(cacheDirectory: root, makeTransport: {
             let transport = SampleBufferPCMOutputTests.Transport(); transports.append(transport); return transport
         })
-        let factory = try await PlaybackTestWaits.with(idleSeconds: 2) { try await factories.selected(server.url) }
+        let factory = try await factories.selected(server.url)
         let session = try await factory.make(positionMilliseconds: 0, parameters: .init(speed: 1, skipSilence: false))
         defer { session.close() }
         try await session.prepare()
         try session.play()
-        #expect(await playbackEventually(seconds: 10) { session.writtenFrames > 0 || session.failure != nil })
+        #expect(await playbackEventually { session.writtenFrames > 0 || session.failure != nil })
         #expect(session.failure == nil && session.writtenFrames > 0 && session.sourceSeekable == true)
         #expect(session.sourceDurationMilliseconds.map { $0 > 600_000 } == true)
         // The request that failed is the Cues' own, and its retry continues from where it stopped.

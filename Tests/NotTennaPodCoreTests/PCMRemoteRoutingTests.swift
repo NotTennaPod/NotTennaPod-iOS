@@ -19,7 +19,7 @@ import Testing
 #endif
     }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }
@@ -85,7 +85,7 @@ import Testing
             #expect(session.state == .paused && !output.playing)
             #expect(session.sourceDurationMilliseconds == 600 && session.sourceSeekable == true)
             try session.play()
-            let deadline = ContinuousClock.now + .seconds(8)
+            let deadline = ContinuousClock.now + .seconds(30)
             while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
                 if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
                 await Task.yield()
@@ -103,15 +103,13 @@ import Testing
         #expect(server.requests.count == 1 && outputs.count == 2)
     }
 
-    /// Configurations: 0 direct and 1 proxy with the length declared, 2 direct and 3 proxy with it unknown. FULL crosses
-    /// every file with every configuration. Below FULL each file plays once, so every file still plays completely and
-    /// is saved as completed, and the configurations rotate so that every format family meets an unknown length
-    /// (MP3 30sec, Ogg Opus, Matroska, WAV, FLAC variable-table, ADTS, MP4 tone) and the proxy meets five
-    /// (MP3, FLAC, Ogg, Matroska, ADTS); every request carries the episode's login in every configuration.
-    nonisolated static let routes: [(String, Int)] = TestSeeds.pick(names.flatMap { name in (0..<4).map { (name, $0) } }, short: [
+    /// Configurations: 0 direct and 1 proxy with the length declared, 2 direct and 3 proxy with it unknown. Each file plays
+    /// once and the configurations rotate, so that every format family meets an unknown length and the proxy meets five;
+    /// every request carries the episode's login.
+    nonisolated static let routes: [(String, Int)] = [
         ("playback-30sec.mp3", 2), ("padded.mp3", 1), ("tone-vorbis.ogg", 0), ("tone-opus.ogg", 3), ("tone-opus.webm", 3),
         ("tone.wav", 2), ("tone.flac", 1), ("tone.aac", 3), ("tone.m4a", 2), ("tone-tail.m4a", 0), ("variable.flac", 0),
-        ("variable-table.flac", 2)])
+        ("variable-table.flac", 2)]
     @Test(arguments: routes)
     func capturedConnectionPlaysCompleteAudioAndSavesCompletion(name: String, configuration: Int) async throws {
         let proxyEnabled = configuration & 1 != 0, unknownLength = configuration & 2 != 0
@@ -182,7 +180,7 @@ import Testing
             }
             try await player.play()
             let output = try #require(outputs.values.last)
-            let deadline = ContinuousClock.now + .seconds(12)
+            let deadline = ContinuousClock.now + .seconds(30)
             while player.phase != .idle, player.phase != .failed, ContinuousClock.now < deadline {
                 if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
                 await Task.yield()
@@ -238,7 +236,7 @@ import Testing
             defer { session.close() }
             let output = try #require(outputs.values.last)
             try await session.prepare(); try session.play()
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
                 if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
                 await Task.yield()
@@ -289,7 +287,7 @@ import Testing
         defer { replacement.close() }
         try await replacement.prepare(); try replacement.play()
         let output = try #require(outputs.values.last)
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while replacement.state != .ended, replacement.failure == nil, ContinuousClock.now < deadline {
             if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()

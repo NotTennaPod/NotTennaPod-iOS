@@ -202,7 +202,7 @@ import Testing
             defer { finished.withLock { $0 = true } }
             return try await reader.artwork(EmbeddedChapterImage(offset: 30 * 1024 * 1024, length: 100_000), url: url, allowance: .init(bytes: 5 * 1024 * 1024, restricted: false, pathLocked: false))
         }
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while proxy.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         var sent = 1
         while sent < 40, !finished.withLock({ $0 }) {

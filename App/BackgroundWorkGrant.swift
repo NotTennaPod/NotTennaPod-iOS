@@ -4,10 +4,6 @@ import NotTennaPodCore
 /// UIKit's background task as the app's one `BackgroundWorkGrant` uses it (the grant's rules are in the core type).
 @MainActor final class UIKitBackgroundTime: BackgroundTimeProviding {
     private var tasks: [Int: UIBackgroundTaskIdentifier] = [:]
-#if DEBUG
-    /// The hub bridge's name for the grant held (`HubBridge`).
-    private var hubLeases: [Int: String] = [:]
-#endif
     private var next = 0
 
     var isInBackground: Bool { UIApplication.shared.applicationState == .background }
@@ -18,20 +14,11 @@ import NotTennaPodCore
         guard identifier != .invalid else { return nil }
         next += 1
         tasks[next] = identifier
-#if DEBUG
-        hubLeases[next] = HubBridge.shared?.leaseTaken(kind: "background-work-grant", expire: expiration)
-#endif
         return next
     }
 
     func end(_ grant: Int, expired: Bool) {
         guard let identifier = tasks.removeValue(forKey: grant) else { return }
-#if DEBUG
-        if let hubLease = hubLeases.removeValue(forKey: grant) {
-            if expired { HubBridge.shared?.leaseEnded(hubLease, state: "expired") }
-            HubBridge.shared?.leaseEnded(hubLease, state: "released")
-        }
-#endif
         UIApplication.shared.endBackgroundTask(identifier)
     }
 }

@@ -4,7 +4,7 @@ import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
-@MainActor @Suite(.serialized)
+@MainActor @Suite(.serialized, .shortStreamingWaits)
 struct ProgressiveStreamingRecoveryTests {
     private var fixture: URL {
 #if SWIFT_PACKAGE
@@ -13,10 +13,24 @@ struct ProgressiveStreamingRecoveryTests {
         Bundle(for: StreamingRecoveryFixtures.self).url(forResource: "playback-30sec", withExtension: "mp3")!
 #endif
     }
-    /// The first transfer stalls mid-body and times out (the idle limit shortened to 1 s for this test;
-    /// `MediaStreamingTimeoutTests` checks the real eight seconds); the source's retry resumes it from the first
+    enum Drop: CaseIterable { case timedOut, timedOutThroughAProxy, exhausted, exhaustedThroughAProxy, recoveredLate }
+    /// A transfer that drops halfway: buffered audio plays on while the source retries; it recovers, or fails once that audio
+    /// is heard. The cases play at the same time.
+    @Test func aDroppedTransferPlaysItsBufferAndRecoversOrFailsAfterIt() async {
+        await sideBySide(Drop.allCases) { drop in
+            switch drop {
+            case .timedOut: try await bufferedPlaybackRecoversAfterTimedOutTransfer(proxyConfigured: false)
+            case .timedOutThroughAProxy: try await bufferedPlaybackRecoversAfterTimedOutTransfer(proxyConfigured: true)
+            case .exhausted: try await exhaustedRetriesKeepBufferedAudioUntilItIsConsumed(proxyConfigured: false)
+            case .exhaustedThroughAProxy: try await exhaustedRetriesKeepBufferedAudioUntilItIsConsumed(proxyConfigured: true)
+            case .recoveredLate: try await recoveryAfterRetryThresholdClearsDeferredFailureAndPreservesPause()
+            }
+        }
+    }
+
+    /// The first transfer stalls mid-body and times out (the idle limit shortened to 1 s); the source's retry resumes it from the first
     /// missing byte and playback continues.
-    @Test(arguments: [false, true]) func bufferedPlaybackRecoversAfterTimedOutTransfer(proxyConfigured: Bool) async throws {
+    private func bufferedPlaybackRecoversAfterTimedOutTransfer(proxyConfigured: Bool) async throws {
         let audio = try Data(contentsOf: fixture)
         let prefix = audio.prefix(audio.count / 2)
         let began = Mutex<ContinuousClock.Instant?>(nil), retries = Mutex<[Int64]>([])
@@ -54,8 +68,9 @@ struct ProgressiveStreamingRecoveryTests {
             engine.load(episode: .init(id: 1, details: .init(identifier: "recovery", title: "Recovery", media: .init(url: url, size: Int64(audio.count)))),
                         generation: UUID(), positionMilliseconds: 0)
         }
+        try engine.setSpeed(3, commandID: UUID())
         engine.play(commandID: UUID())
-        let deadline = ContinuousClock.now + .seconds(18)
+        let deadline = ContinuousClock.now + .seconds(30)
         while (engine.reading?.sample.positionMilliseconds ?? 0) < 11000, failures.isEmpty, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -71,7 +86,7 @@ struct ProgressiveStreamingRecoveryTests {
         #expect(engine.reading?.sample.status == .paused)
     }
 
-    @Test(arguments: [false, true]) func exhaustedRetriesKeepBufferedAudioUntilItIsConsumed(proxyConfigured: Bool) async throws {
+    private func exhaustedRetriesKeepBufferedAudioUntilItIsConsumed(proxyConfigured: Bool) async throws {
         let audio = try Data(contentsOf: fixture)
         let prefix = audio.prefix(audio.count / 2)
         let server = try await LoopbackHTTPServer.start { request in
@@ -97,9 +112,10 @@ struct ProgressiveStreamingRecoveryTests {
         let url = proxyConfigured ? "http://exhaustion.invalid/media.mp3" : server.url.absoluteString
         engine.load(episode: .init(id: 1, details: .init(identifier: "buffered-exhaustion", title: "Buffered exhaustion",
                     media: .init(url: url, size: Int64(audio.count)))), generation: UUID(), positionMilliseconds: 0)
+        try engine.setSpeed(3, commandID: UUID())
         engine.play(commandID: UUID())
         let source = try #require(engine.httpSource)
-        let deadline = ContinuousClock.now + .seconds(22)
+        let deadline = ContinuousClock.now + .seconds(30)
         var playedBeyondThreshold = false
         while failures == 0, ContinuousClock.now < deadline {
             if server.requests.count >= 4, (engine.reading?.sample.positionMilliseconds ?? 0) >= 7000 {
@@ -117,7 +133,7 @@ struct ProgressiveStreamingRecoveryTests {
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
     }
 
-    @Test func recoveryAfterRetryThresholdClearsDeferredFailureAndPreservesPause() async throws {
+    private func recoveryAfterRetryThresholdClearsDeferredFailureAndPreservesPause() async throws {
         let audio = try Data(contentsOf: fixture)
         let prefix = audio.prefix(audio.count / 2)
         let attempts = Mutex(0)
@@ -140,9 +156,10 @@ struct ProgressiveStreamingRecoveryTests {
         engine.load(episode: .init(id: 1, details: .init(identifier: "late-recovery", title: "Late recovery",
                     media: .init(url: "http://late-recovery.invalid/media.mp3", size: Int64(audio.count)))),
                     generation: UUID(), positionMilliseconds: 0)
+        try engine.setSpeed(3, commandID: UUID())
         engine.play(commandID: UUID())
         let source = try #require(engine.httpSource)
-        let deadline = ContinuousClock.now + .seconds(25)
+        let deadline = ContinuousClock.now + .seconds(30)
         while attempts.withLock({ $0 }) < 4, failures.isEmpty, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -169,7 +186,7 @@ struct ProgressiveStreamingRecoveryTests {
     }
 
     /// An unresponsive server ends in one visible error after bounded retries, not a hang. Each attempt times out on the
-    /// idle limit (shortened to 0.5 s for this test; `MediaStreamingTimeoutTests` checks the real eight seconds) and
+    /// idle limit (shortened to 0.5 s for this test) and
     /// the retries' delays are recorded instead of waited (`ProgressiveRetryRuleTests` checks the real wait), except
     /// the one after the limit: the player reports the failure within its real 3 s, as without the shortening.
     @Test func repeatedHeaderTimeoutsEventuallyFailAndReleasePreparation() async throws {

@@ -16,7 +16,7 @@ import Testing
         return result
     }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate() {
             guard ContinuousClock.now < deadline else { throw Failure.deadline }
             try await Task.sleep(for: .milliseconds(5))
@@ -42,7 +42,11 @@ import Testing
         } catch { server.stop(); throw error }
     }
     private func drainPrefix(_ source: HeldSource, lease: FFmpegPacketProducer.ReadLease) async throws -> [FFmpegEncodedPacket.Snapshot] {
-        try await wait { source.input.snapshot().waitingReaders > 0 && source.producer.snapshot().unread > 0 }
+        // The reader waits for more only once every byte sent so far has been read.
+        try await wait {
+            let input = source.input.snapshot()
+            return input.received == source.prefixCount && input.waitingReaders > 0 && source.producer.snapshot().unread > 0
+        }
         let count = source.producer.snapshot().unread
         var result: [FFmpegEncodedPacket.Snapshot] = []
         for _ in 0..<count { result.append(try #require(try await lease.next()).snapshot()) }

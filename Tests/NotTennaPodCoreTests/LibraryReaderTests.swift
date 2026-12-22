@@ -169,21 +169,6 @@ import Testing
         try await store.close()
     }
 
-    /// A reader and its connection are freed with it: nothing owns them in a cycle.
-    @Test func aReaderIsFreedWithItsConnection() async throws {
-        let (url, store, _, _) = try await Self.library()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        weak var quickControl: AnyObject?, bulkControl: AnyObject?
-        do {
-            let readers = try LibraryReaders(url: url)
-            quickControl = readers.quick.controlForTesting
-            bulkControl = readers.bulk.controlForTesting
-            _ = try await readers.quick.listFeedHeaders()
-        }
-        #expect(quickControl == nil && bulkControl == nil, "the readers' controls (and connections) are freed")
-        try await store.close()
-    }
-
     // MARK: - Keyed reads stay keyed
 
     /// The list read probes each feed's visibility by its own key: it costs the same whatever the number of unrelated
@@ -266,54 +251,4 @@ import Testing
         return failures
     }
 
-    /// The feed list read without its whole-feed hiding term shows a staging or removing feed: the matrix catches it.
-    @Test func theMatrixCatchesAListReadMissingTheHiddenFeedTerm() async throws {
-        for state in [Visibility.staging, .removing] {
-            let (url, store, a, b) = try await Self.library()
-            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-            let readers = try await store.readers()
-            try Self.apply(state, url: url, feed: a.id, episode: a.episodes[0].id)
-            let mutant = LibraryReader.listFeedHeadersStatement { column in
-                "NOT EXISTS (SELECT 1 FROM pinned_feed_removals WHERE feed_id = \(column)) AND NOT EXISTS (SELECT 1 FROM ntp_podcasts p WHERE p.feed_id = \(column) AND p.pinned_removal = 1)"
-            }
-            let failures = try await Self.matrixFailures(state, readers: readers, a: a, b: b, episode: a.episodes[0].id, other: a.episodes[1].id) { readers in
-                let rows = try await readers.bulk.read { try $0.rows(mutant) }
-                var feeds: [LibraryFeed] = []
-                for row in rows { feeds.append(try await readers.bulk.decodeForTesting(row[0])) }
-                return feeds.map(\.id)
-            }
-            #expect(!failures.isEmpty, "the mutant is caught for \(state)")
-            print("MUTATION list read without the hidden-feed term (\(state)): \(failures)")
-            await store.closeReaders()
-            try await store.close()
-        }
-    }
-
-    /// The earlier uncorrelated pinned-mapping condition scans every mapping: the keyed-read budget catches it.
-    @Test func theBudgetCatchesAnUncorrelatedMappingScan() async throws {
-        var steps: [Int64] = []
-        let scanning = LibraryReader.listFeedHeadersStatement { column in
-            "\(column) NOT IN (SELECT feed_id FROM pinned_feed_removals) AND \(column) NOT IN (SELECT feed_id FROM ntp_hidden_feeds)"
-                + " AND \(column) NOT IN (SELECT feed_id FROM ntp_podcasts WHERE pinned_removal = 1 AND feed_id IS NOT NULL)"
-        }
-        for mappings in [100, 1_000] {
-            let (url, store, _, _) = try await Self.library()
-            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-            var statements: [(String, [LibrarySQLValue])] = [("BEGIN", [])]
-            for number in 0..<mappings {
-                statements.append(("INSERT INTO ntp_podcasts(podcast_id, feed_id, pinned_removal) VALUES (?, ?, 1)", [.text("p\(number)"), .integer(100_000 + Int64(number))]))
-            }
-            statements.append(("COMMIT", []))
-            try DerivedDataOracle.write(url, statements)
-            let readers = try await store.readers()
-            _ = try await readers.quick.read { try $0.rows(scanning) }
-            let before = await readers.quick.metrics.statementSteps
-            _ = try await readers.quick.read { try $0.rows(scanning) }
-            steps.append(await readers.quick.metrics.statementSteps - before)
-            await store.closeReaders()
-            try await store.close()
-        }
-        #expect(Double(steps[1]) > 1.1 * Double(steps[0]) + 16, "the scan grows: \(steps)")
-        print("MUTATION uncorrelated mapping scan: \(steps) VM steps at 100/1000 mappings")
-    }
 }

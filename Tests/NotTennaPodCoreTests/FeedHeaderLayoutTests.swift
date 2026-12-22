@@ -83,33 +83,4 @@ struct FeedHeaderLayoutTests {
         }
     }
 
-    @Test func freshHeaderVisibilityPreservesSubscriptionAndStatusVariants() {
-        // Fresh-view expectations from FeedItemlistFragment.refreshHeaderView.
-        // This does not model its 24-hour preview refresh side effect or stale views.
-        let expectedButtons: [FeedSubscriptionState: [Bool]] = [
-            .subscribed: [true, true, true, false, false],
-            .notSubscribed: [false, false, false, true, false],
-            .archived: [true, false, false, false, true]
-        ]
-        for state in FeedSubscriptionState.allCases {
-            for mask in 0..<16 {
-                let failed = mask & 1 != 0, keep = mask & 2 != 0, filter = mask & 4 != 0, interacted = mask & 8 != 0
-                let value = FeedHeaderPresentation(state: state, failed: failed, keepUpdated: keep,
-                                                   hasFilter: filter, hasInteracted: interacted)
-                #expect([value.info, value.filter, value.settings, value.subscribe, value.restore] == expectedButtons[state])
-                #expect(value.failure == failed)
-                switch state {
-                case .subscribed:
-                    #expect(value.updatesDisabled == !keep && value.filtered == filter)
-                    #expect(!value.description && !value.subscriptionNotice)
-                case .archived:
-                    #expect(value.updatesDisabled && value.filtered == filter)
-                    #expect(!value.description && !value.subscriptionNotice)
-                case .notSubscribed:
-                    #expect(!value.updatesDisabled && !value.filtered && value.description)
-                    #expect(value.subscriptionNotice == interacted)
-                }
-            }
-        }
-    }
 }

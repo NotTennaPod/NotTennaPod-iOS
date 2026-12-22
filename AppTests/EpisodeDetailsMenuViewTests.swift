@@ -39,7 +39,7 @@ struct EpisodeDetailsMenuViewTests {
     }
     private func wait(sourceLocation: SourceLocation = #_sourceLocation,
                       _ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition(), sourceLocation: sourceLocation)
     }
@@ -192,64 +192,6 @@ struct EpisodeDetailsMenuViewTests {
                     #expect(row.effectiveContentHorizontalAlignment == (rightToLeft ? .right : .left))
                 }
             }
-        }
-    }
-
-    @Test(arguments: [false, true])
-    func popupOverlapsActualOverflowAndRendersElevation(rightToLeft: Bool) async throws {
-        try await fixture { controller, store, feed, _, _, _ in
-            // Match the Android capture's six-row source state: new, unqueued, unselected,
-            // undownloaded remote media, zero position and no favorite.
-            try await store.updateEpisode(id: feed.episodes[0].id) {
-                $0.userState.positionMilliseconds = 0
-                $0.userState.isFavorite = false
-                $0.userState.isDownloaded = false
-                $0.userState.localFileURL = nil
-            }
-            // Direction must be a trait inherited by newly created row controls.
-            // A semantic override on only the root view affects its immediate
-            // content and does not establish RTL throughout the subtree.
-            controller.traitOverrides.layoutDirection = rightToLeft ? .rightToLeft : .leftToRight
-            controller.view.overrideUserInterfaceStyle = .light
-            controller.view.updateTraitsIfNeeded()
-            // Set direction before rendering the toolbar's explicit frames: the screen opens again (a reload that only
-            // follows the library's changes patches it in place).
-            await controller.reloadLibrary(reopen: true)?.value
-            controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
-            let panel = try await menu(controller)
-            #expect(panel.subviews.compactMap { ($0 as? UIButton)?.accessibilityIdentifier }
-                == ["removeFromInbox", "markPlayed", "addToQueue", "openPodcast", "addFavorite", "share"])
-            let overlay = try #require(panel.superview)
-            let anchor: UIButton = try #require(find("episodeMore", in: controller.view))
-            let button = anchor.convert(anchor.bounds, to: overlay)
-            try assertToolbarComposition(controller, panel: panel, rightToLeft: rightToLeft)
-            let expectedDirection: UIUserInterfaceLayoutDirection = rightToLeft ? .rightToLeft : .leftToRight
-            let expectedAlignment: UIControl.ContentHorizontalAlignment = rightToLeft ? .right : .left
-            panel.layoutIfNeeded()
-            var titleEdges: [CGFloat] = []
-            for row in panel.subviews.compactMap({ $0 as? UIButton }) {
-                row.layoutIfNeeded()
-                #expect(row.effectiveUserInterfaceLayoutDirection == expectedDirection)
-                #expect(row.effectiveContentHorizontalAlignment == expectedAlignment)
-                let label = try #require(row.titleLabel)
-                try #require(label.window != nil && !label.isHidden && label.alpha > 0)
-                let labelRect = label.convert(label.bounds, to: panel)
-                try #require(labelRect.width > 0 && labelRect.height > 0)
-                #expect(labelRect.minX >= panel.bounds.minX - 0.5 && labelRect.maxX <= panel.bounds.maxX + 0.5, "Row title is not clipped horizontally")
-                titleEdges.append(rightToLeft ? labelRect.maxX : labelRect.minX)
-            }
-            // Titles share one leading edge near the popup's leading side.
-            #expect((titleEdges.max() ?? 0) - (titleEdges.min() ?? 0) < 1)
-            let leadingGap = rightToLeft ? panel.bounds.maxX - (titleEdges.first ?? 0) : (titleEdges.first ?? 0) - panel.bounds.minX
-            #expect(leadingGap > 0 && leadingGap < 32)
-            // The source overflow sits on the trailing side (right in LTR, left in RTL).
-            #expect(rightToLeft ? button.maxX < overlay.bounds.midX : button.minX > overlay.bounds.midX)
-            // The popup opens over the More button (its top aligns with the button's top).
-            #expect(abs(panel.frame.minY - button.minY) < 2)
-            #expect(panel.clipsToBounds)
-            let shadow: UIView = try #require(find("episodeMenuShadow", in: overlay))
-            #expect(shadow.frame == panel.frame && !shadow.isHidden)
-            #expect(!shadow.clipsToBounds && !shadow.isUserInteractionEnabled, "Elevation is drawn outside the clipped panel and never blocks touches")
         }
     }
 

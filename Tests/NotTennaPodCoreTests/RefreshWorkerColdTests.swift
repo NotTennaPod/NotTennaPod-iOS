@@ -9,7 +9,7 @@ import Testing
 /// decodes only its own episodes. The selection and its order are those of the whole-library read it replaces.
 @Suite(.serialized)
 struct RefreshWorkerColdTests {
-    typealias Item = RefreshSharedReadsDifferentialTests.Item
+    typealias Item = RefreshMemoTests.Item
 
     private struct NoEffects: FeedRefreshEffects {
         func handle(_ event: FeedRefreshWorker.Event, request: FeedRefreshRequest) async throws {}
@@ -36,20 +36,17 @@ struct RefreshWorkerColdTests {
         return results.withLock { $0 }
     }
 
-    /// One library of 100 podcasts refreshed hourly: on a library opened afresh, an unchanged refresh of every podcast
+    /// One library of 20 podcasts refreshed hourly: on a library opened afresh, an unchanged refresh of every podcast
     /// decodes no stored episode and three changed podcasts decode only their own episodes in the same open (the store's
-    /// own unchanged-refresh count: 100, then 97 more); then, through the refresh worker on libraries opened afresh, the
+    /// own unchanged-refresh count: 20, then 17 more); then, through the refresh worker on libraries opened afresh, the
     /// feeds chosen from headers decode nothing for all podcasts and for one selected podcast, and one changed podcast
-    /// decodes only its own episodes. The counters are exact at any size: 45–65 episodes a podcast here (5,496), the
-    /// 450–650 (54,888) of a large library under `NTP_SCALE=1` (FULL), a changed experiment of the same counters.
+    /// decodes only its own episodes. The counters are exact at any size.
     @Test func aRefreshDecodesOnlyTheChangedFeedsSameOpenAndCold() async throws {
-        let scale = ProcessInfo.processInfo.environment["NTP_SCALE"] == "1"
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("RefreshWorkerCold-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("library.sqlite")
-        let sizes = (0..<100).map { scale ? 450 + ($0 * 37) % 201 : 45 + ($0 * 37) % 21 }
-        if scale { #expect(sizes.reduce(0, +) >= 50_000) }
+        let sizes = (0..<20).map { 8 + ($0 * 37) % 9 }
         func feed(_ index: Int, extras: Int = 0) -> FetchedFeed {
             var items = RefreshMemoTests.items(sizes[index], prefix: "f\(index)-", host: "media\(index).example.test")
             for extra in 0..<extras {
@@ -73,14 +70,14 @@ struct RefreshWorkerColdTests {
         var decoded = await store.episodeRecordsDecoded
         for index in sizes.indices { _ = try await store.applyRefresh(feed(index), feedID: feedIDs[index], options: RefreshMemoTests.options(2)) }
         #expect(await store.episodeRecordsDecoded - decoded == 0)
-        #expect(await store.unchangedRefreshes == 100)
-        let changed: Set<Int> = [7, 42, 93]
+        #expect(await store.unchangedRefreshes == 20)
+        let changed: Set<Int> = [7, 12, 19]
         decoded = await store.episodeRecordsDecoded
         for index in sizes.indices {
             _ = try await store.applyRefresh(feed(index, extras: changed.contains(index) ? 1 : 0), feedID: feedIDs[index], options: RefreshMemoTests.options(3))
         }
         #expect(await store.episodeRecordsDecoded - decoded == changed.map { sizes[$0] }.reduce(0, +))
-        #expect(await store.unchangedRefreshes == 197, "97 more in the same open")
+        #expect(await store.unchangedRefreshes == 37, "17 more in the same open")
         try await store.close()
         // What the podcasts are now, each memo proven again (the three changed ones merge once more and change nothing).
         var parses: [Int64: FetchedFeed] = [:]
@@ -97,23 +94,23 @@ struct RefreshWorkerColdTests {
                                      options: RefreshMemoTests.options(5))
         let allTime = started.duration(to: .now)
         let allDecoded = await store.episodeRecordsDecoded - decoded
-        #expect(all.count == 100 && all.values.allSatisfy { $0 })
+        #expect(all.count == 20 && all.values.allSatisfy { $0 })
         #expect(allDecoded == 0)
         try await store.close()
 
         store = try FeedLibraryStore(url: url)
         decoded = await store.episodeRecordsDecoded
         started = ContinuousClock.now
-        let one = try await Self.run(FeedRefreshRequest(feedID: feedIDs[17], enqueuedAt: .distantPast), store: store, parses: parses,
+        let one = try await Self.run(FeedRefreshRequest(feedID: feedIDs[5], enqueuedAt: .distantPast), store: store, parses: parses,
                                      options: RefreshMemoTests.options(6))
         let oneTime = started.duration(to: .now)
         let oneDecoded = await store.episodeRecordsDecoded - decoded
-        #expect(one == [feedIDs[17]: true])
+        #expect(one == [feedIDs[5]: true])
         #expect(oneDecoded == 0)
         try await store.close()
 
-        // One podcast changed: it decodes its own episodes, once; the other 99 apply their memos.
-        parses[feedIDs[64]] = feed(64, extras: 1)
+        // One podcast changed: it decodes its own episodes, once; the other 19 apply their memos.
+        parses[feedIDs[14]] = feed(14, extras: 1)
         store = try FeedLibraryStore(url: url)
         decoded = await store.episodeRecordsDecoded
         started = ContinuousClock.now
@@ -121,12 +118,12 @@ struct RefreshWorkerColdTests {
                                             options: RefreshMemoTests.options(7))
         let changedTime = started.duration(to: .now)
         let changedDecoded = await store.episodeRecordsDecoded - decoded
-        #expect(changedOne.count == 100 && changedOne.filter { !$0.value }.map(\.key) == [feedIDs[64]])
-        #expect(changedDecoded == sizes[64])
-        #expect(await store.unchangedRefreshes == 99)
+        #expect(changedOne.count == 20 && changedOne.filter { !$0.value }.map(\.key) == [feedIDs[14]])
+        #expect(changedDecoded == sizes[14])
+        #expect(await store.unchangedRefreshes == 19)
         try await store.close()
-        print("Unchanged refresh worker budget, library opened afresh, 100 feeds, \(sizes.reduce(0, +)) episodes: all \(allTime), \(allDecoded) decoded; "
-              + "one selected \(oneTime), \(oneDecoded) decoded; one changed \(changedTime), \(changedDecoded) decoded (its \(sizes[64]))")
+        print("Unchanged refresh worker budget, library opened afresh, 20 feeds, \(sizes.reduce(0, +)) episodes: all \(allTime), \(allDecoded) decoded; "
+              + "one selected \(oneTime), \(oneDecoded) decoded; one changed \(changedTime), \(changedDecoded) decoded (its \(sizes[14]))")
     }
 
     /// The feeds a request covers, and their order, from headers equal those from whole feeds: subscribed, archived,

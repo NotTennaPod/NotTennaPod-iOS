@@ -22,14 +22,11 @@ import NotTennaPodCore
     private var displaySpeed: Float = 1
     private var respectsSpeed = false
     private var autoHide: Task<Void, Never>?
-    /// Android VideoPlayerControlsView AUTO_HIDE_DELAY_MS (2.5 s). DEBUG UI journeys may lengthen it with
-    /// `-test-video-controls-autohide-ms`: XCUITest's own latency per tap on a loaded Simulator can exceed 2.5 s, so
-    /// its taps landed after the controls hid (Duo). PlaybackVideoSurfaceTests checks the 2.5 s delay.
-    static let autoHideDelay: Duration = {
+    /// Android VideoPlayerControlsView AUTO_HIDE_DELAY_MS. A UI journey keeps the controls up
+    /// (`-test-keep-video-controls`): a tap can take longer than this to arrive.
+    var autoHideDelay: Duration = {
 #if DEBUG
-        let arguments = ProcessInfo.processInfo.arguments
-        if let index = arguments.firstIndex(of: "-test-video-controls-autohide-ms"), index + 1 < arguments.count,
-           let milliseconds = Int(arguments[index + 1]), milliseconds > 0 { return .milliseconds(milliseconds) }
+        if ProcessInfo.processInfo.arguments.contains("-test-keep-video-controls") { return .seconds(60) }
 #endif
         return .milliseconds(2500)
     }()
@@ -140,8 +137,8 @@ import NotTennaPodCore
     func resetAutoHide() {
         cancelAutoHide()
         guard controlsVisible, !UIAccessibility.isVoiceOverRunning, problem.isHidden else { return }
-        autoHide = Task { [weak self] in
-            do { try await Task.sleep(for: Self.autoHideDelay) } catch { return }
+        autoHide = Task { [weak self, autoHideDelay] in
+            do { try await Task.sleep(for: autoHideDelay) } catch { return }
             self?.setControlsVisible(false)
         }
     }

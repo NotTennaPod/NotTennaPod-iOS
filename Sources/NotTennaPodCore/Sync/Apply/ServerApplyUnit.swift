@@ -399,9 +399,6 @@ extension FeedLibraryStore {
         var result = try database.reusingStatements { try syncTransactions(ServerTransactionKind.directUnit) { try write(.remote, durable: true) {
             var result = ServerUnitResult(seq: input.commit.seq)
             guard try checkUnitOrder(input, &result) else { return result }
-#if NTP_TEST_SEAMS
-            try performanceFaultsForTesting()
-#endif
             try applyUnitInTransaction(input, context: context, history: history, maxWork: maxWork, result: &result)
             return result
         } } }
@@ -450,28 +447,10 @@ extension FeedLibraryStore {
         throw ServerApplyError.outOfOrder(live: live?.seq, commit: input.commit.seq)
     }
 
-#if NTP_TEST_SEAMS
-    /// Test-only performance mutations inside a unit (each must fail its budget): a whole-library read on a second
-    /// connection, and every podcast decoded in memory.
-    private func performanceFaultsForTesting() throws {
-        if adoptionFaults.contains(.unitScansOnSecondConnection), let url = database.fileURL {
-            let reader = try LibrarySQLite(readingOnly: url)
-            defer { try? reader.close() }
-            _ = try reader.rows("SELECT SUM(length(record)) FROM episodes")
-        }
-        if adoptionFaults.contains(.unitLoadsFeeds) { _ = try loadFeeds() }
-    }
-#endif
-
     func unitProjector(context: ServerLibraryContext, now: Int64) throws -> ServerProjector {
         let projector = ServerProjector(db: database, namespace: context.namespace, accountID: context.accountID, now: now) { [database] kind in
             try database.allocateID(kind)
         }
-#if NTP_TEST_SEAMS
-        projector.journalAwareListening = !adoptionFaults.contains(.recordsOnlyListening)
-        projector.listeningFromDisplayedRow = adoptionFaults.contains(.displayedRowListening)
-        projector.countsStatisticsUnits = adoptionFaults.contains(.countStatisticsUnits)
-#endif
         return projector
     }
 

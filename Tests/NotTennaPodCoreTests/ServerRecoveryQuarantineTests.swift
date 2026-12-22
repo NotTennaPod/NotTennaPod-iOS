@@ -42,7 +42,7 @@ import Testing
     /// A fact the server refuses for good (its receipt no longer verifies) in the middle of this device's chain: it and
     /// every later fact naming it are quarantined at once; new changes continue on a fresh author the server admits, and
     /// the library shows exactly what the server has.
-    @Test(arguments: [nil, "recovery.quarantined"]) func aRefusedFactMidChainIsQuarantinedAndLaterChangesFlow(crash point: String?) async throws {
+    @Test func aRefusedFactMidChainIsQuarantinedAndLaterChangesFlow() async throws {
         try await ExchangeWorld.run { world in
             let (a, ids) = try await Copies.subscribed(world)
             let b = try await world.device("B")
@@ -58,13 +58,8 @@ import Testing
             try Self.tamperReceipt(b, refused)
             await a.close()
             try await world.restore(backup)
-            if let point { await b.engine.setCrashPoint(PushPull.crashOnce(at: point)) }
-            let report = await b.engine.exchange()
-            if point != nil {
-                #expect(report.error == "InjectedCrash()", "\(report.error ?? "no crash")")
-                try await b.relaunch()
-                await b.exchange()
-            }
+            try await b.exchange(dyingAt: ["recovery.quarantined"])
+            await b.exchange()
             let recovery = try #require(try await Recovery.recovery(b))
             #expect(recovery.finished && recovery.complete == false && !recovery.waiting, "\(recovery)")
             let noted = await b.engine.exchange()
@@ -74,7 +69,7 @@ import Testing
             #expect(try await b.log().contains { $0.kind == "recovery" && $0.detail.contains("can never be restored") })
             // A later change flows on the fresh author: the server admits a first fact without a fork.
             try await b.store.setFavorite(episodeID: onB[2], favorite: true)
-            try await world.converge([b], point ?? "refused")
+            try await world.converge([b], "refused")
             let view = try await b.view()
             let wires = try await onB.prefix(3).map { $0 }.asyncMap { try #require(try await b.store.wireEpisodeForTesting($0)) }
             #expect(view.episodes[wires[2]]?.favorite == true, "the later change reached the server")
@@ -86,7 +81,7 @@ import Testing
 
     /// A fact missing a dependency waits (scenario 20 PROTOCOL §16 style): the device that holds the dependency recovers
     /// later, the waiting fact is uploaded again at the next exchange and joins, and the recovery completes.
-    @Test(arguments: [nil, "recovery.retried"]) func aMissingDependencyAnotherDeviceRestoresLaterJoins(crash point: String?) async throws {
+    @Test func aMissingDependencyAnotherDeviceRestoresLaterJoins() async throws {
         try await ExchangeWorld.run { world in
             let (a, ids) = try await Copies.subscribed(world)
             let b = try await world.device("B")
@@ -107,16 +102,12 @@ import Testing
             #expect(try await b.log().contains { $0.detail.contains("wait for another device") })
             // A, which holds the dependency, recovers: it is restored.
             _ = try await Recovery.recover(a)
-            if let point {
-                await b.engine.setCrashPoint(PushPull.crashOnce(at: point))
-                #expect(await b.engine.exchange().error == "InjectedCrash()")
-                try await b.relaunch()
-            }
+            try await b.exchange(dyingAt: ["recovery.retried"])
             await b.engine.exchange()
             await b.engine.exchange()
             let recovery = try #require(try await Recovery.recovery(b))
             #expect(recovery.finished && recovery.complete == true, "\(recovery)")
-            try await world.converge([a, b], point ?? "joined later")
+            try await world.converge([a, b], "joined later")
             #expect(try await b.view().episodes[try #require(try await b.store.wireEpisodeForTesting(onB[0]))]?.favorite == false,
                     "B's later change, which waited, is applied")
         }
@@ -133,7 +124,7 @@ import Testing
     /// restored from an earlier backup; B has lost X, which only A still holds. After the restore, before signing in
     /// again, B favorites e3 (W, chained behind Y). B's recovery cannot join Y: it waits, W is parked, both still shown,
     /// and so is X, which B had received (a restored server never rolls the phone back).
-    static func waitingChain(_ world: ExchangeWorld, crash point: String? = nil) async throws -> (a: DevicePhone, b: DevicePhone, onB: [Int64], author: String) {
+    static func waitingChain(_ world: ExchangeWorld, dyingAt points: [String] = []) async throws -> (a: DevicePhone, b: DevicePhone, onB: [Int64], author: String) {
         let (a, ids) = try await Copies.subscribed(world)
         let b = try await world.device("B")
         let onB = try await ids.asyncMap { try await Recovery.same($0, from: a, on: b) }
@@ -149,13 +140,8 @@ import Testing
         let author = try #require(try b.rows("SELECT main_author FROM ntp_library").first?.first ?? nil)
         try await world.restore(backup)
         try await b.store.setFavorite(episodeID: onB[3], favorite: true)
-        if let point { await b.engine.setCrashPoint(PushPull.crashOnce(at: point)) }
-        let report = await b.engine.exchange()
-        if point != nil {
-            #expect(report.error == "InjectedCrash()", "\(report.error ?? "no crash")")
-            try await b.relaunch()
-            await b.engine.exchange()
-        }
+        try await b.exchange(dyingAt: points)
+        await b.engine.exchange()
         let recovery = try #require(try await Recovery.recovery(b))
         #expect(recovery.caughtUp && recovery.waiting && !recovery.finished && recovery.finishSent, "\(recovery)")
         return (a, b, onB, author)
@@ -169,9 +155,9 @@ import Testing
 
     /// Never resolved (PROTOCOL §1.3, §6: unsent changes never expire): the waiting changes keep being shown and are tried
     /// again at every exchange, across relaunches, while the device's new changes flow on a fresh author.
-    @Test(arguments: [nil, "recovery.parked"]) func aDependencyNobodyRestoresKeepsWaitingWhileNewChangesFlow(crash point: String?) async throws {
+    @Test func aDependencyNobodyRestoresKeepsWaitingWhileNewChangesFlow() async throws {
         try await ExchangeWorld.run { world in
-            let (a, b, onB, author) = try await Self.waitingChain(world, crash: point)
+            let (a, b, onB, author) = try await Self.waitingChain(world, dyingAt: ["recovery.parked"])
             await a.close()
             #expect(try b.rows("SELECT count(*) FROM ntp_retained WHERE CAST(lineage AS TEXT) LIKE '%\"parked\"%'") == [["1"]], "W is parked")
             #expect(try await b.store.serverUnsentChanges() == 1, "the parked change counts as not yet synchronized")
@@ -198,21 +184,17 @@ import Testing
 
     /// Resolved much later: A, which holds what Y needs, recovers; B's next exchange uploads Y again, it joins, W goes back
     /// to the end of the outbox and is sent, and B ends exactly as the server.
-    @Test(arguments: [nil, "recovery.unparked"]) func aDependencyRestoredMuchLaterReleasesTheParkedChanges(crash point: String?) async throws {
+    @Test func aDependencyRestoredMuchLaterReleasesTheParkedChanges() async throws {
         try await ExchangeWorld.run { world in
             let (a, b, onB, _) = try await Self.waitingChain(world)
             _ = try await Recovery.recover(a)
-            if let point {
-                await b.engine.setCrashPoint(PushPull.crashOnce(at: point))
-                #expect(await b.engine.exchange().error == "InjectedCrash()")
-                try await b.relaunch()
-            }
+            try await b.exchange(dyingAt: ["recovery.unparked"])
             await b.engine.exchange()
             await b.engine.exchange()
             let recovery = try #require(try await Recovery.recovery(b))
             #expect(recovery.finished && recovery.complete == true, "\(recovery)")
             #expect(try b.rows("SELECT count(*) FROM ntp_retained") == [["0"]], "nothing parked or retained is left")
-            try await world.converge([a, b], point ?? "released")
+            try await world.converge([a, b], "released")
             let shown = try await Self.shows(b, onB)
             #expect(shown.queued == [shown.wires[0], shown.wires[1]] && shown.favorites == [shown.wires[3]], "\(shown)")
         }

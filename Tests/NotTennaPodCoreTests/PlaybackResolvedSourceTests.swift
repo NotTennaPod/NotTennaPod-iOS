@@ -18,7 +18,7 @@ import Testing
         .init(id: id, details: .init(identifier: "\(id)", title: "Resolved audio", media: .init(url: url.absoluteString, size: 0)))
     }
     private func wait(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(await predicate()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(await predicate())
     }

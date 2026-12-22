@@ -8,7 +8,7 @@ import Testing
 /// opens its first link (a deliberate iOS deviation).
 @MainActor @Suite(.serialized) struct EntryPointsViewTests {
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition())
     }

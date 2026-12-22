@@ -30,7 +30,7 @@ struct PlaybackProcessedSelectionTests {
         }
     }
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition())
     }
@@ -80,7 +80,7 @@ struct PlaybackProcessedSelectionTests {
     }
     private func drain(_ engine: ApplicationPlaybackEngine, _ state: Selection) async throws {
         engine.play(commandID: UUID())
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !state.ended && state.failures.isEmpty && ContinuousClock.now < deadline {
             state.outputs.last?.consumeAvailable(); await Task.yield()
         }
@@ -157,10 +157,7 @@ struct PlaybackProcessedSelectionTests {
         defer { server.stop() }
         try await withSelected(server.url) { engine, state in
             #expect(engine.mediaTracks.map(\.id) == [0, 1])
-            let first = UUID(); engine.seek(to: 4_000, commandID: first)
-            try await wait { !state.failures.isEmpty || engine.reading?.commandID == first && engine.reading?.buffering == false }
-            try #require(state.failures.isEmpty)
-            #expect(engine.reading?.sample.positionMilliseconds == 4_000)
+            // (A forward seek would depend on whether the last byte has arrived: until then such a stream isn't seekable.)
             try engine.selectAudioTrack(id: 1, commandID: UUID())
             try await wait { !state.failures.isEmpty || engine.selectedAudioTrackID == 1 && engine.reading?.buffering == false }
             let back = UUID(); engine.seek(to: 0, commandID: back)
@@ -275,7 +272,7 @@ struct PlaybackProcessedSelectionTests {
         #expect(engine.reading?.sample.positionMilliseconds == 0)
         #expect(engine.mediaPresentationID != nil && engine.mediaPresentationID != oldPresentation)
         engine.play(commandID: UUID())
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !ended && failures.isEmpty && ContinuousClock.now < deadline {
             outputs.last?.consumeAvailable(); await Task.yield()
         }

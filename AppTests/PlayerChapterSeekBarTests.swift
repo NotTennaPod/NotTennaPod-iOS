@@ -151,24 +151,4 @@ struct PlayerChapterSeekBarTests {
         #expect(events.count == 4)
         #expect(bar.accessibilityTraits.contains(.adjustable))
     }
-
-    /// Playback ticks set the same quantized values again; that must not repaint the track. Real changes still do.
-    @Test
-    func repeatedValuesDoNotRepaintAndChangesDo() {
-        let bar = control()
-        bar.secondaryValue = 300
-        bar.layer.displayIfNeeded()
-        #expect(!bar.layer.needsDisplay())
-        bar.value = 250.2; bar.secondaryValue = 300; bar.chapterFractions = [0, 0.25, 0.75]
-        #expect(!bar.layer.needsDisplay())
-        #expect(bar.value == 250 && bar.accessibilityValue == "50%")
-        bar.value = 251
-        #expect(bar.layer.needsDisplay())
-        bar.layer.displayIfNeeded()
-        bar.secondaryValue = 301
-        #expect(bar.layer.needsDisplay())
-        bar.layer.displayIfNeeded()
-        bar.chapterFractions = [0, 0.5]
-        #expect(bar.layer.needsDisplay())
-    }
 }

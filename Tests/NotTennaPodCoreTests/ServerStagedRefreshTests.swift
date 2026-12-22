@@ -3,7 +3,7 @@ import Testing
 @testable import NotTennaPodCore
 
 /// A refresh of a podcast while a sync unit stages new episodes into it (PROTOCOL §6.8, §9), against the pinned server.
-/// Another device's commit adds a catalog of 300 episodes to a podcast this phone shows: its unit stages them as hidden
+/// Another device's commit adds a catalog of 120 episodes to a podcast this phone shows: its unit stages them as hidden
 /// rows in bounded transactions, and this phone refreshes the podcast, whose feed carries every staged episode, between two
 /// of those transactions, while the unit is kept for the pause, or after a staging was abandoned. Whatever the
 /// interleaving, a person never sees two rows of one episode, and once the unit is published each episode has exactly one
@@ -14,18 +14,14 @@ import Testing
     typealias Concurrency = ServerExchangeConcurrencyTests
 
     static let path = "/staged.xml"
-    static let shown = 5, total = 305
+    static let shown = 5, total = 125
     /// The episode the publisher renames before this phone's refresh (a later staging batch than the first).
-    static let renamed = 150
+    static let renamed = 115
 
     enum Variant: String, CaseIterable, CustomTestStringConvertible {
-        /// The shadow is built, nothing staged yet: every episode of the refresh is staged later.
-        case beforeFirstBatch
-        /// The first 100 episodes are staged (hidden, not mapped yet), the other 200 later.
+        /// The first 100 episodes are staged (hidden, not mapped yet), the other 20 later.
         case afterFirstEpisodes
-        /// Every episode and its mapping is staged, the records not yet.
-        case afterMappings
-        /// Everything is staged and the unit is kept for the pause (a podcast setting changed just before its switch);
+        /// Everything is staged (the episodes' mappings too) and the unit is kept for the pause (a podcast setting changed just before its switch);
         /// the person refreshes while it waits, in the foreground.
         case kept
         /// The refresh runs during staging, the app ends at the next step of the unit (a crash: its staging or its
@@ -38,7 +34,7 @@ import Testing
         var testDescription: String { rawValue }
     }
 
-    /// A shows the podcast with its first five episodes; the publisher adds 300; C refreshes and pushes them: the server's
+    /// A shows the podcast with its first five episodes; the publisher adds 120; C refreshes and pushes them: the server's
     /// commit of C's discoveries waits for A.
     static func world(_ world: ExchangeWorld) async throws -> (a: ExchangePhone, c: ExchangePhone, feed: Int64, podcast: String) {
         Discovery.serve(world, path, "Staged", Discovery.items("st", 1...shown))
@@ -48,6 +44,8 @@ import Testing
         let c = try await world.attach("C")
         let cFeed = try await Concurrency.feed(of: podcast, on: c)
         await a.exchange()
+        // The commit is a large one for this phone: staged ahead of its switch.
+        await a.engine.setBudgets(direct: 100, publish: 200)
         Discovery.serve(world, path, "Staged", Discovery.items("st", 1...total))
         try await Discovery.refresh(c, cFeed)
         await c.exchange()
@@ -138,9 +136,8 @@ import Testing
             (try database.scalar("SELECT count(*) FROM ntp_hidden_episodes"), try database.scalar("SELECT count(*) FROM ntp_staging WHERE kind = 'episodes'"))
         }
         switch variant {
-        case .beforeFirstBatch: return call == 1 && hidden == 0
         case .afterFirstEpisodes, .crash: return hidden > 0 && mappings == 0
-        case .afterMappings, .relaunch: return mappings > 0
+        case .relaunch: return mappings > 0
         case .kept: return false
         }
     }
@@ -174,7 +171,7 @@ import Testing
                 try await Self.expectShownOnce(store, feed, "\(variant) before the publication")
             }
             switch variant {
-            case .beforeFirstBatch, .afterFirstEpisodes, .afterMappings:
+            case .afterFirstEpisodes:
                 let report = await a.engine.exchange()
                 seen.note(report)
             case .kept:

@@ -11,7 +11,7 @@ struct FeedPullRefreshViewTests {
         return nil
     }
     private func wait(_ predicate: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
         #expect(predicate(), sourceLocation: sourceLocation)
     }

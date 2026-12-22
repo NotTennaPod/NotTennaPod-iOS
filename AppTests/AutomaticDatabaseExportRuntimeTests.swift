@@ -78,7 +78,7 @@ struct AutomaticDatabaseExportRuntimeTests {
     }
 
     private func wait(_ stage: String, _ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(predicate(), Comment(rawValue: stage))
     }
@@ -257,10 +257,10 @@ struct AutomaticDatabaseExportRuntimeTests {
     }
 
     @Test func startingInTheBackgroundWithoutTimeParksAtOnce() async throws {
-        let now = Date(), time = Time()
+        let now = Date(), time = Time(), gate = Gate(); gate.open.withLock { $0 = false }
         time.isInBackground = true; time.refuses = true
         let grant = BackgroundWorkGrant(time: time, pollInterval: .seconds(30))
-        let (runtime, store, scheduler, folder, reports) = try make(now: { now }, grant: grant)
+        let (runtime, store, scheduler, folder, reports) = try make(now: { now }, gate: gate, grant: grant)
         runtime.onOutcome = { reports.outcomes.append($0) }
         try store.update { $0.bookmark = Data([1]) }
         // A background launch (a finished download) runs the due-backup check.

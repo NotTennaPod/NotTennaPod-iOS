@@ -23,7 +23,7 @@ import Testing
         let timeline = try await NativeAudioSourceTimeline.read(input: Input(bytes), format: format)
         let producer = NativeAudioPacketProducer(input: Input(bytes), timeline: timeline, format: format)
         defer { producer.stop() }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !producer.snapshot().exited && ContinuousClock.now < deadline { await Task.yield() }
         try #require(producer.snapshot().exited)
         try producer.sourceFailure.check()

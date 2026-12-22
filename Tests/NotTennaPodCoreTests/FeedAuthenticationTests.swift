@@ -192,7 +192,7 @@ import Testing
                 })
             do {
                 _ = try await downloads.request(episodeID: feed.episodes[0].id)
-                let deadline = ContinuousClock.now + .seconds(5)
+                let deadline = ContinuousClock.now + .seconds(30)
                 while try await reopened.episode(id: feed.episodes[0].id)?.userState.isDownloaded != true, ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(5))
                 }

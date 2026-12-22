@@ -92,7 +92,7 @@ final class PlaybackGatedInput: MediaByteLeaseSource, @unchecked Sendable {
 
 /// Polls a condition until it holds or a bound passes; false at the bound, so the caller asserts it. Runs in the
 /// caller's isolation, so a main-actor test's condition reads its state directly.
-func playbackEventually(seconds: Double = 5, isolation: isolated (any Actor)? = #isolation,
+func playbackEventually(seconds: Double = 30, isolation: isolated (any Actor)? = #isolation,
                         _ condition: () async -> Bool) async -> Bool {
     let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(seconds * 1000)))
     while !(await condition()) {

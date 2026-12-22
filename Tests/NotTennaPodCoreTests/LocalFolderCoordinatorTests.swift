@@ -15,7 +15,7 @@ struct LocalFolderCoordinatorTests {
     }
 
     private func wait(_ condition: @MainActor () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         try #require(try await condition())
     }

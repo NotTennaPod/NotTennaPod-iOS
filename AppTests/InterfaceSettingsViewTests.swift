@@ -19,7 +19,7 @@ struct InterfaceSettingsViewTests {
         ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { all($0, T.self) }
     }
     private func wait(_ condition: @MainActor () async throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition(), sourceLocation: sourceLocation)
     }
@@ -104,7 +104,10 @@ struct InterfaceSettingsViewTests {
         controller.interfacePreferences = fixture.interface
         try await withViewTestWindow { host, window in
             InterfaceTheme.apply(fixture.interface.value, to: window)
-            if rtl { window.traitOverrides.layoutDirection = .rightToLeft; controller.view.semanticContentAttribute = .forceRightToLeft }
+            if rtl {
+                window.traitOverrides.layoutDirection = .rightToLeft; controller.view.semanticContentAttribute = .forceRightToLeft
+                window.updateTraitsIfNeeded()
+            }
             host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
             defer { controller.dismiss(animated: false); controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
             controller.view.frame = host.view.bounds

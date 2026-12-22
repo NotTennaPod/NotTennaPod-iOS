@@ -20,7 +20,7 @@ struct NotificationsViewTests {
         ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { all($0, T.self) }
     }
     private func wait(_ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition())
     }

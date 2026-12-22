@@ -15,7 +15,7 @@ struct SynchronizationCoordinatorTests {
         catch { try? await store.close(); throw error }
     }
     private func until(_ body: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !body(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(try await body())
     }

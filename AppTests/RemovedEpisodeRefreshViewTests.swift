@@ -18,7 +18,7 @@ struct RemovedEpisodeRefreshViewTests {
         controller.view.layoutIfNeeded()
     }
     private func wait(_ condition: @MainActor () async throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let end = ContinuousClock.now + .seconds(20)
+        let end = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition(), sourceLocation: sourceLocation)
     }

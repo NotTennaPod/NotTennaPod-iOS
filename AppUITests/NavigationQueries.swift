@@ -20,11 +20,9 @@ extension XCUIElement {
         return frame.minY >= content.frame.minY - 0.5 && frame.maxY <= content.frame.maxY + 0.5
     }
 
-    /// Taps once the element's frame has stopped moving. Measured on iOS 27.1: after
-    /// `typeText` into a system alert's text field, the accessibility tree reports the alert at its
-    /// keyboard-hidden position for about 0.9 s while it is drawn above the keyboard, so an immediate tap
-    /// lands on the dimmed backdrop and the alert action never runs. An element that does not settle within
-    /// `timeout` fails the test with its frames instead of being tapped unsettled.
+    /// Taps once the element's frame has stopped moving (a menu, sheet or page still sliding in takes the tap where
+    /// the element was). An element that does not settle within `timeout` fails the test with its frames instead of
+    /// being tapped unsettled. After typing, `typeTextSettled` has already waited for the keyboard.
     func tapWhenSettled(timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line) {
         let outcome = Settling.wait(timeout: timeout) { self.exists ? self.frame : .zero }
         guard outcome.settled else {
@@ -43,24 +41,20 @@ extension XCUIElement {
     func waitUntilGone(timeout: TimeInterval) -> Bool { Settling.poll(timeout: timeout) { !self.exists } }
 }
 
-/// The settle rule of the journeys (`AGENTS.md`): a frame that has not changed for 1.2 s (longer than the 0.9 s stale
-/// window measured on iOS 27.1), sampled every 0.1 s. Split from XCTest so its stable, delayed and never-stable
-/// outcomes can be checked with a fake sampler and clock (`SettlingTests`).
+/// The settle rule of the journeys (`AGENTS.md`): a frame that has not changed for `stable` seconds, sampled every 0.1 s.
 enum Settling {
     struct Outcome { var settled: Bool; var evidence: String }
 
-    static func wait(timeout: TimeInterval, stable: TimeInterval = 1.2, interval: TimeInterval = 0.1, allowEmpty: Bool = false,
-                     now: () -> Date = Date.init, pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
-                     sample: () -> CGRect) -> Outcome {
-        let deadline = now().addingTimeInterval(timeout)
-        var previous = sample(), stableSince = now(), seen = [previous]
-        while now() < deadline {
-            pause(interval)
+    static func wait(timeout: TimeInterval, stable: TimeInterval = 0.25, allowEmpty: Bool = false, sample: () -> CGRect) -> Outcome {
+        let deadline = Date().addingTimeInterval(timeout)
+        var previous = sample(), stableSince = Date(), seen = [previous]
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
             let current = sample()
             if current != previous || (current.isEmpty && !allowEmpty) {
                 if current != previous { seen.append(current) }
-                previous = current; stableSince = now()
-            } else if now().timeIntervalSince(stableSince) >= stable {
+                previous = current; stableSince = Date()
+            } else if Date().timeIntervalSince(stableSince) >= stable {
                 return Outcome(settled: true, evidence: "")
             }
         }
@@ -68,13 +62,12 @@ enum Settling {
         return Outcome(settled: false, evidence: "Frames seen (last six): \(frames); last: \(NSCoder.string(for: previous)).")
     }
 
-    static func poll(timeout: TimeInterval, interval: TimeInterval = 0.1, now: () -> Date = Date.init,
-                     pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }, condition: () -> Bool) -> Bool {
-        let deadline = now().addingTimeInterval(timeout)
+    static func poll(timeout: TimeInterval, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
         while true {
             if condition() { return true }
-            if now() >= deadline { return false }
-            pause(interval)
+            if Date() >= deadline { return false }
+            Thread.sleep(forTimeInterval: 0.1)
         }
     }
 }
@@ -88,36 +81,131 @@ extension XCUIElement {
     func typeTextSettled(_ text: String, file: StaticString = #filePath, line: UInt = #line) {
         typeText(text)
         let keyboard = XCUIApplication().keyboards.firstMatch
-        let outcome = Settling.wait(timeout: 5, allowEmpty: true) { keyboard.exists ? keyboard.frame : .zero }
+        let outcome = Settling.wait(timeout: 5, stable: 1.2, allowEmpty: true) { keyboard.exists ? keyboard.frame : .zero }
         if !outcome.settled {
             XCTFail("The keyboard did not settle within 5 s after typing. \(outcome.evidence)", file: file, line: line)
         }
     }
 }
 
+/// The steps every journey repeats.
+extension XCUIApplication {
+    /// Starts the app on an isolated test library, muted. A relaunch may open a page of Settings: iOS reopens the place
+    /// it saved when the app last left the foreground.
+    func launch(library: String, _ extra: [String] = []) {
+        launchArguments = ["-test-library-id", library, "-test-muted-playback"] + extra
+        launch()
+        XCTAssertTrue(Settling.poll(timeout: 30) { buttons["navigationMore"].exists || buttons["toolbarBack"].exists }, debugDescription)
+    }
+
+    /// Taps the button `id` once it is there, on screen and still, scrolling the page or dialog it is in when needed.
+    func tap(_ id: String, timeout: TimeInterval = 20, file: StaticString = #filePath, line: UInt = #line) {
+        let button = buttons[id]
+        XCTAssertTrue(button.waitUntilExists(timeout: timeout), id + "\n" + debugDescription, file: file, line: line)
+        if !button.waitUntil("hittable == true", timeout: 1) {
+            if buttons["Not Now"].exists { dismissSavePasswordPrompt(timeout: 0) }
+            for _ in 0..<8 where !button.isHittable {
+                let body = scrollViews["sourceMessageBody"]
+                (body.exists ? body : scrollViews["libraryContent"]).swipeUp()
+            }
+        }
+        button.tapWhenSettled(file: file, line: line)
+    }
+
+    /// Opens a main page from the bottom bar, or from More when it isn't there.
+    func open(_ page: String, file: StaticString = #filePath, line: UInt = #line) {
+        let more = buttons["navigationMore"], back = buttons["toolbarBack"]
+        // Another library, or a restored one, builds the screens again.
+        _ = Settling.poll(timeout: 10) { [more, back].contains { $0.exists && !$0.frame.isEmpty } }
+        while back.exists && !more.exists { back.tapWhenSettled() }
+        let direct = navigation(page)
+        if direct.exists && !direct.frame.isEmpty && direct.isHittable { direct.tapWhenSettled(file: file, line: line); return }
+        tap("navigationMore", file: file, line: line)
+        let item = otherElements["morePopup"].buttons[page]
+        XCTAssertTrue(item.waitUntilExists(timeout: 10), page + "\n" + debugDescription, file: file, line: line)
+        item.tapWhenSettled(file: file, line: line)
+    }
+
+    /// Opens Settings, then each row by its identifier.
+    func openSettings(_ rows: String...) {
+        open("Settings")
+        for row in rows { tap(row) }
+    }
+
+    /// The episode row with this title, and its action button.
+    func episode(_ title: String) -> XCUIElement {
+        buttons.matching(NSPredicate(format: "identifier MATCHES 'episode-[0-9]+' AND label BEGINSWITH %@", title)).firstMatch
+    }
+    func action(_ title: String, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let row = episode(title)
+        XCTAssertTrue(row.waitUntilExists(timeout: 30), title + "\n" + debugDescription, file: file, line: line)
+        return buttons["episode-action-" + row.identifier.dropFirst("episode-".count)]
+    }
+
+    /// Clears a text field, or a password field, and types into it.
+    func fill(_ id: String, _ text: String, secure: Bool = false, file: StaticString = #filePath, line: UInt = #line) {
+        let field = secure ? secureTextFields[id] : textFields[id]
+        XCTAssertTrue(field.waitUntilExists(timeout: 20), id + "\n" + debugDescription, file: file, line: line)
+        for _ in 0..<4 where !field.isHittable { scrollViews["sourceMessageBody"].swipeUp() }
+        field.tapWhenSettled(file: file, line: line)
+        if !secure, let current = field.value as? String, !current.isEmpty, current != field.placeholderValue {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+        }
+        field.typeTextSettled(text, file: file, line: line)
+    }
+
+    /// The position the expanded player shows, in seconds.
+    var playerSeconds: Int {
+        let position = staticTexts["playerPosition"]
+        return position.exists ? position.label.split(separator: ":").reduce(0) { $0 * 60 + (Int($1) ?? 0) } : -1
+    }
+    func waitPlayerPosition(_ what: String, timeout: TimeInterval = 40, file: StaticString = #filePath, line: UInt = #line,
+                            _ condition: (Int) -> Bool) {
+        XCTAssertTrue(Settling.poll(timeout: timeout) { condition(playerSeconds) }, "\(what): \(playerSeconds) s", file: file, line: line)
+    }
+
+    /// Closes the system share sheet.
+    func closeShareSheet(file: StaticString = #filePath, line: UInt = #line) {
+        let sheet = otherElements["ActivityListView"]
+        let close = buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Cancel"])).firstMatch
+        if close.exists && close.isHittable { close.tap() }
+        else { coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.12)).tap() }
+        XCTAssertTrue(sheet.waitUntilGone(timeout: 10), "the share sheet closes", file: file, line: line)
+    }
+}
+
 extension XCUIElement {
-    /// The middle one of this element's `type` descendants whose label starts with `prefix` and whose frame lies inside
-    /// `area`, found again live by its label and proven hittable (the nearest to the middle that is). The candidates
-    /// are read from one snapshot: asking each WebKit paragraph for its label, frame and hittability one query at a time
-    /// took about 25 s per read of show notes.
-    func middleVisible(_ type: XCUIElement.ElementType, prefix: String, inside area: CGRect,
-                       file: StaticString = #filePath, line: UInt = #line) -> XCUIElement? {
-        guard let snapshot = try? self.snapshot() else { XCTFail("no snapshot of \(self)", file: file, line: line); return nil }
-        var labels: [String] = []
-        func walk(_ node: XCUIElementSnapshot) {
-            if node.elementType == type, node.label.hasPrefix(prefix), area.contains(node.frame) { labels.append(node.label) }
-            node.children.forEach(walk)
-        }
-        walk(snapshot)
-        let middle = labels.count / 2
-        let order = labels.indices.sorted { abs($0 - middle) < abs($1 - middle) }
-        let query = type == .link ? links : staticTexts
-        for index in order {
-            let live = query[labels[index]]
-            if live.exists && live.isHittable && area.contains(live.frame) { return live }
-        }
-        XCTFail("no hittable \(prefix)… inside \(NSCoder.string(for: area)) among \(labels)", file: file, line: line)
-        return nil
+    /// Polls until `format` holds for this element.
+    func waitUntil(_ format: String, _ arguments: CVarArg..., timeout: TimeInterval) -> Bool {
+        let predicate = NSPredicate(format: format, argumentArray: arguments)
+        return Settling.poll(timeout: timeout) { self.exists && predicate.evaluate(with: self) }
+    }
+    func expect(label: String, timeout: TimeInterval = 20, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(waitUntil("label == %@", label, timeout: timeout),
+                      "\(self) reads \(exists ? self.label : "nothing"), expected \(label)", file: file, line: line)
+    }
+    func expect(value text: String, timeout: TimeInterval = 40, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(waitUntil("value CONTAINS %@", text, timeout: timeout),
+                      "\(self) has \(exists ? String(describing: value) : "nothing"), expected \(text)", file: file, line: line)
+    }
+}
+
+/// The app's saved library, read by the runner itself (the app's data container is a sibling on the Simulator).
+enum SavedLibrary {
+    static func file(_ library: String) -> URL? {
+        let applications = URL(fileURLWithPath: NSHomeDirectory()).deletingLastPathComponent()
+        return ((try? FileManager.default.contentsOfDirectory(at: applications, includingPropertiesForKeys: nil)) ?? [])
+            .map { $0.appendingPathComponent("Library/Application Support/UITests-\(library)/library.sqlite") }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+    static func integers(_ library: String, _ sql: String) -> [Int] {
+        var db: OpaquePointer?, statement: OpaquePointer?
+        defer { sqlite3_finalize(statement); sqlite3_close(db) }
+        guard let path = file(library)?.path, sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+        var result: [Int] = []
+        while sqlite3_step(statement) == SQLITE_ROW { result.append(Int(sqlite3_column_int64(statement, 0))) }
+        return result
     }
 }
 
@@ -181,8 +269,8 @@ extension XCUIApplication {
     }
 }
 
-/// The Simulator's "On My iPhone/iPad" storage (`group.com.apple.FileProvider.LocalStorage`). The scheme's test
-/// pre-action seeds it from `TestSupport/Media/files-provider` (`Tools/test-fixtures.sh` seed_files). On the
+/// The Simulator's "On My iPhone/iPad" storage (`group.com.apple.FileProvider.LocalStorage`). The runner
+/// seeds it from `TestSupport/Media/files-provider` (`Tools/test-fixtures.py`). On the
 /// Simulator the runner reaches the device's shared containers directly, as other journeys read the app's library.
 enum LocalFilesStorage {
     /// Its "File Provider Storage" folder, the root the picker shows as "On My iPhone/iPad".
@@ -244,8 +332,6 @@ enum LocalFilesStorage {
     /// What Android's Database import reads from a saved backup: its schema version, integrity and subscriptions.
     struct BackupSummary: Equatable {
         let userVersion: [String], integrity: [String], feeds: [String]
-        /// The statistics fixture library (database export journeys) as an Android 3.12.1 database.
-        static let statisticsFixture = Self(userVersion: ["3110000"], integrity: ["ok"], feeds: ["Alpha statistics", "Bravo statistics"])
     }
     /// Reads a private copy, so SQLite never touches the storage.
     static func backupSummary(_ item: URL) throws -> BackupSummary {
@@ -278,7 +364,7 @@ extension XCTestCase {
     /// export from the storage, run that one journey with `TEST_RUNNER_KEEP_LOCAL_EXPORTS=1 xcodebuild test …`: the
     /// exports then stay after the test, and the next run's seed step removes them.
     func keepLocalFilesSeeded(removing exports: [LocalFilesStorage.Export], emptyFolder: String? = nil) {
-        XCTAssertNotNil(LocalFilesStorage.root, "The Simulator's local Files storage (seeded by the test pre-action)")
+        XCTAssertNotNil(LocalFilesStorage.root, "The Simulator's local Files storage (seeded by the runner)")
         LocalFilesStorage.restoreSeeded(removing: exports, emptyFolder: emptyFolder)
         guard ProcessInfo.processInfo.environment["KEEP_LOCAL_EXPORTS"] != "1" else { return }
         addTeardownBlock {
@@ -301,22 +387,5 @@ extension XCUIApplication {
     func dismissSavePasswordPrompt(timeout: TimeInterval = 8) { // The sheet can take about 5 s to appear.
         let notNow = buttons["Not Now"]
         if notNow.waitForExistence(timeout: timeout) { notNow.tap(); _ = notNow.waitForNonExistence(timeout: 3) }
-    }
-}
-
-extension XCUIDevice {
-    /// The Duo Simulator (model iPhone19,4, device type iPhone-Duo) does not resize the app window when
-    /// XCUITest changes the orientation. Only there do rotation checks fall back to the
-    /// current size; everywhere else a missing rotation stays a failure.
-    static var rotationResizesWindow: Bool { !isDuoSimulator }
-    static var isDuoSimulator: Bool { ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] == "iPhone19,4" }
-}
-
-extension XCUIDevice {
-    /// Sends the app under test to the background as a person would. The Duo Simulator ignores the Home button,
-    /// so there the test switches to Settings instead, which backgrounds the app in the same way.
-    @MainActor func leaveApp() {
-        if Self.isDuoSimulator { XCUIApplication(bundleIdentifier: "com.apple.Preferences").activate() }
-        else { press(.home) }
     }
 }

@@ -333,13 +333,6 @@ import NotTennaPodCore
         let messageHeight = max(48, message.sizeThatFits(CGSize(width: messageWidth, height: .greatestFiniteMagnitude)).height + 20)
         message.frame = CGRect(x: viewport.frame.midX - messageWidth / 2, y: viewport.frame.maxY - messageHeight - 16, width: messageWidth, height: messageHeight)
         view.bringSubviewToFront(message)
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-test-timer-geometry"), let scene = view.window?.windowScene {
-            // Observe the scene's delivered orientation in UI tests. A Duo or
-            // resizable scene need not share its orientation's aspect ratio.
-            panel.accessibilityValue = "orientation:\(scene.effectiveGeometry.interfaceOrientation.rawValue)"
-        }
-        #endif
     }
     override func viewSafeAreaInsetsDidChange() { super.viewSafeAreaInsetsDidChange(); view.setNeedsLayout() }
     func textFieldDidBeginEditing(_ textField: UITextField) {

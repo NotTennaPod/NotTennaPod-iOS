@@ -8,7 +8,7 @@ import Testing
     final class Counter { var reads = 0; var running = false }
 
     func wait(_ label: String, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         #expect(condition(), "\(label)")
     }

@@ -5,7 +5,7 @@ import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
-@Suite(.serialized) struct NativeAudioRecoveryTests {
+@Suite(.serialized, .shortStreamingWaits) struct NativeAudioRecoveryTests {
     private func wave() throws -> Data {
 #if SWIFT_PACKAGE
         let url = try #require(Bundle.module.url(forResource: "tone.wav", withExtension: nil, subdirectory: "Fixtures/StreamingFormats"))
@@ -45,7 +45,7 @@ import Testing
     }
 
     private func waitForLoad(_ condition: @Sendable () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition(), sourceLocation: sourceLocation)
     }
@@ -289,8 +289,10 @@ import Testing
         await retained.cancel()
     }
 
-    @Test(arguments: [false, true])
-    func startupRetryUsesNewFilesDurationAndAudio(proxyEnabled: Bool) async throws {
+    @Test func startupRetryUsesNewFilesDurationAndAudio() async {
+        await sideBySide([false, true]) { try await startupRetryUsesNewFilesDurationAndAudio(proxyEnabled: $0) }
+    }
+    private func startupRetryUsesNewFilesDurationAndAudio(proxyEnabled: Bool) async throws {
         let original = try wave(), newMedia = replacement(original), count = Mutex(0)
         // WAV can be identified before this legal JUNK chunk is complete, but
         // source metadata and audio preparation cannot yet finish.
@@ -320,7 +322,7 @@ import Testing
         let proxy = proxyEnabled ? PodcastProxy(kind: .http, host: "127.0.0.1", port: server.url.port!, username: "proxy", password: "saved") : PodcastProxy()
         let url = proxyEnabled ? URL(string: "http://native-startup.invalid/audio.wav")! : server.url
         // The first transfer stalls until the relay's idle limit (shortened to 1 s for this test;
-        // `MediaStreamingTimeoutTests` checks the real eight seconds) and the retry fetches the new file.
+        // `MediaStreamingTimeoutTests` holds the limit itself) and the retry fetches the new file.
         let remote = try await PlaybackTestWaits.with(idleSeconds: 1) {
             try await PCMRemoteInput.open(url: url, proxy: proxy, credentials: credentials, cache: cache)
         }
@@ -407,7 +409,7 @@ import Testing
         let source = try NativeAudioPlaybackSource(remote: remote, url: server.url, proxy: PodcastProxy(), credentials: nil, cache: cache)
         let preparing = Task { try await source.makeDecoder() }
         defer { preparing.cancel() }
-        let deadline = ContinuousClock.now + .seconds(12)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(count.withLock({ $0 }) == 2 && remote.input.snapshot().waitingReaders > 0), ContinuousClock.now < deadline { await Task.yield() }
         try #require(count.withLock { $0 } == 2 && remote.input.snapshot().waitingReaders > 0)
         preparing.cancel()

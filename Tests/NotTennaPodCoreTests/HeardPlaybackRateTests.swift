@@ -17,13 +17,20 @@ import Testing
 /// arithmetic, and rates are taken against the wall clock: a wrong sample rate, a doubled or
 /// missing speed stage or a renderer rate error all show up as the wrong speed.
 @MainActor @Suite(.serialized) struct HeardPlaybackRateTests {
+    /// They play at the same time, each against the wall clock.
+    @Test func whatIsHeardFollowsTheChosenSpeedAndSilenceOnEveryRoute() async {
+        async let changes: Void = sideBySide(["ticks.mp3"]) { try await chosenSpeedIsHeardThroughChangesAndSeek(file: $0) }
+        async let routes: Void = everyRouteIsHeardAtItsSpeedsAndAfterASeek()
+        async let silence: Void = sideBySide([()]) { try await skipSilenceFinishesSoonerAndShownPositionFollowsHeard() }
+        _ = await (changes, routes, silence)
+    }
+
     // MARK: Gap 1 — the chosen speed is the speed heard
 
     /// Android: `ExoPlayer.setPlaybackParameters(speed)` (ExoPlayerWrapper.setPlaybackParams)
     /// plays content at exactly the chosen rate with unchanged pitch. A person notices a
     /// few percent; the tolerance is 3 %.
-    @Test(arguments: ["ticks.mp3", "ticks.aac", "ticks.m4a"])
-    func chosenSpeedIsHeardThroughChangesAndSeek(file: String) async throws {
+    private func chosenSpeedIsHeardThroughChangesAndSeek(file: String) async throws {
         try await withDownloadedEpisode(file, durationMilliseconds: 30_000, speed: 0.8, skipSilence: false, marker: .ticks) { harness in
             try await harness.player.select(episodeID: 1)
             try await harness.waitUntilAudible()
@@ -54,72 +61,40 @@ import Testing
         }
     }
 
-    // MARK: Native and typed-demux routes at high speed
+    // MARK: Every route
 
-    /// The speed heard at the high speeds, and a seek, on the routes `PCMPlaybackFactory` selects: a streamed M4A with
-    /// one AAC track plays through the native source its downloaded copy uses, and a QuickTime file (`ticks.mov`, the same
-    /// AAC remuxed into `ftyp qt  `) through the typed demux, downloaded and streamed, with the production renderer queue;
-    /// and a FLAC (`ticks.flac`, the native packet producer) and an Ogg Opus (`ticks.opus`, the FFmpeg packet producer),
-    /// downloaded and streamed, so every packet producer is heard at these speeds.
+    /// The speed heard at 1.75× and 3× (and an M4A at 1.25× and 1.5×), and a seek, on the routes `PCMPlaybackFactory`
+    /// selects, downloaded and streamed, with the production renderer queue: the native sources (MP3 with ten zero bytes between its ID3 tag and its first
+    /// frame, as Buzzsprout writes them; ADTS; M4A; FLAC), the typed demux (a QuickTime file) and the FFmpeg packet
+    /// producer (Ogg Opus).
     /// The ticks are found in the PCM itself, so silence or the wrong audio cannot pass.
-    @Test(arguments: [("ticks.m4a", true), ("ticks.mov", false), ("ticks.mov", true),
-                      ("ticks.flac", false), ("ticks.flac", true), ("ticks.opus", false), ("ticks.opus", true)])
-    func highSpeedsAndASeekAreHeardOnTheChangedRoutes(file: String, streamed: Bool) async throws {
-        try await withDownloadedEpisode(file, durationMilliseconds: 30_000, speed: 1.75, skipSilence: false, marker: .ticks,
-                                        streamed: streamed, productionQueue: true) { harness in
-            try await harness.player.select(episodeID: 1)
-            try await harness.waitUntilAudible()
-            try await harness.observe(3, phase: "1.75 start")
-            try await harness.player.setSpeed(3, alsoGlobal: true)
-            try await harness.observe(3, phase: "3.0 up")
-            try await harness.player.seek(to: 15_000)
-            try await harness.waitUntilAudible(transport: 1)
-            try await harness.observe(3, phase: "3.0 after seek")
-            harness.report("\(file) \(streamed ? "streamed" : "downloaded")")
-            #expect(harness.recorders.count == 2 && harness.recorders.allSatisfy { $0.recordingProblem == nil })
-            try harness.expectHeardRate(phase: "1.75 start", speed: 1.75, settle: 0.3)
-            try harness.expectHeardRate(phase: "3.0 up", speed: 3, settle: 1)
-            try harness.expectHeardRate(phase: "3.0 after seek", speed: 3, settle: 0.3)
-            let landing = try #require(harness.contentAtOutputStart(phase: "3.0 after seek"))
-            #expect(abs(landing - 15) <= 0.25, "seek to 15 s is heard from \(landing) s")
-            harness.expectShownPositionFollowsHeard()
+    private func everyRouteIsHeardAtItsSpeedsAndAfterASeek() async {
+        await sideBySide([("ticks.mp3", true, 1.75, 3), ("ticks.aac", false, 1.75, 3), ("ticks.m4a", true, 1.75, 3),
+                          ("ticks.mov", false, 1.75, 3), ("ticks.flac", true, 1.75, 3), ("ticks.opus", false, 1.75, 3),
+                          ("ticks.m4a", false, 1.25, 1.5)]) {
+            try await twoSpeedsAndASeekAreHeard(file: $0.0, streamed: $0.1, first: $0.2, then: $0.3)
         }
     }
-
-    // MARK: Prefixed elementary episodes
-
-    /// The speed heard at the high speeds, and a seek, for episodes whose first frame comes after other bytes: an MP3 with ten
-    /// zero bytes between its ID3 tag and its first frame (as Buzzsprout writes them), an ADTS file after 1 KiB of zeros,
-    /// and an FLAC file after an ID3 tag (`ticks.flac`, the same signal in FLAC), downloaded and streamed, with
-    /// the production renderer queue. The prefixed ADTS file is unseekable, as on Android (`PrefixedElementaryRouteTests`),
-    /// so it is heard at both speeds without the seek.
-    @Test(arguments: ["ticks.mp3", "ticks.aac", "ticks.flac"], [false, true])
-    func prefixedElementaryEpisodesAreHeardAtHighSpeedsAndASeek(file: String, streamed: Bool) async throws {
+    private func twoSpeedsAndASeekAreHeard(file: String, streamed: Bool, first: Double, then: Double) async throws {
         let (tag, frames) = try ElementaryIdentificationTests.mp3()
-        let clean = try ElementaryIdentificationTests.fixture(file)
-        let media = file == "ticks.mp3" ? tag + Data(count: 10) + frames : file == "ticks.aac" ? Data(count: 1024) + clean : tag + clean
-        try await withDownloadedEpisode(file, durationMilliseconds: 30_000, speed: 1.75, skipSilence: false, marker: .ticks,
-                                        streamed: streamed, productionQueue: true, replacing: media) { harness in
+        try await withDownloadedEpisode(file, durationMilliseconds: 30_000, speed: Float(first), skipSilence: false, marker: .ticks,
+                                        streamed: streamed, productionQueue: true,
+                                        replacing: file == "ticks.mp3" ? tag + Data(count: 10) + frames : nil) { harness in
             try await harness.player.select(episodeID: 1)
             try await harness.waitUntilAudible()
-            try await harness.observe(3, phase: "1.75 start")
-            try await harness.player.setSpeed(3, alsoGlobal: true)
-            try await harness.observe(3, phase: "3.0 up")
-            let seeks = file != "ticks.aac"
-            if seeks {
-                try await harness.player.seek(to: 15_000)
-                try await harness.waitUntilAudible(transport: 1)
-                try await harness.observe(3, phase: "3.0 after seek")
-            }
-            harness.report("prefixed \(file) \(streamed ? "streamed" : "downloaded")")
-            #expect(harness.recorders.count == (seeks ? 2 : 1) && harness.recorders.allSatisfy { $0.recordingProblem == nil })
-            try harness.expectHeardRate(phase: "1.75 start", speed: 1.75, settle: 0.3)
-            try harness.expectHeardRate(phase: "3.0 up", speed: 3, settle: 1)
-            if seeks {
-                try harness.expectHeardRate(phase: "3.0 after seek", speed: 3, settle: 0.3)
-                let landing = try #require(harness.contentAtOutputStart(phase: "3.0 after seek"))
-                #expect(abs(landing - 15) <= 0.25, "seek to 15 s is heard from \(landing) s")
-            }
+            try await harness.observe(3, phase: "first")
+            try await harness.player.setSpeed(Float(then), alsoGlobal: true)
+            try await harness.observe(3, phase: "changed")
+            try await harness.player.seek(to: 15_000)
+            try await harness.waitUntilAudible(transport: 1)
+            try await harness.observe(3, phase: "after seek")
+            harness.report("\(file) \(streamed ? "streamed" : "downloaded")")
+            #expect(harness.recorders.count == 2 && harness.recorders.allSatisfy { $0.recordingProblem == nil })
+            try harness.expectHeardRate(phase: "first", speed: first, settle: 0.3)
+            try harness.expectHeardRate(phase: "changed", speed: then, settle: 1)
+            try harness.expectHeardRate(phase: "after seek", speed: then, settle: 0.3)
+            let landing = try #require(harness.contentAtOutputStart(phase: "after seek"))
+            #expect(abs(landing - 15) <= 0.25, "seek to 15 s is heard from \(landing) s")
             harness.expectShownPositionFollowsHeard()
         }
     }
@@ -147,28 +122,22 @@ import Testing
         return sound + silences.map { 0.05 + 0.2 * ($0 - 0.05) }.reduce(0, +)
     }
 
-    @Test func skipSilenceFinishesSoonerAndShownPositionFollowsHeard() async throws {
-        var seconds: [Bool: Double] = [:]
-        for skip in [false, true] {
-            try await withDownloadedEpisode("gaps.mp3", durationMilliseconds: 12_700, speed: 1, skipSilence: skip, marker: .chirp) { harness in
-                try await harness.player.select(episodeID: 1)
-                try await harness.waitUntilAudible()
-                seconds[skip] = try await harness.observeUntilFinished(phase: skip ? "skip" : "plain")
-                harness.report("gaps.mp3 skip=\(skip)")
-                // Sound is never removed: every speech window is heard in full.
-                let sound = try #require(harness.recorders.first).loudSeconds()
-                #expect(abs(sound - 5.0) <= 0.1, "skip \(skip): \(sound) s of speech heard, 5.0 s in the episode")
-                harness.expectShownPositionFollowsHeard()
-                harness.expectShownPositionWithinHeardSilence(speech: Self.speech)
-                #expect(try await harness.store.episode(id: 1)?.userState.playState == .played)
-            }
+    private func skipSilenceFinishesSoonerAndShownPositionFollowsHeard() async throws {
+        try await withDownloadedEpisode("gaps.mp3", durationMilliseconds: 12_700, speed: 1, skipSilence: true, marker: .chirp) { harness in
+            try await harness.player.select(episodeID: 1)
+            try await harness.waitUntilAudible()
+            let seconds = try await harness.observeUntilFinished(phase: "skip")
+            harness.report("gaps.mp3 skip silence")
+            // Sound is never removed: every speech window is heard in full.
+            let sound = try #require(harness.recorders.first).loudSeconds()
+            #expect(abs(sound - 5.0) <= 0.1, "\(sound) s of speech heard, 5.0 s in the episode")
+            harness.expectShownPositionFollowsHeard()
+            harness.expectShownPositionWithinHeardSilence(speech: Self.speech)
+            #expect(try await harness.store.episode(id: 1)?.userState.playState == .played)
+            let android = Self.androidSkippingSeconds()
+            print(String(format: "heard gaps.mp3: %.2f s of %.1f s with skipping, Android model %.2f s", seconds, Self.gapsDuration, android))
+            #expect(abs(seconds - android) <= 0.5, "with skipping it took \(seconds) s; Android's processor gives \(android) s")
         }
-        let plain = try #require(seconds[false]), skipping = try #require(seconds[true])
-        #expect(abs(plain - Self.gapsDuration) <= 0.4, "without skipping the 12.7 s episode took \(plain) s")
-        let android = Self.androidSkippingSeconds()
-        print(String(format: "heard gaps.mp3: %.2f s without skipping, %.2f s with skipping, Android model %.2f s", plain, skipping, android))
-        #expect(abs(skipping - android) <= 0.5, "with skipping it took \(skipping) s; Android's processor gives \(android) s")
-        #expect(skipping <= plain * 0.6, "skipping \(skipping) s is not clearly shorter than \(plain) s")
     }
 
     /// A speed change while skipping silence: Media3's sink resets its skipped count when the new

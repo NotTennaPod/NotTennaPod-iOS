@@ -33,7 +33,7 @@ import Testing
             while ContinuousClock.now < deadline {
                 await a.exchange(); await c.exchange()
                 if try await newest(a) != nil, try await newest(c) != nil { break }
-                try await Task.sleep(for: .milliseconds(100))
+                try await Task.sleep(for: .milliseconds(10))
             }
             let episode = try #require(try await newest(a))
             try #require(episode.userState.playState == .new, "filed in the Inbox")
@@ -66,7 +66,7 @@ import Testing
     /// held session's listening is the closed generation's), its player not rewound; after a skip that really releases
     /// the selection and the pins, B equals a fresh attachment, and a Force full keeps the reopened played time at 0. In
     /// the second variant A removes the reopened subscription again while the episode is still held.
-    @Test(arguments: [false, true]) func activeHeldResubscription(removedAgain: Bool) async throws {
+    @Test(.changeOracle, arguments: [false, true]) func activeHeldResubscription(removedAgain: Bool) async throws {
         try await ExchangeWorld.run { world in
             let (a, b, feedA, ids, _) = try await Concurrency.twoPhones(world)
             for _ in 0..<2 { await a.exchange(); await b.exchange() }
@@ -534,7 +534,7 @@ import Testing
     /// its episode 41 s; Q's feed moves onto P's address, so the server merges Q into the removed P and B's row becomes P's
     /// (its listening still counts). P is removed with the episode held (5 s more) and subscribed again: the reopened
     /// episode starts at 0 and stays so through the release, the deletion cleanup, a fresh attachment and a Force full.
-    @Test func mergedSourceSessionCannotEnterReopenedSurvivor() async throws {
+    @Test(.changeOracle) func mergedSourceSessionCannotEnterReopenedSurvivor() async throws {
         try await ExchangeWorld.run { world in
             let items = Discovery.items("mrg", 1...3)
             Discovery.serve(world, "/mrg-p.xml", "Merged", items)
@@ -910,7 +910,7 @@ import Testing
     /// Two live podcasts P and Q with the same releases; B plays Q's episode 41 s and exchanges. Q's feed moves onto P's
     /// address, so the server merges Q into P while B's player still holds Q's row: no generation closed, so the session
     /// keeps syncing. B listens 5 s more: A and a fresh attachment show 46 s.
-    @Test func aMergeOfTwoLivePodcastsKeepsRecordingTheHeldSourceSession() async throws {
+    @Test(.changeOracle) func aMergeOfTwoLivePodcastsKeepsRecordingTheHeldSourceSession() async throws {
         try await ExchangeWorld.run { world in
             let items = Discovery.items("mlv", 1...3)
             Discovery.serve(world, "/mlv-p.xml", "Merged live", items)

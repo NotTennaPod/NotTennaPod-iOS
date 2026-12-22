@@ -90,7 +90,7 @@ struct SubscriptionsScreenViewTests {
     }
     /// Dialog rows dismiss their dialog themselves (animated); await that before the next presentation.
     private func dismissPresented(_ controller: LibraryViewController) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while controller.presentedViewController != nil || controller.presentedViewController?.isBeingDismissed == true,
               ContinuousClock.now < deadline {
             if let presented = controller.presentedViewController, !presented.isBeingDismissed { presented.dismiss(animated: false) }

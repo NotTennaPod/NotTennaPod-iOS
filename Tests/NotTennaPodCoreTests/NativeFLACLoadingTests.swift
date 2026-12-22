@@ -15,7 +15,7 @@ import Testing
 #endif
     }
     private func wait(_ predicate: @Sendable () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while ContinuousClock.now < deadline {
             if predicate() { return }
             await Task.yield()

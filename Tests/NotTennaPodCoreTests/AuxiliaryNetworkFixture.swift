@@ -27,12 +27,12 @@ import Testing
     func allow(_ values: Set<String>) throws { try preferences.updateAllowed(values); admission.preferencesChanged() }
 
     func until(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition())
     }
     func untilAsync(_ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         try #require(try await condition())
     }

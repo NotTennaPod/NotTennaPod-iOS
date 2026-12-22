@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-@MainActor @Suite(.serialized) struct PCMDeferredRetryTests {
+@MainActor @Suite(.serialized, .shortStreamingWaits) struct PCMDeferredRetryTests {
     private func wait(_ condition: () async throws -> Bool) async throws {
         let end = ContinuousClock.now + .seconds(12)
         repeat {
@@ -25,16 +25,14 @@ import Testing
         let cancel: Bool
         let skipSilence: Bool
     }
-    /// Each scenario waits for the real eight-second upstream idle failure, so every dimension
-    /// is covered once instead of the full 2×2×2 grid: resume without
-    /// and with skip-silence (proxy on the latter), and closing the episode instead of resuming.
     nonisolated static let scenarios = [
         Scenario(proxyEnabled: false, cancel: false, skipSilence: false),
         Scenario(proxyEnabled: true, cancel: false, skipSilence: true),
-        Scenario(proxyEnabled: true, cancel: true, skipSilence: false),
     ]
-    @Test(arguments: scenarios)
-    func liveStreamDropWhilePausedPlaysBufferedAudioThenRestartsWithSameSettings(scenario: Scenario) async throws {
+    @Test func liveStreamDropWhilePausedPlaysBufferedAudioThenRestartsWithSameSettings() async {
+        await sideBySide(Self.scenarios) { try await liveStreamDropWhilePausedPlaysBufferedAudioThenRestartsWithSameSettings(scenario: $0) }
+    }
+    private func liveStreamDropWhilePausedPlaysBufferedAudioThenRestartsWithSameSettings(scenario: Scenario) async throws {
         let proxyEnabled = scenario.proxyEnabled, cancel = scenario.cancel, skipSilence = scenario.skipSilence
         let bytes = try media(), count = DeferredCounter(), disconnected = DeferredCounter()
         let credentials = FeedCredentials(username: "live", password: "captured")
@@ -86,7 +84,7 @@ import Testing
         try await player.pause()
         let paused = try #require(engine.reading?.sample.positionMilliseconds)
         #expect(!outputs[0].playing)
-        // The real eight-second upstream idle failure must arrive while paused.
+        // The upstream idle failure must arrive while paused.
         // Proxy authentication owns one earlier closed challenge connection.
         try await wait { disconnected.value >= (proxyEnabled ? 2 : 1) }
         // The dropped connection neither moves the paused position nor starts playback.

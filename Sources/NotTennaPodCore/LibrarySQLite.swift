@@ -492,17 +492,8 @@ final class LibrarySQLite {
         }
     }
 
-#if NTP_TEST_SEAMS
-    /// Installs the change capture on this connection (`LibraryChangeCapture`); `faults` are test-only mutations.
-    func enableChangeCapture(faults: Set<LibraryChangeCapture.Fault> = []) throws {
-        let capture = LibraryChangeCapture()
-        capture.faults = faults
-        try enableChangeCapture(capture)
-    }
-#else
     /// Installs the change capture on this connection (`LibraryChangeCapture`).
     func enableChangeCapture() throws { try enableChangeCapture(LibraryChangeCapture()) }
-#endif
 
     private func enableChangeCapture(_ capture: LibraryChangeCapture) throws {
         if let previous = self.capture {

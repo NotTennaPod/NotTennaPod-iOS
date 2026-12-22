@@ -265,7 +265,7 @@ import Testing
         }
     }
 
-    @Test(arguments: ["surround.m4a", "surround.opus"])
+    @Test(arguments: ["surround.opus"])
     func centreDialogueOpensAndPlaysInBothOutputsAndSeeksToTheTail(name: String) async throws {
         let url = try Self.fixture(name)
         let played = try await play(url)

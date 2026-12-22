@@ -23,7 +23,7 @@ extension LibraryViewController {
         guard !homeShowsWelcome else { welcome(); return }
         // Home opens (or appears again): its sections are read from the screens' library once, Classics included.
         if Self.homeSurpriseSeed == 0 { Self.homeSurpriseSeed = Self.initialSurpriseSeed() }
-        homeModel = HomeScreenModel(mirror: mirror, inboxSort: episodeLists.inbox, seed: Self.homeSurpriseSeed, now: Self.homeNow(),
+        homeModel = HomeScreenModel(mirror: mirror, inboxSort: episodeLists.inbox, seed: Self.homeSurpriseSeed, now: Date(),
                                     includeMarkedAsPlayed: statisticsPreferences?.value.includeMarkedAsPlayed == true)
         var y: CGFloat = 0
         for section in (homePreferences?.value ?? .init()).sections {
@@ -89,23 +89,7 @@ extension LibraryViewController {
         return HomeSectionState(section: section, shown: shown, views: views, top: top, height: y - top)
     }
 
-    static func homeNow() -> Date {
-#if DEBUG
-        // UI tests pin Home's clock so its time-dependent sections match a fixed oracle result.
-        let arguments = ProcessInfo.processInfo.arguments
-        if let index = arguments.firstIndex(of: "-test-home-now-ms"), index + 1 < arguments.count, let ms = Double(arguments[index + 1]) {
-            return Date(timeIntervalSince1970: ms / 1000)
-        }
-#endif
-        return Date()
-    }
-
     private static func initialSurpriseSeed() -> Int32 {
-#if DEBUG
-        // UI tests pin the source seed to reach exact Get surprised lists.
-        let arguments = ProcessInfo.processInfo.arguments
-        if let index = arguments.firstIndex(of: "-test-home-surprise-seed"), index + 1 < arguments.count, let seed = Int32(arguments[index + 1]) { return seed }
-#endif
         var seed: Int32 = 0
         while seed == 0 { seed = Int32.random(in: .min ... .max) }
         return seed

@@ -1,91 +1,35 @@
 #if DEBUG
-import UIKit
+import Foundation
 import OSLog
 import Synchronization
 import NotTennaPodCore
 
-/// Fixtures that seed their library once and then mark it ready. Before such a library opens, one without its
-/// fixture's ready marker is emptied, whatever an earlier run left in it (another fixture version's files included), so
-/// the fixture seeds it again instead of taking it as ready or refusing it.
-enum SeededLibraryFixtures {
-    static func prepare(root: URL, arguments: [String]) throws {
-        guard root.lastPathComponent.hasPrefix("UITests-") else { return }
-        let seeded = [("-test-statistics-journey", StatisticsPeriodJourneyFixture.readyMarker),
-                      ("-test-opml-export-journey", OPMLExportJourneyFixture.readyMarker)]
-        for (argument, marker) in seeded
-        where arguments.contains(argument) && !FileManager.default.fileExists(atPath: root.appendingPathComponent(marker).path) {
-            for item in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
-                try FileManager.default.removeItem(at: item)
-            }
+/// What a UI journey's launch arguments prepare, only for a UUID test library (`-test-library-id`).
+@MainActor enum LaunchFixtures {
+    /// The arguments of this launch. A launch by the system (another app hands over a document) has none: while a journey
+    /// asked for it (`-test-keep-library`, until `-test-forget-library`), it opens that journey's library.
+    static func arguments(_ supplied: [String]) -> [String] {
+        let kept = URL.applicationSupportDirectory.appendingPathComponent("ui-journey-library")
+        if supplied.contains("-test-forget-library") { try? FileManager.default.removeItem(at: kept) }
+        if let index = supplied.firstIndex(of: "-test-library-id"), index + 1 < supplied.count {
+            if supplied.contains("-test-keep-library") { try? Data(supplied[index + 1].utf8).write(to: kept) }
+            return supplied
         }
+        guard let library = try? String(contentsOf: kept, encoding: .utf8) else { return supplied }
+        return supplied + ["-test-library-id", library, "-test-muted-playback"]
     }
-}
 
-/// UI-test launch fixtures, chosen by launch arguments and run only for a UUID-isolated test library.
-extension AppDelegate {
-    /// Fixtures that prepare their library once the graph is running (first launch only, not after an import).
-    func startLaunchFixtures(arguments: [String], directory: URL, store: FeedLibraryStore, downloads preferences: DownloadPreferenceStore,
-                             startRemovedEpisodePeriodicRefresh: (() -> Void)?) {
-        if arguments.contains("-test-queue-gestures"), directory.lastPathComponent.hasPrefix("UITests-") {
-            Task {
-                do { try await QueueGestureFixture.prepare(directory: directory, store: store, navigation: self.navigationPreferences) }
-                catch { Logger(subsystem: "org.nottennapod.app", category: "QueueFixture").error("Queue fixture failed: \(String(describing: error), privacy: .public)") }
-            }
-        }
-        if arguments.contains("-test-statistics-journey"), directory.lastPathComponent.hasPrefix("UITests-") {
-            Task {
-                do { try await StatisticsPeriodJourneyFixture.prepare(directory: directory, store: store) }
-                catch { Logger(subsystem: "org.nottennapod.app", category: "StatisticsFixture").error("Statistics fixture failed: \(String(describing: error), privacy: .public)") }
-            }
-        }
-        if arguments.contains("-test-opml-export-journey"), directory.lastPathComponent.hasPrefix("UITests-") {
-            Task {
-                do { try await OPMLExportJourneyFixture.prepare(directory: directory, store: store) }
-                catch { Logger(subsystem: "org.nottennapod.app", category: "OPMLExportFixture").error("OPML export fixture failed: \(String(describing: error), privacy: .public)") }
-            }
-        }
-        if arguments.contains("-test-inbox-swipe-journey"),
-           let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
-           UUID(uuidString: arguments[index + 1]) != nil, let allEpisodesFilterPreferences {
-            Task {
-                do {
-                    try await InboxSwipeJourneyFixture.prepare(root: directory.appendingPathComponent("inbox-swipe-journey"),
-                        store: store, downloads: preferences, filter: allEpisodesFilterPreferences)
-                    for controller in Self.libraryControllers { await controller.reloadLibrary()?.value }
-                } catch {
-                    Logger(subsystem: "org.nottennapod.app", category: "TestFixture")
-                        .error("Inbox-swipe fixture failed: \(String(describing: error), privacy: .public)")
-                }
-            }
-        }
-        if arguments.contains("-test-list-inbox-cleanup"),
-           let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
-           UUID(uuidString: arguments[index + 1]) != nil {
-            let fixtureRoot = directory.appendingPathComponent("list-inbox-fixture", isDirectory: true)
-            Task {
-                do {
-                    _ = try await ListInboxActionFixture.prepare(root: fixtureRoot, store: store, preferences: preferences)
-                    for controller in Self.libraryControllers { await controller.reloadLibrary()?.value }
-                } catch {
-                    Logger(subsystem: "org.nottennapod.app", category: "TestFixture")
-                        .error("List-inbox fixture failed: \(String(describing: error), privacy: .public)")
-                }
-            }
-        }
-        if arguments.contains("-test-removed-episode-refresh"),
-           let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
-           UUID(uuidString: arguments[index + 1]) != nil, let playback {
-            let fixtureRoot = directory.appendingPathComponent("removed-episode-fixture", isDirectory: true)
-            removedEpisodeRefreshFixtureTask = Task {
-                do {
-                    let fixture = try await RemovedEpisodeRefreshFixture.prepare(root: fixtureRoot, store: store)
-                    startRemovedEpisodePeriodicRefresh?()
-                    for controller in Self.libraryControllers { await controller.reloadLibrary()?.value }
-                    try await fixture.moveAfterTargetPlaysThenPauses(playback: playback)
-                } catch {
-                    Logger(subsystem: "org.nottennapod.app", category: "TestFixture")
-                        .error("Removed-episode fixture failed: \(String(describing: error), privacy: .public)")
-                }
+    /// Prepares its library once the graph is running (first launch only, not after an import).
+    static func start(arguments: [String], directory: URL, store: FeedLibraryStore, downloads preferences: DownloadPreferenceStore) {
+        guard arguments.contains("-test-list-inbox-cleanup"), directory.lastPathComponent.hasPrefix("UITests-") else { return }
+        Task {
+            do {
+                _ = try await ListInboxActionFixture.prepare(root: directory.appendingPathComponent("list-inbox-fixture", isDirectory: true),
+                                                             store: store, preferences: preferences)
+                for controller in AppDelegate.libraryControllers { await controller.reloadLibrary()?.value }
+            } catch {
+                Logger(subsystem: "org.nottennapod.app", category: "TestFixture")
+                    .error("List-inbox fixture failed: \(String(describing: error), privacy: .public)")
             }
         }
     }

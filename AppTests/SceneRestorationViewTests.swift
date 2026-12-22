@@ -137,7 +137,7 @@ struct SceneRestorationViewTests {
     }
 
     private func wait(_ condition: @MainActor () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let end = ContinuousClock.now + .seconds(10)
+        let end = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition(), sourceLocation: sourceLocation)
     }

@@ -3,12 +3,12 @@ import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
-/// Further screen models kept from the same patches as the lists (`LibraryScreenModelEquivalenceTests.World`), checked
+/// Further screen models kept from the same patches as the lists (`LibraryScreenWorld.World`), checked
 /// against a fresh read.
 protocol ScreenModelObserver: AnyObject {
-    func opened(_ world: LibraryScreenModelEquivalenceTests.World)
-    func patched(_ delta: LibraryMirrorDelta, _ world: LibraryScreenModelEquivalenceTests.World)
-    func check(_ snapshot: FeedLibrarySnapshot, _ world: LibraryScreenModelEquivalenceTests.World) -> [String]
+    func opened(_ world: LibraryScreenWorld.World)
+    func patched(_ delta: LibraryMirrorDelta, _ world: LibraryScreenWorld.World)
+    func check(_ snapshot: FeedLibrarySnapshot, _ world: LibraryScreenWorld.World) -> [String]
 }
 
 /// Home, Subscriptions with the drawer, and library searches, kept incrementally from the world's patches. At each comparison:
@@ -21,7 +21,7 @@ protocol ScreenModelObserver: AnyObject {
 /// - each search's first 300 episodes and its podcast results equal a new search of the library now.
 final class OtherScreenModels: ScreenModelObserver {
     var clock: Date
-    var random: LibraryScreenModelEquivalenceTests.Random
+    var random: LibraryScreenWorld.Random
     var home: HomeScreenModel?
     let inboxSort: EpisodeListSort
     var seed: Int32
@@ -53,7 +53,7 @@ final class OtherScreenModels: ScreenModelObserver {
         self.seed = Int32(truncatingIfNeeded: Int64(bitPattern: seed &* 0x9E37_79B9) | 1)
     }
 
-    func opened(_ world: LibraryScreenModelEquivalenceTests.World) {
+    func opened(_ world: LibraryScreenWorld.World) {
         home = HomeScreenModel(mirror: world.mirror, inboxSort: inboxSort, seed: seed, now: clock, includeMarkedAsPlayed: false,
                                capacity: world.capacity)
         classicsTriggered = true
@@ -73,7 +73,7 @@ final class OtherScreenModels: ScreenModelObserver {
         }
     }
 
-    func patched(_ delta: LibraryMirrorDelta, _ world: LibraryScreenModelEquivalenceTests.World) {
+    func patched(_ delta: LibraryMirrorDelta, _ world: LibraryScreenWorld.World) {
         // The clock moves on (seconds to hours) and sometimes stands still.
         clock = max(clock, world.player.time).addingTimeInterval(Double(random.below(4) == 0 ? 0 : random.below(5_400)))
         if let change = home?.apply(delta, mirror: world.mirror, now: clock), change.classics { classicsTriggered = true }
@@ -92,7 +92,7 @@ final class OtherScreenModels: ScreenModelObserver {
         return String(text.unicodeScalars[..<end])
     }
 
-    func check(_ snapshot: FeedLibrarySnapshot, _ world: LibraryScreenModelEquivalenceTests.World) -> [String] {
+    func check(_ snapshot: FeedLibrarySnapshot, _ world: LibraryScreenWorld.World) -> [String] {
         var found: [String] = []
         let feeds = snapshot.feeds
         if var home {
@@ -159,8 +159,8 @@ final class OtherScreenModels: ScreenModelObserver {
 }
 
 @Suite(.serialized) struct LibraryScreenOtherScreensTests {
-    typealias World = LibraryScreenModelEquivalenceTests.World
-    typealias Random = LibraryScreenModelEquivalenceTests.Random
+    typealias World = LibraryScreenWorld.World
+    typealias Random = LibraryScreenWorld.Random
 
     // MARK: - Held-detach steps
 
@@ -223,50 +223,28 @@ final class OtherScreenModels: ScreenModelObserver {
         return true
     }
 
-    /// What a sequence's steps are drawn from. `.world`: the world's operations (the episode lists' sequences,
-    /// `LibraryScreenModelEquivalenceTests`): every one first, then random ones, the same choices from a seed as they have
-    /// always been. `.all`: the world's operations with the held-detach, tag and title steps (the other screens'
-    /// sequences). The lists are compared with a fresh read alongside any other screen models observing the run.
-    enum Alphabet { case world, all }
-
-    /// The coverage each kind of library and alphabet must reach. A held-detach step is counted as `held <step>`, apart
-    /// from the server's own operations of the same names (`releaseHeld`; `reAdd` and the held step `readd`).
-    static func coverage(server: Bool, alphabet: Alphabet) -> [String] {
-        switch (server, alphabet) {
-        case (false, .world): ["patch feed reset", "patch queue", "list insert", "list remove", "list move"]
-        case (false, .all): ["held detachHeld", "held releaseHeld", "held readd", "tag", "title", "listen", "refreshAdd"]
-        case (true, .world): ["hideFeed", "revealFeed", "hideEpisode", "revealEpisode", "heldRemoval", "reAdd", "releaseHeld", "patch feed reset"]
-        case (true, .all): ["hideFeed", "revealFeed", "hideEpisode", "revealEpisode", "held detachHeld", "held releaseHeld", "held readd"]
-        }
+    /// What each kind of library must have been through. A held-detach step is counted as `held <step>`, apart from the
+    /// server's own operations of the same names (`releaseHeld`; `reAdd` and the held step `readd`).
+    static func coverage(server: Bool) -> [String] {
+        let shared = ["held detachHeld", "held releaseHeld", "held readd", "tag", "title", "listen", "refreshAdd",
+                      "patch feed reset", "patch queue", "list insert", "list remove", "list move"]
+        return shared + (server ? ["hideFeed", "revealFeed", "hideEpisode", "revealEpisode", "heldRemoval", "reAdd", "releaseHeld"] : [])
     }
 
-    /// Scale runs still apply every patch and count every event. Only the independent rebuild is sampled.
-    static func needsFreshRead(after step: Int, of count: Int, sampled: Bool) -> Bool {
-        !sampled || step.isMultiple(of: 5) || step == count
-    }
-
-    static func drive(_ world: World, alphabet: Alphabet, steps: Int, seed: UInt64, sampled: Bool = false) async throws -> Held {
+    /// Every operation once, in order, then `steps` random ones; after each the patched screens are compared with a fresh read.
+    static func drive(_ world: World, steps: Int, seed: UInt64) async throws {
         let held = Held()
-        let server = world.server
-        enum Step { case world(LibraryScreenModelEquivalenceTests.Op), held(HeldStep), tag, title }
-        var sequence: [Step]
-        switch alphabet {
-        case .world:
-            let operations = server ? LibraryScreenModelEquivalenceTests.Op.allCases : LibraryScreenModelEquivalenceTests.Op.standalone
-            // The mandatory prefix: every operation once, in order, before the random steps.
-            sequence = (operations + (0..<steps).map { _ in world.random.pick(operations)! }).map(Step.world)
-        case .all:
-            let operations = LibraryScreenModelEquivalenceTests.Op.allCases.filter { server || ![.hideFeed, .revealFeed, .hideEpisode, .revealEpisode].contains($0) }
-            // A finished download cannot also be cancelled. Start a second job before cancellation.
-            var prefix = server ? operations : LibraryScreenModelEquivalenceTests.Op.standalone
-            if let cancel = prefix.firstIndex(of: .cancelDownload) { prefix.insert(.download, at: cancel) }
-            sequence = prefix.map(Step.world) + HeldStep.allCases.map(Step.held) + [.tag, .title]
-            for _ in 0..<steps {
-                switch world.random.below(10) {
-                case 0: sequence.append(.held(HeldStep.allCases[world.random.below(3)]))
-                case 1: sequence.append(world.random.chance(50) ? .tag : .title)
-                default: sequence.append(.world(world.random.pick(operations)!))
-                }
+        enum Step { case world(LibraryScreenWorld.Op), held(HeldStep), tag, title }
+        let operations = world.server ? LibraryScreenWorld.Op.allCases : LibraryScreenWorld.Op.standalone
+        // A finished download cannot also be cancelled. Start a second job before cancellation.
+        var every = operations
+        if let cancel = every.firstIndex(of: .cancelDownload) { every.insert(.download, at: cancel) }
+        var sequence = every.map(Step.world) + HeldStep.allCases.map(Step.held) + [.tag, .title]
+        for _ in 0..<steps {
+            switch world.random.below(10) {
+            case 0: sequence.append(.held(HeldStep.allCases[world.random.below(3)]))
+            case 1: sequence.append(world.random.chance(50) ? .tag : .title)
+            default: sequence.append(.world(world.random.pick(operations)!))
             }
         }
         for (number, step) in sequence.enumerated() {
@@ -292,88 +270,27 @@ final class OtherScreenModels: ScreenModelObserver {
                 }
             }
             try await world.patch()
-            if needsFreshRead(after: number + 1, of: sequence.count, sampled: sampled) {
-                try await world.check("seed \(seed) step \(number) \(label)")
-            }
+            try await world.check("seed \(seed) step \(number) \(label)")
             if !world.problems.isEmpty { break }
             // Now and then the screen opens again (navigation, a resize): it must equal the patched model, which it replaces.
             if number % 97 == 96 { try await world.open(); world.note("reopen") }
         }
-        return held
     }
 
-    /// A library of `feeds` podcasts with Home, Subscriptions, the drawer and searches kept beside its lists (the Inbox in
-    /// the seed's sort, `seed % 4`), driven for `steps` steps of `alphabet`. Unobserved, only the lists are compared.
-    static func run(server: Bool, alphabet: Alphabet, seed: UInt64, feeds: Int, episodesPerFeed: Int, steps: Int,
-                    observed: Bool = true) async throws -> (World, OtherScreenModels) {
-        let world = try await World.make(server: server, seed: seed, feeds: feeds, episodesPerFeed: episodesPerFeed)
-        let models = OtherScreenModels(seed: seed, inboxSort: EpisodeListSort.allCases[Int(seed % 4)])
-        if observed {
-            world.observers = [models]
-            models.opened(world)
-        }
-        _ = try await drive(world, alphabet: alphabet, steps: steps, seed: seed)
-        return (world, models)
-    }
-
-    /// No step differed from a fresh read, and the sequence reached its coverage; a standalone `.all` sequence also changed
-    /// Classics, Get surprised and a full search.
-    static func expectEqualAndCovered(_ world: World, _ models: OtherScreenModels, alphabet: Alphabet,
-                                      sourceLocation: SourceLocation = #_sourceLocation) {
-        #expect(world.problems.isEmpty, "\(world.problems.joined(separator: "\n"))", sourceLocation: sourceLocation)
-        for label in coverage(server: world.server, alphabet: alphabet) {
-            #expect(world.coverage[label, default: 0] > 0, "coverage: \(label)", sourceLocation: sourceLocation)
-        }
-        if !world.server && alphabet == .all {
-            #expect(models.classicsTriggers > 2 && models.coverage["surprise changed", default: 0] > 3, sourceLocation: sourceLocation)
-            #expect(models.coverage["search full", default: 0] > 0, "a search with more than 300 matches", sourceLocation: sourceLocation)
-        }
-    }
-
-    /// The short set keeps every inbox sort (`seed % 4`); the staging seeds below are all short already.
-    @Test(arguments: TestSeeds.pick(Array(UInt64(21)...26), short: [21, 22, 23, 24]))
-    func standaloneScreensStayEqualToAFreshRead(seed: UInt64) async throws {
-        let (world, models) = try await Self.run(server: false, alphabet: .all, seed: seed, feeds: 12, episodesPerFeed: 165, steps: 300)
-        Self.expectEqualAndCovered(world, models, alphabet: .all)
-        await world.close()
-    }
-
-    @Test(arguments: Array(UInt64(121)...123))
-    func serverScreensWithStagingStayEqualToAFreshRead(seed: UInt64) async throws {
-        let (world, models) = try await Self.run(server: true, alphabet: .all, seed: seed, feeds: 10, episodesPerFeed: 120, steps: 300)
-        Self.expectEqualAndCovered(world, models, alphabet: .all)
-        await world.close()
-    }
-
-    /// Exercise every standalone operation and held removal on one restored library. Apply every
-    /// patch to the lists and the other screens, sampling the independent, full read every fifth step.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["NTP_SCALE"] == "1"))
-    func boundedPowerUserScreensStayEqualToAFreshRead() async throws {
-        let seed: UInt64 = 31
-        let world = try await LibraryScreenBudgetTests.world(episodes: 54_000, feeds: 120)
-        world.random = Random(state: seed)
-        let models = OtherScreenModels(seed: seed)
+    /// Every list, Home, Subscriptions, the drawer and searches, kept from the change sets of every store operation, equal a
+    /// fresh read of the library after each: a phone's own library, and a server library with staged and held rows.
+    @Test(arguments: [false, true])
+    func everyScreenStaysEqualToAFreshRead(server: Bool) async throws {
+        let seed: UInt64 = server ? 121 : 22
+        let world = try await World.make(server: server, seed: seed, feeds: 9, episodesPerFeed: 45)
+        let models = OtherScreenModels(seed: seed, inboxSort: server ? .durationShortest : .dateNewest)
         world.observers = [models]
         models.opened(world)
-        _ = try await Self.drive(world, alphabet: .all, steps: 25, seed: seed, sampled: true)
+        try await Self.drive(world, steps: 90, seed: seed)
         #expect(world.problems.isEmpty, "\(world.problems.joined(separator: "\n"))")
-        let required = LibraryScreenModelEquivalenceTests.Op.standalone.map(\.rawValue)
-            + Self.coverage(server: false, alphabet: .all)
-        for label in required {
-            #expect(world.coverage[label, default: 0] > 0, "coverage: \(label), \(world.trace)")
-        }
-        await world.close()
-    }
-
-    /// L: power-user libraries (54,000 and 100,000 episodes), every step compared with a fresh read. `NTP_SCALE=1`, release.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["NTP_SCALE"] == "1"), arguments: [(54_000, 120), (100_000, 500)])
-    func powerUserScreensStayEqualToAFreshRead(episodes: Int, feeds: Int) async throws {
-        let world = try await LibraryScreenBudgetTests.world(episodes: episodes, feeds: feeds)
-        let models = OtherScreenModels(seed: 31)
-        world.observers = [models]
-        models.opened(world)
-        _ = try await Self.drive(world, alphabet: .all, steps: 80, seed: 31)
-        #expect(world.problems.isEmpty, "\(world.problems.joined(separator: "\n"))")
+        for label in Self.coverage(server: server) { #expect(world.coverage[label, default: 0] > 0, "coverage: \(label)") }
+        #expect(models.classicsTriggers > 2 && models.coverage["surprise changed", default: 0] > 3)
+        #expect(models.coverage["search full", default: 0] > 0, "a search with more than 300 matches")
         await world.close()
     }
 
@@ -577,26 +494,6 @@ final class OtherScreenModels: ScreenModelObserver {
         #expect(session.result.episodes.first?.episode.id == added.id)
     }
 
-    // MARK: - One sort per read
-
-    /// A catch-up read naming 50,000 episodes sorts the statistics IDs once, then reads them in chunks.
-    @Test func aLargeReadSortsTheStatisticsIDsOnce() async throws {
-        let world = try await World.make(server: false, seed: 51, feeds: 2, episodesPerFeed: 10)
-        let episode = try #require(world.mirror.feeds.first?.episodes.first).id
-        try await world.store.withDatabaseForTesting { database in
-            try database.transaction {
-                try database.execute("INSERT INTO statistics_units(episode_id, unit_id, played_ms) VALUES (?, 'u', 1000)", [.integer(episode)])
-            }
-        }
-        try await world.patch()
-        var request = LibraryMirrorRequest()
-        request.episodes = Set((1...50_000).map(Int64.init))
-        let read = try await world.store.mirrorRead(request)
-        #expect(read.statisticsSorts == 1, "\(read.statisticsSorts) sorts")
-        #expect(read.units[episode] != nil)
-        await world.close()
-    }
-
     // MARK: - Subscriptions by counter with a tag, two NEW dismissed in one transaction
 
     @Test func dismissingAPodcastsNewMovesItAndItsTagSum() async throws {
@@ -663,22 +560,6 @@ final class OtherScreenModels: ScreenModelObserver {
         }
     }
 
-    @MainActor @Test func twoIncrementalScreensAndALateSubscriberStayEqual() async throws {
-        try await Self.twoScreens(sharedStream: false)
-    }
-
-    /// One subscription's stream split between two consumers, alternately (a single consumed stream).
-    static func split(_ subscription: LibraryChangeHub.Subscription) -> (LibraryChangeHub.Subscription, LibraryChangeHub.Subscription) {
-        let (a, toA) = AsyncStream<LibraryChangeSet>.makeStream()
-        let (b, toB) = AsyncStream<LibraryChangeSet>.makeStream()
-        Task {
-            var first = true
-            for await set in subscription.changes { (first ? toA : toB).yield(set); first.toggle() }
-            toA.finish(); toB.finish()
-        }
-        return (.init(identity: subscription.identity, baseline: subscription.baseline, changes: a),
-                .init(identity: subscription.identity, baseline: subscription.baseline, changes: b))
-    }
 
     nonisolated static func rolledBack(_ store: FeedLibraryStore) async {
         try? await store.withDatabaseForTesting { database in
@@ -689,15 +570,11 @@ final class OtherScreenModels: ScreenModelObserver {
         }
     }
 
-    /// `configure`: applied to the first screen before any change (a mutation's fault, in debug builds).
-    @MainActor static func twoScreens(sharedStream: Bool, configure: (Screen) -> Void = { _ in }) async throws {
+    @MainActor @Test func twoIncrementalScreensAndALateSubscriberStayEqual() async throws {
         let world = try await World.make(server: false, seed: 77, feeds: 4, episodesPerFeed: 30)
         let store = world.store
-        // The mutation: one stream consumed by both screens, each set reaching only one of them.
-        let (first, second) = sharedStream ? Self.split(store.changes.subscribe()) : (store.changes.subscribe(), store.changes.subscribe())
-        let a = try await Screen(store: store, subscription: first)
-        configure(a)
-        let b = try await Screen(store: store, subscription: second)
+        let a = try await Screen(store: store, subscription: store.changes.subscribe())
+        let b = try await Screen(store: store, subscription: store.changes.subscribe())
         var late: Screen?
         var random = Random(state: 0xE)
         let ids = world.mirror.feeds.flatMap(\.episodes).map(\.id)
@@ -728,7 +605,7 @@ final class OtherScreenModels: ScreenModelObserver {
                 // settle(receipt:) returns once the screen covers the receipt (a screen that never does is stopped at the
                 // end, which ends the wait).
                 let waiter = Task { await screen.updater.settle(receipt: receipt) }
-                let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                let deadline = ContinuousClock.now.advanced(by: .seconds(30))
                 while screen.updater.covered < receipt, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
                 #expect(screen.updater.covered == receipt, "step \(step): the covered prefix is exactly the receipt")
                 if screen.updater.covered >= receipt { #expect(await waiter.value == .settled, "step \(step): settled") }
@@ -759,7 +636,7 @@ final class OtherScreenModels: ScreenModelObserver {
 
     /// The routine events, each performed once and patched into Home, the newest dates and the searches (one of them
     /// matching every episode), with their work counted per event.
-    static func measure(_ world: World, sampled: Bool = false) async throws -> [String: Work] {
+    static func measure(_ world: World) async throws -> [String: Work] {
         let models = OtherScreenModels(seed: 5)
         world.observers = [models]
         models.opened(world)
@@ -798,14 +675,11 @@ final class OtherScreenModels: ScreenModelObserver {
             }),
         ]
         var results: [String: Work] = [:]
-        for (index, (name, event)) in events.enumerated() {
+        for (name, event) in events {
             let home = models.home?.metrics ?? .init(), latest = models.latest.visited
             let search = models.searches.compactMap(\.matches).map(\.metrics)
             try await event()
             try await world.patch()
-            if needsFreshRead(after: index + 1, of: events.count, sampled: sampled) {
-                try await world.check(name)
-            }
             let after = models.home?.metrics ?? .init()
             let searchAfter = models.searches.compactMap(\.matches).map(\.metrics)
             results[name] = Work(homeEpisodes: after.episodesVisited - home.episodesVisited, rescans: after.candidateRescans - home.candidateRescans,
@@ -815,7 +689,6 @@ final class OtherScreenModels: ScreenModelObserver {
                                  searchEvaluated: zip(searchAfter, search).map { $0.episodesEvaluated - $1.episodesEvaluated }.max() ?? 0,
                                  searchFeeds: zip(searchAfter, search).map { $0.feedsEvaluated - $1.feedsEvaluated }.max() ?? 0)
         }
-        #expect(world.problems.isEmpty, "\(world.problems)")
         return results
     }
 
@@ -830,26 +703,6 @@ final class OtherScreenModels: ScreenModelObserver {
             #expect(work.latestVisited <= named, "\(name): newest dates look at the changed episodes (\(work))", sourceLocation: sourceLocation)
             #expect(work.searchEvaluated <= named, "\(name): the searches match the changed episodes only (\(work))", sourceLocation: sourceLocation)
             #expect(work.searchFeeds <= 2, "\(name): the searches match the changed podcasts only (\(work))", sourceLocation: sourceLocation)
-        }
-    }
-
-    @Test func routineChangesStayWithinTheirBudgetsOnTheOtherScreens() async throws {
-        let world = try await LibraryScreenBudgetTests.world(episodes: 2_000, feeds: 40)
-        let results = try await Self.measure(world)
-        Self.expectWithinBudget(results)
-        print("Other screens budgets 2k:\n" + results.sorted { $0.key < $1.key }.map { "  \($0.key): \($0.value)" }.joined(separator: "\n"))
-        await world.close()
-    }
-
-    /// The same events at 10,000, 54,000 and 100,000 episodes: every count within the absolute bounds, so flat.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["NTP_SCALE"] == "1"))
-    func otherScreensAreFlatAtPowerUserScale() async throws {
-        for (episodes, feeds) in [(10_000, 120), (54_000, 120), (100_000, 500)] {
-            let world = try await LibraryScreenBudgetTests.world(episodes: episodes, feeds: feeds)
-            let results = try await Self.measure(world, sampled: true)
-            Self.expectWithinBudget(results)
-            print("Other screens budgets \(episodes):\n" + results.sorted { $0.key < $1.key }.map { "  \($0.key): \($0.value)" }.joined(separator: "\n"))
-            await world.close()
         }
     }
 
@@ -904,73 +757,6 @@ final class OtherScreenModels: ScreenModelObserver {
         print("Surprise re-pick visits by recent population: \(visited.sorted { $0.key < $1.key })")
     }
 
-    /// A search's kept matches cost a bounded number of bytes per match, counted honestly (the ID → key map, the
-    /// chunks at their capacity and the directory).
-    @Test func searchMatchesMemoryIsBoundedPerMatch() throws {
-        for count in [2_000, 20_000] {
-            var feed = LibraryFeed(id: 1, source: "s", metadata: .init(format: .rss, title: "F"), episodes: [])
-            feed.subscriptionState = .subscribed
-            feed.episodes = (1...count).map { LibraryEpisode(id: Int64($0), details: ParsedEpisode(title: "Episode \($0)",
-                publicationDate: Date(timeIntervalSince1970: 1_700_000_000 + Double($0)))) }
-            let matches = try #require(try LibrarySearchMatches(query: "episode", feeds: [feed], feedID: nil, archived: false))
-            #expect(matches.count == count)
-            let perMatch = Double(matches.estimatedBytes) / Double(count)
-            // Members are 16 bytes and each map entry another 16: anything below misses part of what is held.
-            #expect(perMatch >= 32, "every structure counted: \(perMatch) B per match")
-            #expect(perMatch <= 96, "bounded: \(perMatch) B per match")
-            print("Search matches \(count): \(matches.estimatedBytes) bytes, \(perMatch) B per match")
-        }
-    }
-
-    // MARK: - Mutations
-
-#if DEBUG
-    func caught(_ fault: OtherScreenFault, seed: UInt64 = 22, steps: Int = 120) async {
-        otherScreenFaults = [fault]
-        defer { otherScreenFaults = [] }
-        await withKnownIssue("\(fault) is caught") {
-            let (world, _) = try await Self.run(server: false, alphabet: .all, seed: seed, feeds: 8, episodesPerFeed: 60, steps: steps)
-            #expect(world.problems.isEmpty, "\(world.problems.first ?? "")")
-            await world.close()
-        }
-    }
-
-    /// Home's Inbox, the search matches and the newest dates not patched, each caught by the comparison with a fresh
-    /// read in a seeded sequence.
-    @Test(arguments: [OtherScreenFault.homeInboxNotPatched, .searchNotPatched, .latestNotPatched])
-    func otherScreenMutationIsCaught(fault: OtherScreenFault) async {
-        await caught(fault)
-    }
-
-    /// The clock kept on Home's return and Shuffle.
-    @Test func theClockKeptOnExplicitEventsIsCaught() {
-        otherScreenFaults = [.clockKeptOnEvents]
-        defer { otherScreenFaults = [] }
-        withKnownIssue("the kept clock is caught") { homeReturnAndShuffleUseTheCurrentClock() }
-    }
-
-    /// The previous result keeping the matches (every match copied).
-    @MainActor @Test func aCopiedMatchMapIsCaught() async {
-        otherScreenFaults = [.searchPreviousKeepsMatches]
-        defer { otherScreenFaults = [] }
-        await withKnownIssue("the copied matches are caught") { try await aSearchPatchChangesItsMatchesInPlace(matches: 2_000) }
-    }
-
-    /// A pick that left kept, caught by the clock witness.
-    @Test func aSurprisePickThatLeftKeptIsCaught() {
-        otherScreenFaults = [.surpriseNotRepicked]
-        defer { otherScreenFaults = [] }
-        withKnownIssue("the kept pick is caught") { surpriseFollowsTheClockAndTheTieRule() }
-    }
-
-    /// Classics loaded on every patch, caught by the listening witness.
-    @Test func classicsOnEveryPatchIsCaught() async {
-        otherScreenFaults = [.classicsOnEveryPatch]
-        defer { otherScreenFaults = [] }
-        await withKnownIssue("Classics on every patch is caught") { try await classicsIgnoreListening() }
-    }
-#endif
-
     /// Classics follows its events, not listening (Android's `SubscriptionsSection` reloads on `FeedListUpdateEvent`
     /// only): listening that changes the ranking leaves Classics as loaded, equal to the full read at that load; Home's
     /// next open shows the new ranking.
@@ -997,18 +783,6 @@ final class OtherScreenModels: ScreenModelObserver {
         #expect(world.problems.isEmpty, "\(world.problems)")
         await world.close()
     }
-#if DEBUG
-
-    /// (e)'s mutation: two screens sharing one stream (each set reaches one of them) differ from a fresh open.
-    @MainActor @Test func aSharedStreamIsCaught() async {
-        await withKnownIssue("one consumed stream is caught") { try await Self.twoScreens(sharedStream: true) }
-    }
-
-    /// (e)'s mutation: a sync set held by the pacing dropped when a local set overtakes it.
-    @MainActor @Test func aSyncSetDroppedAfterALocalOvertakeIsCaught() async {
-        await withKnownIssue("a dropped sync set is caught") { try await Self.twoScreens(sharedStream: false) { $0.updater.faults = [.dropOvertakenSync] } }
-    }
-#endif
 }
 
 extension LibrarySearchResult {

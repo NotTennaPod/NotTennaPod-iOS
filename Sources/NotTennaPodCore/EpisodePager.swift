@@ -63,8 +63,7 @@ public struct EpisodePagerModel: Equatable, Sendable {
         step(Self.step(for: drag, rightToLeft: rightToLeft))
     }
 
-    /// The page's horizontal slot from the left edge: list order in left-to-right, mirrored in right-to-left.
-    public func visualSlot(of page: Int, rightToLeft: Bool) -> Int { rightToLeft ? count - 1 - page : page }
+    /// The page at a horizontal slot from the left edge: list order in left-to-right, mirrored in right-to-left.
     public func page(atVisualSlot slot: Int, rightToLeft: Bool) -> Int {
         min(max(0, rightToLeft ? count - 1 - slot : slot), count - 1)
     }

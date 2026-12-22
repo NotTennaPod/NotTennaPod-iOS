@@ -16,7 +16,7 @@ import Testing
 #endif
     }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }
@@ -37,7 +37,7 @@ import Testing
         return (samples, samples.count, channels, rate)
     }
 
-    @Test(arguments: names, ["download", "download.media", "download.wrong", "download.mp3"])
+    @Test(arguments: zip(names, ["download", "download.media", "download.wrong", "download.mp3", "download", "download.media", "download.wrong", "download.mp3", "download", "download.media"]))
     func downloadedFilesUseContentAndCompleteThroughCoordinator(name: String, filename: String) async throws {
         let root = URL.temporaryDirectory.appendingPathComponent("file-routing-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -81,7 +81,7 @@ import Testing
         #expect(duration > 0 && duration < 31000 && !FileManager.default.fileExists(atPath: cache.path))
         try await player.play()
         let output = try #require(outputs.values.first)
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while player.phase != .idle, player.phase != .failed, ContinuousClock.now < deadline {
             if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()

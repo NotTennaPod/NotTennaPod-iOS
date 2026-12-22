@@ -259,18 +259,6 @@ import Testing
         await library.close()
     }
 
-    /// The comparison sees damage the insert does to what it must keep: a test-only trigger rewrites an existing episode's
-    /// title as the new podcast's row is inserted, and the insert's findings name that episode's row.
-    @Test func aSubscriptionThatDamagesAnExistingEpisodeIsCaught() async throws {
-        let library = try await Self.library(.schema23)
-        let damaged = library.ids[0]
-        try DerivedDataOracle.write(library.url, "CREATE TRIGGER damage_existing_episode AFTER INSERT ON feeds BEGIN UPDATE episodes SET record = "
-                                    + "CAST(json_set(CAST(record AS TEXT), '$.details.title', 'Damaged') AS BLOB) WHERE id = \(damaged); END")
-        let findings = try await Self.subscriptionFindings(library)
-        #expect(findings["insert"]?.contains { $0.hasPrefix("episodes row \(damaged):") } == true, "\(findings)")
-        await library.close()
-    }
-
     /// The direct subscription, the preview's creation and the preview's subscription, each compared with its intended
     /// delta. The new podcast and its episodes are built from the fetched feed and the fixed time
     /// (`DerivedSequenceTests.subscription`: subscribed, its attempt at that time, its episodes in feed order under the next

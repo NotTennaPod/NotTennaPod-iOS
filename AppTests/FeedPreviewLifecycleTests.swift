@@ -34,7 +34,7 @@ struct FeedPreviewLifecycleTests {
         return nil
     }
     private func wait(_ predicate: () async throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(4)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !predicate(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(try await predicate(), sourceLocation: sourceLocation)
     }

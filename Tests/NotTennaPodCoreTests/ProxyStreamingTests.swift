@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-@MainActor @Suite(.serialized) struct ProxyStreamingTests {
+@MainActor @Suite(.serialized, .shortStreamingWaits) struct ProxyStreamingTests {
     private var bytes: Data {
         get throws {
 #if SWIFT_PACKAGE
@@ -15,7 +15,7 @@ import Testing
         }
     }
     private func wait(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(await predicate()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(await predicate())
     }

@@ -6,14 +6,9 @@ import UserNotifications
 // route a tapped "Episode download failed" notification takes.
 extension AppDelegate {
     /// One application-wide owner, so a failure is shown once even with several scenes.
-    func startDownloadErrorDelivery(_ downloads: DownloadCoordinator, directory: URL) {
-        var center: any SynchronizationNotificationCenter = UNUserNotificationCenter.current()
-#if DEBUG
-        let recorder = NotificationRecorder.make(directory: directory)
-        if let recorder { center = recorder }
-#endif
+    func startDownloadErrorDelivery(_ downloads: DownloadCoordinator) {
         let preferences = notificationPreferences
-        let delivery = DownloadErrorDelivery(center: center, text: .init(
+        let delivery = DownloadErrorDelivery(center: UNUserNotificationCenter.current(), text: .init(
                 retrying: Appearance.text("download_error_retrying"), notRetrying: Appearance.text("download_error_not_retrying"),
                 notificationTitle: Appearance.text("episode_download_failed"),
                 notificationBody: Appearance.text("download_error_tap_for_details")),
@@ -26,12 +21,7 @@ extension AppDelegate {
             for await event in events {
                 guard !Task.isCancelled else { return }
                 guard case .attemptFailed(let report) = event else { continue }
-                let outcome = await delivery.deliver(report)
-#if DEBUG
-                recorder?.record(outcome, report: report)
-#else
-                _ = outcome
-#endif
+                _ = await delivery.deliver(report)
             }
         }
     }

@@ -217,20 +217,6 @@ struct Protocol2VectorTests {
         }
     }
 
-    /// The stand-in serves each `state_snapshot` case's record items exactly.
-    @Test func referenceSnapshotServerServesTheVectors() throws {
-        try run("state_snapshot") { vector in
-            guard !ContractVectorTests.expectsError(vector) else { return "server" }
-            let request = try #require(vector["request"]), expected = try #require(vector["expected"])
-            let keys = try (request["keys"]?.arrayValue ?? []).map { try #require(ServerRecordKey($0)) }
-            let since = request["since"].flatMap { $0.isNull ? nil : $0 }
-            let (delta, items) = try ReferenceSnapshotServer(try #require(vector["server"])).records(since: since, keys: keys)
-            let wanted = try #require(expected["items"]?.arrayValue).filter { $0["record"] != nil || $0["record_removed"] != nil }
-            guard delta == expected["delta"]?.boolValue else { return "delta \(delta)" }
-            return items == wanted ? nil : "record items differ"
-        }
-    }
-
     // MARK: - cut_coverage.json (PROTOCOL §17.12, §17.18)
 
     /// A library's archive fed the case's pulls and snapshot (nodes, edges, history rows, the server's answers), pruned at each

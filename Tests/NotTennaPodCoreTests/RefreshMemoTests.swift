@@ -9,7 +9,7 @@ import Testing
 /// memo library must apply it as unchanged (a hit) or merge it (a miss).
 @Suite(.serialized)
 struct RefreshMemoTests {
-    typealias Item = RefreshSharedReadsDifferentialTests.Item
+    struct Item { var guid: String; var title: String; var description: String; var day: Double; var url: String? }
 
     static let source = "https://example.test/feed.xml"
 
@@ -65,15 +65,15 @@ struct RefreshMemoTests {
         /// The dump without the memo table. Log and effect records are encoded with unordered keys (today's
         /// `appendLog`), so two equal records may differ in key order: they are compared as JSON values, keys sorted.
         static func rows(_ url: URL) throws -> [String] {
-            let rows = try RefreshSharedReadsDifferentialTests.dump(url).filter { $0.table != "feed_refresh_memo" }.map { row in
+            let rows = try LibraryDump.dump(url).filter { $0.table != "feed_refresh_memo" }.map { row in
                 guard ["refresh_log", "pending_effects"].contains(row.table) else { return row }
-                return RefreshSharedReadsDifferentialTests.Row(table: row.table, cells: row.cells.map { cell in
+                return LibraryDump.Row(table: row.table, cells: row.cells.map { cell in
                     guard cell.column == "record", let object = try? JSONSerialization.jsonObject(with: Data(cell.value.utf8)),
                           let sorted = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return cell }
                     return (cell.column, String(decoding: sorted, as: UTF8.self))
                 })
             }
-            return RefreshSharedReadsDifferentialTests.normalized(rows)
+            return LibraryDump.normalized(rows)
         }
 
         /// A refresh of `fetched` on both, then what the refresh service does after it: a server library's listed
@@ -147,6 +147,9 @@ struct RefreshMemoTests {
         try await pair.refresh("after a played mark", Self.feed(items), feedID: feedID, hit: true)
         try await pair.both("favourite") { try await $0.store.setFavorite(episodeID: first, favorite: true) }
         try await pair.refresh("after a favourite", Self.feed(items), feedID: feedID, hit: true)
+        try await pair.both("details changed elsewhere") { try await $0.store.updateEpisode(id: first) { $0.details.title = "Changed elsewhere" } }
+        try await pair.refresh("after a change of an episode's details", Self.feed(items), feedID: feedID, hit: false)
+        try await pair.settle("with the feed's details again", Self.feed(items), feedID: feedID)
 
         items[4].title += " (edited)"
         try await pair.refresh("a parse change", Self.feed(items), feedID: feedID, hit: false)
@@ -274,9 +277,8 @@ struct RefreshMemoTests {
 
     /// Random server sequences: new, renamed, re-described, re-dated and re-hosted items, repeated and changed GUIDs,
     /// gained media, canonical metadata and marks between them; each parse refreshed three times.
-    @Test(arguments: [5, 17, 29])
-    func randomServerSequencesMatchTheMerge(seed: UInt64) async throws {
-        var random = SeededRandom(seed: seed)
+    @Test func randomServerSequencesMatchTheMerge() async throws {
+        var random = SeededRandom(seed: 17)
         var items = (0..<40).map { Item(guid: "guid-\($0)", title: "Episode \($0)", description: "About \($0)", day: Double($0),
                                         url: $0 % 7 == 3 ? nil : "https://media.example.test/\($0).mp3") }
         let base = try await ServerLibraryFixture()

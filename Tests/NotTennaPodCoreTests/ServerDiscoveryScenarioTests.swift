@@ -80,14 +80,23 @@ import Testing
         while clock.now < end {
             for phone in phones { await phone.exchange() }
             if try await condition() { return }
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(10))
         }
         throw HarnessError.server("\(label): the condition never held")
     }
 
-    /// Asks the server to fetch the podcast now (as pull to refresh does, PROTOCOL §9).
+    /// The server fetches the podcast now (as pull to refresh asks, PROTOCOL §9.6), and has recorded what it found.
     static func serverRefresh(_ phone: ExchangePhone, podcast: String) async throws {
-        _ = try await phone.transport.server.send("POST", "v1/refresh", body: ["podcast_id": .string(podcast)])
+        let client = NTPClient(base: phone.installation.client.base, token: phone.installation.client.token, protocolVersion: 2)
+        let asked = try await client.send("POST", "v1/refresh", ["podcast_id": .string(podcast)])
+        let request = try #require(asked["podcasts"]?.arrayValue?.first?["request_seq"]?.integerValue)
+        let clock = ContinuousClock(), end = clock.now.advanced(by: .seconds(60))
+        while clock.now < end {
+            let status = try await client.send("GET", "v1/refresh?podcast_id=\(podcast)")["podcasts"]?.arrayValue?.first
+            if status?["merged_into"]?.stringValue != nil || (status?["done_seq"]?.integerValue ?? 0) >= request { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw HarnessError.server("the server's fetch of \(podcast) never ended")
     }
 
     static func admission(_ phone: ExchangePhone, _ episode: String) throws -> ContractJSON? {
@@ -131,7 +140,7 @@ import Testing
             switch first {
             case "server":
                 try await Self.serverRefresh(a, podcast: podcast)
-                try await Self.exchange(until: { try Self.admission(a, wire) != nil }, [a], label: "server admission")
+                await a.exchange()
             case "C": await c.exchange(); await a.exchange()
             case "A-crash":
                 await a.engine.setCrashPoint(ServerExchangePushPullTests.crashOnce(at: "push.response"))
@@ -350,7 +359,7 @@ import Testing
     /// 17 (hosting move) and 18. Every GUID and enclosure changes but titles and dates stay: the phone files nothing
     /// (a probable GUID change) and the server's merge keeps the listening state and the download; where the rule does
     /// not hold (a changed title) the episodes stay separate. The phone first or the server first.
-    @Test(arguments: [true, false]) func scenario17And18AHostingMoveKeepsTheListeningState(_ phoneFirst: Bool) async throws {
+    @Test(.changeOracle, arguments: [true, false]) func scenario17And18AHostingMoveKeepsTheListeningState(_ phoneFirst: Bool) async throws {
         try await ExchangeWorld.run { world in
             Self.serve(world, "/host.xml", "Host", Self.items("old", 1...3))
             let a = try await world.attach("A")
@@ -600,7 +609,7 @@ import Testing
     /// then lists an older occurrence of the GUID with another enclosure, and the server's dispute gives the older one
     /// the GUID's identity and the later one `rss-guid+enclosure`. The phone's row, its file and state, become the later
     /// release's; the older release gets a row of its own, without the file; every device converges.
-    @Test func aRetrospectiveDisputeKeepsTheFileOnItsRelease() async throws {
+    @Test(.changeOracle) func aRetrospectiveDisputeKeepsTheFileOnItsRelease() async throws {
         try await ExchangeWorld.run { world in
             let later = Item(guid: "rd", title: "Later", day: 30, enclosure: "https://media.example/rd-later.mp3")
             Self.serve(world, "/rd.xml", "RD", Self.items("rd", 1...3) + [later])
@@ -731,7 +740,7 @@ import Testing
     /// A feed whose permanent redirect lands on another subscribed podcast's URL: the server merges it into the podcast
     /// created first (PROTOCOL §9.7); every phone shows one podcast, with the merged one's state, download and device settings,
     /// and nothing is played or lost.
-    @Test func aRedirectOntoAnotherPodcastsURLMergesThem() async throws {
+    @Test(.changeOracle) func aRedirectOntoAnotherPodcastsURLMergesThem() async throws {
         try await ExchangeWorld.run { world in
             let items = Self.items("pm", 1...3)
             Self.serve(world, "/pm-a.xml", "Merge", items)

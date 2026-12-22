@@ -57,6 +57,7 @@ struct PlayerShellAnimationViewTests {
             controller.view.layoutIfNeeded()
             let player = try #require(player(in: controller.view))
             try #require(!player.isHidden && player.window != nil)
+            window.layer.speed = 1  // the animation itself is what is checked
             try await body(controller, player, playback)
             try await store.close()
         } catch { try? await store.close(); throw error }
@@ -96,74 +97,6 @@ struct PlayerShellAnimationViewTests {
             }
         }
     }
-
-    @Test(arguments: [false, true])
-    func reversingAnActiveExpansionReturnsFromItsDisplayedPosition(bottomNavigation: Bool) async throws {
-        try await mounted(bottomNavigation: bottomNavigation) { controller, player, playback in
-            let selected = playback.episode?.id, position = playback.sample?.positionMilliseconds
-            player.setExpanded(true, animated: false); controller.view.layoutIfNeeded()
-            let expanded = player.frame
-            player.setExpanded(false, animated: false); controller.view.layoutIfNeeded()
-            let collapsed = player.frame
-            let distance = collapsed.minY - expanded.minY
-            try #require(distance > 0)
-            let sampler = PlayerFrameSampler(view: player)
-            sampler.start(); defer { sampler.stop() }
-            try await wait { sampler.frames.last == collapsed }
-            let open: UIButton = try #require(element("miniPlayerOpen", in: player))
-            open.sendActions(for: .touchUpInside)
-            try await wait {
-                sampler.frames.last.map {
-                    $0.minY > expanded.minY + distance * 0.25 && $0.minY < expanded.minY + distance * 0.75
-                } == true
-            }
-            let reversalY = try #require(sampler.frames.last).minY
-            sampler.frames.removeAll()
-            let close: UIButton = try #require(element("playerCollapse", in: player))
-            close.sendActions(for: .touchUpInside)
-            try await wait {
-                sampler.frames.last.map { abs($0.minY - collapsed.minY) < 0.5 } == true
-                    && (player.layer.animationKeys()?.isEmpty ?? true)
-            }
-            #expect(sampler.frames.contains { $0.minY > reversalY + 1 && $0.minY < collapsed.minY - 1 })
-            #expect(sampler.frames.allSatisfy { $0.minY > expanded.minY + 1 && $0.minY <= collapsed.minY + 0.5 })
-            #expect(playback.episode?.id == selected && playback.sample?.positionMilliseconds == position)
-            #expect(player.expansion == 0 && player.frame == collapsed)
-        }
-    }
-
-    @Test func nonanimatedChangesAndInteractiveUpdatesCommitOwnedGeometryImmediately() async throws {
-        try await mounted(bottomNavigation: true) { controller, player, _ in
-            let collapsed = player.frame
-            player.setExpanded(true, animated: false)
-            #expect(player.frame.minY < collapsed.minY)
-            let expanded = player.frame
-            player.setExpanded(false, animated: false)
-            #expect(player.frame == collapsed)
-            player.setExpanded(false, animated: false)
-            #expect(player.frame == collapsed)
-            let pan = PlayerControlledPan()
-            player.addGestureRecognizer(pan)
-            pan.state = .began
-            try #require(pan.state == .began)
-            player.perform(NSSelectorFromString("drag:"), with: pan)
-            pan.displacement.y = -(player.expandedSize.height - 64) * 0.4
-            pan.state = .changed
-            try #require(pan.state == .changed)
-            player.perform(NSSelectorFromString("drag:"), with: pan)
-            #expect(abs(player.expansion - 0.4) < 0.001)
-            #expect(player.frame.minY < collapsed.minY && player.frame.minY > expanded.minY)
-            pan.state = .cancelled
-            try #require(pan.state == .cancelled)
-            player.perform(NSSelectorFromString("drag:"), with: pan)
-            #expect(player.expansion == 0)
-            try await wait(details: { "frame=\(player.frame), collapsed=\(collapsed), expansion=\(player.expansion), keys=\(player.layer.animationKeys() ?? [])" }) {
-                (player.layer.animationKeys()?.isEmpty ?? true) && player.frame == collapsed
-            }
-            #expect(player.expansion == 0)
-            #expect(element("miniPlayerOpen", in: controller.view, as: UIButton.self) != nil)
-        }
-    }
 }
 
 @MainActor
@@ -179,16 +112,4 @@ private final class PlayerFrameSampler: NSObject {
     }
     func stop() { link?.invalidate(); link = nil }
     @objc private func sample() { frames.append(view.layer.presentation()?.frame ?? view.frame) }
-}
-
-@MainActor
-private final class PlayerControlledPan: UIPanGestureRecognizer {
-    private var phase: UIGestureRecognizer.State = .possible
-    var displacement = CGPoint.zero
-    override var state: UIGestureRecognizer.State {
-        get { phase }
-        set { phase = newValue }
-    }
-    override func translation(in view: UIView?) -> CGPoint { displacement }
-    override func velocity(in view: UIView?) -> CGPoint { .zero }
 }

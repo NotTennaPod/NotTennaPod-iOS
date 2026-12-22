@@ -479,23 +479,14 @@ import Testing
     }
 }
 
-/// A server library never has reconciliation state, against the real server.
-@Suite(.serialized) struct StandaloneParseUpgradeServerLibraryTests {
-    typealias Upgrade = StandaloneParseUpgradeTests
-
-    /// A server library never has reconciliation state: both tables empty after its migration and after Force full
-    /// synchronization's reprojection, against the real server (nothing seeded, nothing copied).
+@Suite struct StandaloneParseUpgradeServerLibraryTests {
+    /// A server library never has reconciliation state: both tables stay empty through its subscriptions and refreshes.
     @Test func aServerLibraryNeverHasReconciliationState() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, _, _, _) = try await ServerExchangeFullSyncTests.world(world)
-            func counts() throws -> [[String?]] {
-                try ServerLibraryFixture.rows(at: a.location.database,
-                    "SELECT (SELECT count(*) FROM legacy_parse_episodes), (SELECT count(*) FROM episode_encounter_keys)")
-            }
-            #expect(try counts() == [["0", "0"]], "after the migration")
-            let report = await a.engine.exchange(full: true)
-            #expect(report.reprojected && report.error == nil, "\(String(describing: report.error))")
-            #expect(try counts() == [["0", "0"]], "after Force full synchronization")
-        }
+        let fixture = try await ServerLibraryFixture()
+        let registered = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched(count: 5))
+        _ = try await fixture.store.applyRefresh(ServerLibraryFixture.fetched(count: 6), feedID: registered.feed.id,
+                                                 options: .init(now: ServerLibraryFixture.now.addingTimeInterval(86_400)))
+        #expect(try fixture.rows("SELECT (SELECT count(*) FROM legacy_parse_episodes), (SELECT count(*) FROM episode_encounter_keys)") == [["0", "0"]])
+        await fixture.close()
     }
 }

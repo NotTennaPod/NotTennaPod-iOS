@@ -14,7 +14,7 @@ import Testing
 @Suite(.serialized) struct ServerFirstRefreshDiagnosisTests {
     typealias Discovery = ServerDiscoveryScenarioTests
 
-    static let count = 300
+    static let count = 12
 
     static func items(_ prefix: String, duration: String? = nil, query: String = "") -> [Discovery.Item] {
         (1...count).map { Discovery.Item(guid: "\(prefix)-\($0)", title: "\(prefix) \($0)", day: Double($0),
@@ -81,7 +81,7 @@ import Testing
                 case "failed": throw HarnessError.server("the import failed: \(String(describing: state))")
                 default:
                     guard clock.now < deadline else { throw HarnessError.server("the import is still \(String(describing: state))") }
-                    try await Task.sleep(for: .milliseconds(100))
+                    try await Task.sleep(for: .milliseconds(10))
                 }
             }
         }

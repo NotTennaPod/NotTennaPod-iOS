@@ -46,13 +46,6 @@ enum ParityDates {
         let text = try work.copy(units)
         return try DateParser(work: work, now: now).parse(text)
     }
-
-    /// DateUtils.parse with its weekday retry taken literally: each retry starts again from the RFC 822 pattern on
-    /// the cleaned-up text after the first comma, and cleans it up again. Quadratic in the number of leading words;
-    /// the reference the linear retry of `parse` is tested against. Never cancelled.
-    static func dateUtilsParseRenormalizing(_ s: String, now: Int64) throws -> Int64? {
-        try DateParser(work: DateWork(cancellation: nil), now: now).parseRenormalizing(Array(s.utf16))
-    }
 }
 
 /// A parse's step counting against the feed parse's cancellation; without one it neither counts nor asks.
@@ -118,19 +111,6 @@ final class DateParser {
                 try work.step()
                 start += 1
             }
-        }
-    }
-
-    /// The parse with DateUtils' retry as written: every retry from the start, on the text after the first comma.
-    func parseRenormalizing(_ input: [UInt16]) throws -> Int64? {
-        var input = input
-        while true {
-            if let ms = try rfc822(input) { return ms }
-            let text = try normalize(input)
-            if let ms = try fallback(text, from: 0) { return ms }
-            guard let comma = try weekdayWord(text, from: 0),
-                  !text[(comma + 2)...].contains(where: DateCharacters.isLineTerminator) else { return nil }
-            input = Array(text[(comma + 1)...])
         }
     }
 }

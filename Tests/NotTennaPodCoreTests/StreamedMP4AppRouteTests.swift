@@ -72,7 +72,7 @@ import Testing
         let transport = try #require(transports.last)
         // Present the written audio 20 ms at a time, reading the media position shown at each step.
         var shown: [Int64] = [], presented: Int64 = 0
-        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
             // A renderer's clock runs only while it plays (the output pauses it to rebuffer).
             if transport.playing, presented < session.writtenFrames {

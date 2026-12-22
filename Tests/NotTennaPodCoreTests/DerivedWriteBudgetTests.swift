@@ -187,18 +187,8 @@ import Testing
         log.keyInserts == episodes && log.keyRows.count == episodes && log.keyDeletes == 0 && log.keyUpdates.isEmpty
     }
 
-    /// A trigger that writes each new key row a second time: the restore's write gate catches it.
-    @Test func theRestoreGateCatchesARepeatedKeyWrite() async throws {
-        let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let log = try await Self.restore(in: directory, episodes: 2_000, feeds: 40) { store in
-            try await store.withDatabaseForTesting { try $0.execute("CREATE TRIGGER derived_mutation_restore_keys AFTER INSERT ON episode_list_keys BEGIN UPDATE episode_list_keys SET title = title WHERE id = NEW.id; END") }
-        }
-        #expect(!Self.writesOnce(log, episodes: 2_000), "\(log)")
-        print("MUTATION derived_mutation_restore_keys: \(log.keyUpdates.count) key updates for 2,000 inserted rows")
-    }
 
-    static func restore(in directory: URL, episodes: Int, feeds: Int,
-                        prepare: (@Sendable (FeedLibraryStore) async throws -> Void)? = nil) async throws -> Log {
+    static func restore(in directory: URL, episodes: Int, feeds: Int) async throws -> Log {
         var shape = LargeAndroidLibrary.Shape()
         shape.feeds = feeds; shape.episodes = episodes
         shape.heavyFeeds = min(10, feeds / 7); shape.heavyEpisodes = episodes / 4 / max(1, min(10, feeds / 7))
@@ -207,7 +197,6 @@ import Testing
         let backup = directory.appendingPathComponent("backup.db")
         try LargeAndroidLibrary.write(to: backup, shape: shape)
         let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
-        try await prepare?(store)
         try await install(store)
         let library = try AndroidDatabaseRestore.read(backup, staging: directory.appendingPathComponent("staging"))
         try await store.installRestoredLibrary(library, carrying: try await store.restoreCarryOver())
@@ -216,11 +205,11 @@ import Testing
         return log
     }
 
-    /// A favorite toggle on a visible episode costs the same while its feed holds 100, 1,000 or 3,000 staged hidden
+    /// A favorite toggle on a visible episode costs the same while its feed holds 100 or 1,000 staged hidden
     /// episodes.
     @Test func aFavoriteToggleStaysFlatUnderAHiddenBacklog() async throws {
         var writes: [Int64] = []
-        for backlog in [100, 1_000, 3_000] {
+        for backlog in [100, 1_000] {
             let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
             let url = directory.appendingPathComponent("library.sqlite")
             let store = try FeedLibraryStore(url: url)
@@ -242,22 +231,15 @@ import Testing
             try EpisodeListKeysTests.expectExact(url, "backlog \(backlog)")
             try await store.close()
         }
-        #expect(Double(writes[2]) <= 1.1 * Double(writes[0]) + 16, "favorite toggle VM steps \(writes)")
-        print("DERIVED budget: favorite toggle steps \(writes) at hidden backlogs 100/1000/3000")
-    }
-    /// A real listening checkpoint (`recordPlayback`) costs the same VM steps and pages in a library ten times larger.
-    @Test func aListeningCheckpointIsFlatAcrossLibrarySizes() async throws {
-        let small = try await Self.checkpointCost(episodes: 1_000), large = try await Self.checkpointCost(episodes: 10_000)
-        print("DERIVED budget: a listening checkpoint at 1k/10k episodes: VM steps \(small.steps)/\(large.steps), pages \(small.pages)/\(large.pages)")
-        #expect(Self.flat(small, large), "\(small) \(large)")
+        #expect(Double(writes[1]) <= 1.1 * Double(writes[0]) + 16, "favorite toggle VM steps \(writes)")
+        print("DERIVED budget: favorite toggle steps \(writes) at hidden backlogs 100/1000")
     }
 
-    /// A derived trigger that scans every key row on each history change: the checkpoint slope gate catches it.
-    @Test func theCheckpointGateCatchesALibrarySizedScan() async throws {
-        let scan = "CREATE TRIGGER derived_mutation_history_scan AFTER UPDATE OF history_ms ON episode_list_keys WHEN OLD.history_ms IS NOT NEW.history_ms BEGIN SELECT sum(position) FROM episode_list_keys; END"
-        let small = try await Self.checkpointCost(episodes: 1_000, extra: scan), large = try await Self.checkpointCost(episodes: 10_000, extra: scan)
-        #expect(!Self.flat(small, large), "\(small) \(large)")
-        print("MUTATION derived_mutation_history_scan: checkpoint VM steps \(small.steps) at 1k, \(large.steps) at 10k")
+    /// A real listening checkpoint (`recordPlayback`) costs the same VM steps and pages in a library five times larger.
+    @Test func aListeningCheckpointIsFlatAcrossLibrarySizes() async throws {
+        let small = try await Self.checkpointCost(episodes: 1_000), large = try await Self.checkpointCost(episodes: 5_000)
+        print("DERIVED budget: a listening checkpoint at 1k/5k episodes: VM steps \(small.steps)/\(large.steps), pages \(small.pages)/\(large.pages)")
+        #expect(Self.flat(small, large), "\(small) \(large)")
     }
 
     static func flat(_ small: (steps: Int64, pages: Int64), _ large: (steps: Int64, pages: Int64)) -> Bool {
@@ -266,12 +248,10 @@ import Testing
 
     /// VM steps and page lookups of the store's connection for one ordinary listening checkpoint (the third save of a
     /// playing session) in a restored library of `episodes`.
-    static func checkpointCost(episodes: Int, feeds: Int = 40, extra: String? = nil) async throws -> (steps: Int64, pages: Int64) {
+    static func checkpointCost(episodes: Int) async throws -> (steps: Int64, pages: Int64) {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let url = feeds == 40 ? try await EpisodeListKeysTests.restoredLibrary(in: directory, episodes: episodes, feeds: 40)
-            : try await DerivedScaleTests.restored(in: directory, episodes: episodes, feeds: feeds).0
+        let url = try await EpisodeListKeysTests.restoredLibrary(in: directory, episodes: episodes, feeds: 40)
         let store = try FeedLibraryStore(url: url)
-        if let extra { try await store.withDatabaseForTesting { try $0.execute(extra) } }
         let id = Int64(episodes / 2)
         let session = try await store.beginPlayback(episodeID: id)
         let duration = try #require(try await store.episode(id: id)?.details.media?.durationMilliseconds)

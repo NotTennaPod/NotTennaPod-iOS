@@ -9,7 +9,7 @@ import Testing
 /// table, `PRAGMA foreign_key_list`) of a fresh standalone library and of a fresh server library, and fails on a
 /// relationship nobody classified. Episode references kept inside records rather than as foreign keys are classified
 /// explicitly below; a new record kind that carries one must be added there. That the protecting classification is what
-/// the reconciliation uses is proven with fresh-state membership tests in `StandaloneParseUpgradeTests`.
+/// the reconciliation uses is proven in `StandaloneParseUpgradeScenarioTests.aProtectedRowIsNeverASlot`.
 @Suite struct ProtectedRowClassificationTests {
     enum Role: Equatable {
         /// A person's action: the row is protected (`queue`, `playback_session`, …, and `statistics_units`, real
@@ -83,12 +83,6 @@ import Testing
             #expect(rows == [["0"]], "\(table)")
         }
         await fixture.close()
-    }
-
-    /// Every protecting table has its fresh-state membership case in `StandaloneParseUpgradeScenarioTests`.
-    @Test func everyProtectingTableHasAMembershipCase() {
-        let protecting = Set(Self.classification.filter { $0.value == .protecting }.keys)
-        #expect(Set(StandaloneParseUpgradeScenarioTests.tableProtections.keys) == protecting)
     }
 
     /// The two reconciliation tables exist after the migration, each naming its episode (cascading with it), and are

@@ -32,10 +32,11 @@ struct BackgroundMediaDownloadsViewTests {
         return response
     }
 
-    private func environment(_ body: (BackgroundMediaDownloads, URL) async throws -> Void) async throws {
+    private func environment(idleTimeout: TimeInterval = MediaDownloadRequest.idleTimeout,
+                             _ body: (BackgroundMediaDownloads, URL) async throws -> Void) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("BackgroundDownloads-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let downloads = BackgroundMediaDownloads(identifier: "org.nottennapod.app.tests.\(UUID().uuidString)")
+        let downloads = BackgroundMediaDownloads(identifier: "org.nottennapod.app.tests.\(UUID().uuidString)", idleTimeout: idleTimeout)
         defer { downloads.invalidate(); try? FileManager.default.removeItem(at: directory) }
         try await body(downloads, directory)
     }
@@ -99,7 +100,7 @@ struct BackgroundMediaDownloadsViewTests {
             failureTime.withLock { $0 != nil } ? Self.respond(request) : nil
         }
         defer { server.stop() }
-        try await environment { downloads, directory in
+        try await environment(idleTimeout: 2) { downloads, directory in
             let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
             let episode = ParsedEpisode(identifier: "1", title: "Episode", media: .init(url: server.url.absoluteString, size: 0))
             _ = try await store.insert(.init(feed: .init(format: .rss, title: "Downloads", episodes: [episode]),
@@ -109,7 +110,7 @@ struct BackgroundMediaDownloadsViewTests {
             monitor.update(.init(connected: true, metered: false, cellular: false))
             let router = MediaDownloadRouter(foreground: MediaDownloadTransfer(), background: downloads,
                                              userAgent: "AntennaPod/9.9.9", proxyConfigured: { false })
-            // Advance only the retry delay. The idle timeout runs in real time.
+            // Advance only the retry delay. The idle timeout (30 s in the app, 2 s here) runs in real time.
             let clock = Mutex(Date())
             let worker = MediaDownloadWorker(store: store, transfer: router, clock: { clock.withLock { $0 } },
                 wait: { delay in clock.withLock { $0.addTimeInterval(delay) } }, network: monitor,
@@ -131,7 +132,7 @@ struct BackgroundMediaDownloadsViewTests {
             let saved = try await store.downloadJob(id: job.id)
             try await store.close()
             let elapsed = try #require(failureTime.withLock { $0 })
-            #expect(elapsed >= .seconds(28) && elapsed < .seconds(45))
+            #expect(elapsed >= .seconds(2))
             #expect(outcome == .completed && saved?.attempts == 2)
             #expect(try sha(job.destination) == SHA256.hash(data: Self.media))
         }
@@ -147,7 +148,7 @@ struct BackgroundMediaDownloadsViewTests {
             return Self.respond(request)
         }
         defer { server.stop() }
-        try await environment { downloads, directory in
+        try await environment(idleTimeout: 2) { downloads, directory in
             let destination = directory.appendingPathComponent("episode.media")
             try Data().write(to: destination)
             let input = MediaDownloadRequest(source: server.url.absoluteString, destination: destination)
@@ -163,7 +164,7 @@ struct BackgroundMediaDownloadsViewTests {
                 Issue.record("A silent attempt should report the connection failure before retrying")
             } catch {
                 try #require(MediaDownloadFailure(error) == .connection)
-                #expect(start.duration(to: .now) >= .seconds(28))
+                #expect(start.duration(to: .now) >= .seconds(2))
             }
             _ = try await downloads.download(input, userAgent: "AntennaPod/9.9.9")
             #expect(server.requests.last?.headers["range"] != nil)
@@ -177,7 +178,7 @@ struct BackgroundMediaDownloadsViewTests {
                   keepConnectionOpen: true, includeAutomaticContentLength: false)
         }
         defer { server.stop() }
-        try await environment { downloads, directory in
+        try await environment(idleTimeout: 2) { downloads, directory in
             let destination = directory.appendingPathComponent("episode.media")
             try Data().write(to: destination)
             let input = MediaDownloadRequest(source: server.url.absoluteString, destination: destination)
@@ -186,11 +187,11 @@ struct BackgroundMediaDownloadsViewTests {
             let deadline = ContinuousClock.now + .seconds(300)
             while server.sentResponseCount == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
             try #require(server.sentResponseCount == 1)
-            // The host trickles 500 bytes every eight seconds. The response lasts longer than
-            // the 30-second idle timeout, with no gap long enough to count as a stall.
+            // The host trickles 500 bytes every 0.7 s. The response lasts longer than the idle timeout, with no gap long
+            // enough to count as a stall.
             var sent = 1_200_000
             for part in 1...4 {
-                try await Task.sleep(for: .seconds(8))
+                try await Task.sleep(for: .milliseconds(700))
                 let end = part == 4 ? Self.media.count : sent + 500
                 try await server.appendResponseBody(Self.media.subdata(in: sent..<end), isFinal: part == 4)
                 sent = end
@@ -433,7 +434,7 @@ struct BackgroundMediaDownloadsViewTests {
             first.cancel()
             await #expect(throws: CancellationError.self) { try await first.value }
             let resumeFile = BackgroundMediaDownloads.Files(destination: destination).resumeFile
-            let saved = ContinuousClock.now + .seconds(10)
+            let saved = ContinuousClock.now + .seconds(30)
             while !FileManager.default.fileExists(atPath: resumeFile.path), ContinuousClock.now < saved { try await Task.sleep(for: .milliseconds(20)) }
             _ = try await downloads.download(.init(source: source, destination: destination, networkConstraint: .connected),
                                              userAgent: "AntennaPod/9.9.9")

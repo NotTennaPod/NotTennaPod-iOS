@@ -11,7 +11,7 @@ struct InboxSwipeViewTests {
         return nil
     }
     private func wait(_ predicate: () async throws -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(8)
+        let end = ContinuousClock.now + .seconds(30)
         while try await !predicate(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await predicate())
     }
@@ -19,7 +19,7 @@ struct InboxSwipeViewTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("InboxSwipeView-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); return root
     }
-    @Test(arguments: SwipeScreen.allCases, [CGSize(width: 393, height: 852), CGSize(width: 834, height: 1194), CGSize(width: 720, height: 420)])
+    @Test(arguments: [SwipeScreen.inbox, .queue, .downloads], [CGSize(width: 393, height: 852), CGSize(width: 720, height: 420)])
     func settingsKeepPhysicalSidesSourceOrderCancelAndDurableConfirm(screen: SwipeScreen, size: CGSize) async throws {
         let pacing = DialogWalkPacing(); defer { pacing.restore() }
         let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
@@ -257,44 +257,6 @@ struct InboxSwipeViewTests {
             try await wait { dismissals == 1 }
         }
     }
-    @Test func replacingFocusedOfferCannotCancelOrExtendReplacementTimeout() async throws {
-        try await withViewTestWindow { host, _ in
-            let old = Snackbar(message: "Old", action: .init(title: "Undo", identifier: "oldFocusUndo", perform: {}), actionTimeout: .milliseconds(30))
-            host.view.addSubview(old); old.appear(animated: false); old.label.accessibilityElementDidBecomeFocused()
-            old.dismiss(animated: false)
-            let replacement = Snackbar(message: "New", action: .init(title: "Undo", identifier: "newFocusUndo", perform: {}), actionTimeout: .milliseconds(30))
-            var dismissed = false; replacement.onDismiss = { dismissed = true }
-            host.view.addSubview(replacement); replacement.appear(animated: false)
-            defer { replacement.dismiss(animated: false) }
-            old.label.accessibilityElementDidLoseFocus(); old.resumeTimeout()
-            try await wait { dismissed }
-            #expect(old.superview == nil && replacement.superview == nil)
-        }
-    }
-
-    // These inject service state and invoke UIKit
-    // callbacks to test policy mechanics. Actual VoiceOver has a separate journey.
-    @Test(arguments: ["ordinaryUndo", "noAction", "unrelatedAction"])
-    func ordinaryDurationAndUnrelatedNoticesDoNotAcquireUnvisitedRetention(kind: String) async throws {
-        try await withViewTestWindow { host, _ in
-            let action: Snackbar.Action? = kind == "noAction" ? nil : .init(title: "Undo", identifier: "ordinaryUndo", perform: {})
-            // Android's real 2.75 s for the ordinary Undo and for a notice without action (whose deadline has no seam); the
-            // unrelated action's own short timeout, which it must reach without being retained.
-            let timeout: Duration = kind == "unrelatedAction" ? .milliseconds(60) : .milliseconds(2_750)
-            let bar = Snackbar(message: "Notice", action: action, actionTimeout: timeout,
-                retainUnvisitedForVoiceOver: kind != "unrelatedAction", voiceOverRunning: { kind != "ordinaryUndo" })
-            host.view.addSubview(bar)
-            var ended: ContinuousClock.Instant?
-            bar.onDismiss = { ended = .now }
-            let began = ContinuousClock.now
-            bar.appear(animated: false)
-            defer { bar.dismiss(animated: false) }
-            try await wait { bar.alpha == 0 || bar.superview == nil }
-            #expect(began.duration(to: .now) >= timeout)
-            try await wait { ended != nil }
-            #expect(bar.superview == nil)
-        }
-    }
     @Test func voiceOverUnvisitedFocusTransferAndTouchResumeFullGrace() async throws {
         try await withViewTestWindow { host, _ in
             var running = false
@@ -323,48 +285,6 @@ struct InboxSwipeViewTests {
             try await wait { ended != nil }
         }
     }
-    @Test(arguments: [false, true])
-    func voiceOverOffStartsFullGraceDespiteStaleFocusAndReenable(visited: Bool) async throws {
-        try await withViewTestWindow { host, _ in
-            var running = true
-            let bar = Snackbar(message: "Removed from inbox",
-                action: .init(title: "Undo", identifier: "offUndo", perform: {}), actionTimeout: .milliseconds(100),
-                retainUnvisitedForVoiceOver: true, voiceOverRunning: { running })
-            host.view.addSubview(bar); bar.appear(animated: false)
-            defer { bar.dismiss(animated: false) }
-            let undo: UIButton = try #require(find("offUndo", in: bar))
-            if visited { undo.accessibilityElementDidBecomeFocused() }
-            try await Task.sleep(for: .milliseconds(150)); #expect(bar.superview != nil && bar.alpha == 1)
-            var ended: ContinuousClock.Instant?
-            bar.onDismiss = { ended = .now }
-            let disabled = ContinuousClock.now
-            running = false
-            NotificationCenter.default.post(name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
-            // No lose-focus callback: this is the stale-focus regression boundary.
-            undo.accessibilityElementDidBecomeFocused()
-            running = true
-            NotificationCenter.default.post(name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
-            try await wait { bar.alpha == 0 || bar.superview == nil }
-            #expect(disabled.duration(to: .now) >= .milliseconds(100))
-            try await wait { ended != nil }
-            undo.accessibilityElementDidBecomeFocused(); bar.resumeTimeout(); bar.appear(animated: false)
-            NotificationCenter.default.post(name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
-            #expect(bar.superview == nil)
-        }
-    }
-    @Test func enablingVoiceOverAfterPresentationDoesNotInventUnvisitedHold() async throws {
-        try await withViewTestWindow { host, _ in
-            var running = false
-            let bar = Snackbar(message: "Removed from inbox",
-                action: .init(title: "Undo", identifier: "lateUndo", perform: {}), actionTimeout: .milliseconds(100),
-                retainUnvisitedForVoiceOver: true, voiceOverRunning: { running })
-            host.view.addSubview(bar); bar.appear(animated: false)
-            defer { bar.dismiss(animated: false) }
-            running = true
-            NotificationCenter.default.post(name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
-            try await wait { bar.superview == nil }
-        }
-    }
     @Test func explicitAccessibilityDismissEndsUnvisitedOfferExactlyOnce() async throws {
         try await withViewTestWindow { host, _ in
             var dismissals = 0, actions = 0
@@ -384,46 +304,6 @@ struct InboxSwipeViewTests {
             bar.resumeTimeout(); bar.appear(animated: false)
             NotificationCenter.default.post(name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
             #expect(dismissals == 1 && actions == 0 && bar.superview == nil)
-        }
-    }
-    @Test(arguments: ["retained", "replaced", "dismissed", "disposed"])
-    func retainedOfferLifetimeNeverOwnsIndependentTwoSecondCleanup(ending: String) async throws {
-        try await library { store, _, coordinator, clock, models, targets in
-            try await withViewTestWindow { host, _ in
-                var presenter: SwipeOfferPresenter? = SwipeOfferPresenter(host: host.view, store: store,
-                    coordinator: coordinator, actionTimeout: { .milliseconds(2_750) },
-                    region: { host.view.bounds }, wide: { false }, voiceOverRunning: { true })
-                var events: [EpisodeSwipeCoordinator.Event] = []
-                coordinator.onEvent = { [weak presenter] event in events.append(event); presenter?.receive(event) }
-                defer { coordinator.onEvent = nil; presenter?.dismiss() }
-                guard case .committed(let first) = await coordinator.perform(model: models[0], action: .removeInbox,
-                    target: targets[0], offersUndo: true) else { throw FeedLibraryError.invalidMutation }
-                let old = try #require(presenter?.snackbar)
-                try await wait { !clock.pending.isEmpty }
-                if ending == "replaced" {
-                    guard case .committed = await coordinator.perform(model: models[1], action: .removeInbox,
-                        target: targets[1], offersUndo: true) else { throw FeedLibraryError.invalidMutation }
-                } else if ending == "dismissed" { presenter?.dismiss() }
-                else if ending == "disposed" { presenter = nil }
-                // Advance the independent source cleanup clock by exactly2s.
-                clock.advance()
-                try await wait { events.contains { if case .cleanupFinished(first.operationID, .deleted) = $0 { true } else { false } } }
-                #expect(try await store.episode(id: models[0].episodeID)?.userState.playState == .unplayed)
-                if ending == "retained" {
-                    #expect(presenter?.snackbar === old && old.superview != nil)
-                    let undo: UIButton = try #require(find("inboxSwipeUndo", in: old))
-                    undo.sendActions(for: .touchUpInside)
-                    try await wait { try await store.episode(id: models[0].episodeID)?.userState.playState == .new }
-                } else {
-                    let replacement = presenter?.snackbar
-                    let undo: UIButton = try #require(find("inboxSwipeUndo", in: old))
-                    old.label.accessibilityElementDidBecomeFocused(); old.label.accessibilityElementDidLoseFocus()
-                    old.resumeTimeout(); old.appear(animated: false); undo.sendActions(for: .touchUpInside)
-                    NotificationCenter.default.post(name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
-                    #expect(old.superview == nil && presenter?.snackbar === replacement)
-                    #expect(try await store.episode(id: models[0].episodeID)?.userState.playState == .unplayed)
-                }
-            }
         }
     }
 

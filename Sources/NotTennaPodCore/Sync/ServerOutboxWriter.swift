@@ -58,10 +58,6 @@ final class ServerOutboxWriter {
     /// over it is never numbered (`factTooLarge`), so nothing the server can never accept blocks the outbox.
     private(set) lazy var factBound: Int = (try? Self.storedFactBound(database)) ?? ServerBounds().factBound
 #endif
-#if DEBUG
-    /// The outbox entries this writer added, for the hub bridge once their transaction commits.
-    private(set) var exported: [ServerDebugHooks.Export] = []
-#endif
 
     init(database: LibrarySQLite, context: ServerLibraryContext) {
         self.database = database; self.context = context
@@ -196,9 +192,6 @@ final class ServerOutboxWriter {
                      .text(ContractIdentity.sha256Hex(bytes)),
                      secretIDs.isEmpty ? .null : .text(String(decoding: try JSONEncoder().encode(secretIDs), as: UTF8.self)),
                      .integer(now)])
-#if DEBUG
-        exported.append(.init(opID: opID, type: type, installSeq: slot, authorID: authorID))
-#endif
     }
 
     /// A known local node: its dependencies leave the frontier, it joins it.

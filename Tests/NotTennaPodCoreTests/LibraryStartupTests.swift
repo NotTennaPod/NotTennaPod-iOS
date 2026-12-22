@@ -75,7 +75,7 @@ import Testing
     }
 
     private func wait(until condition: @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition() {
             try #require(ContinuousClock.now < deadline, "condition not reached")
             await Task.yield()

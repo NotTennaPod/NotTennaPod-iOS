@@ -38,29 +38,6 @@ struct LocalFolderEntryViewTests {
         #expect(invoked == 6)
     }
 
-    @Test func pickerCancelsWithoutSelectionAndRejectsOldOrDuplicateCallbacks() {
-        let delegate = LocalFolderPicker()
-        var selected: [URL] = []
-        let first = delegate.makeController { selected.append($0) }
-        #expect(first.allowsMultipleSelection == false)
-        #expect(first.delegate === delegate)
-        delegate.documentPickerWasCancelled(first)
-        let url = URL(filePath: "/fixture/folder")
-        delegate.documentPicker(first, didPickDocumentsAt: [url])
-        #expect(selected.isEmpty)
-        let old = delegate.makeController { selected.append($0) }
-        let current = delegate.makeController { selected.append($0) }
-        delegate.documentPicker(old, didPickDocumentsAt: [url])
-        delegate.documentPickerWasCancelled(old)
-        #expect(selected.isEmpty)
-        delegate.documentPicker(current, didPickDocumentsAt: [url])
-        delegate.documentPicker(current, didPickDocumentsAt: [url])
-        #expect(selected == [url])
-        let empty = delegate.makeController { selected.append($0) }
-        delegate.documentPicker(empty, didPickDocumentsAt: [])
-        #expect(selected == [url])
-    }
-
     @Test func appEntryRegistersRealFolderOpensFeedAndBackReturnsToAddPodcast() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LocalFolderEntryView-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

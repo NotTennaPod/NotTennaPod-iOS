@@ -15,7 +15,7 @@ struct PlaybackVolumeTapTests {
         return LibraryEpisode(id: 1, details: .init(identifier: "one", title: "Volume test", media: .init(url: file.absoluteString, size: 0)), userState: state)
     }
     private func wait(_ condition: @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition() {
             if ContinuousClock.now >= deadline { throw Failure.timedOut }
             try await Task.sleep(for: .milliseconds(10))

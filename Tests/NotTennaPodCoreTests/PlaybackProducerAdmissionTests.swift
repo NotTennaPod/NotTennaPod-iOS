@@ -91,7 +91,7 @@ import Testing
             old.cancel()
             _ = await (a.value, b.value)
             input.gate.open(.data)
-            #expect(await playbackEventually(seconds: 20) { producer.snapshot().ended }, "the load did not reach the end")
+            #expect(await playbackEventually { producer.snapshot().ended }, "the load did not reach the end")
             let current = producer.makeReadLease()
             #expect(try current.seekWithinBuffer(to: 0))
             var index = 0

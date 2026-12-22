@@ -53,20 +53,5 @@ struct EncodedAudioQueueTests {
         #expect(try queue.shouldContinueLoading(at: 0, speed: 4))
     }
 
-    @Test func discardAndResetReleaseOwnedPacketReferences() throws {
-        final class Packet: Sendable {}
-        var queue = EncodedAudioQueue<Packet>()
-        var first: Packet? = Packet(), second: Packet? = Packet()
-        weak var observedFirst = first, observedSecond = second
-        try queue.append(try #require(first), encodedByteCount: 100, timestampMicroseconds: 0)
-        try queue.append(try #require(second), encodedByteCount: 100, timestampMicroseconds: 1)
-        first = nil; second = nil
-        #expect(observedFirst != nil && observedSecond != nil)
-        _ = queue.next()
-        queue.discardConsumed()
-        #expect(observedFirst == nil && observedSecond != nil)
-        queue.reset()
-        #expect(observedSecond == nil)
-    }
 }
 

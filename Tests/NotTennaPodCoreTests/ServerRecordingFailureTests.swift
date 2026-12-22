@@ -164,37 +164,30 @@ import Testing
         }),
     ]
 
-    /// How many writes the recorder makes for the scenario.
-    private func writes(_ scenario: Scenario) async throws -> Int {
-        let fixture = try await ServerLibraryFixture()
-        defer { Task { await fixture.close() } }
-        let ids = try await scenario.setup(fixture)
-        let before = try fixture.serverTables()
-        try await scenario.act(fixture, ids)
-        #expect(try fixture.serverTables() != before, "\(scenario.name) records something")
-        return await fixture.store.lastRecorderWrites()
-    }
-
+    /// The write fails after its first recorder write, then after its second, and so on in the same library, each time leaving
+    /// it as it was, until it goes through.
     @Test(arguments: scenarios) func aFailureAfterAnyRecorderWriteLeavesNothing(_ scenario: Scenario) async throws {
-        let total = try await writes(scenario)
-        #expect(total > 0)
-        for failAfter in 1...total {
-            let fixture = try await ServerLibraryFixture()
-            let ids = try await scenario.setup(fixture)
-            let rows = try fixture.libraryRows(), tables = try fixture.serverTables()
-            let files = try contents(fixture.directory)
+        let fixture = try await ServerLibraryFixture()
+        let ids = try await scenario.setup(fixture)
+        let rows = try fixture.libraryRows(), tables = try fixture.serverTables()
+        let files = try contents(fixture.directory)
+        var failAfter = 0
+        while true {
+            failAfter += 1
             await fixture.store.injectRecorderFailure(after: failAfter)
             do {
                 try await scenario.act(fixture, ids)
-                Issue.record("\(scenario.name) failing after write \(failAfter) committed")
+                break
             } catch let error as ServerRecordingError {
                 #expect(error == .injectedFailure, "\(scenario.name) after write \(failAfter): \(error)")
                 #expect(try fixture.libraryRows() == rows, "\(scenario.name) after write \(failAfter): rows changed")
                 #expect(try fixture.serverTables() == tables, "\(scenario.name) after write \(failAfter): recorder state survived")
                 #expect(try contents(fixture.directory) == files, "\(scenario.name) after write \(failAfter): files changed")
             }
-            await fixture.close()
         }
+        #expect(await fixture.store.lastRecorderWrites() == failAfter - 1 && failAfter > 1, "\(scenario.name) failed after each of its writes")
+        #expect(try fixture.serverTables() != tables, "\(scenario.name) records something")
+        await fixture.close()
     }
 
     private func contents(_ directory: URL) throws -> [String: Int] {

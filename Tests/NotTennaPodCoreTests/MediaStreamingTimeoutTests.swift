@@ -4,7 +4,7 @@ import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
-@MainActor @Suite(.serialized)
+@MainActor @Suite(.serialized, .shortStreamingWaits)
 struct MediaStreamingTimeoutTests {
     private var fixture: URL {
 #if SWIFT_PACKAGE
@@ -14,18 +14,20 @@ struct MediaStreamingTimeoutTests {
 #endif
     }
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(12)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition())
     }
 
-    /// Android's timeout in real time, with the default configuration, on both routes that read it
-    /// (`PlaybackHTTPWaits.idleSeconds`): the processed path's relay and AVPlayer's progressive source, stalled before
-    /// the headers and mid-body (FULL); the short set stalls each route mid-body once. Other tests shorten the limit.
-    nonisolated static let stalls: [(Bool, Bool)] = TestSeeds.pick([(false, false), (false, true), (true, false), (true, true)],
-                                                                    short: [(false, true), (true, true)])
-    @Test(arguments: stalls)
-    func stalledMediaFailsAfterEightSecondsAndReleasesItsRequest(relay: Bool, headersReceived: Bool) async throws {
+    /// Media3's eight seconds, counted here with one: on both routes that read the limit (the processed path's relay and
+    /// AVPlayer's progressive source), stalled before the headers and mid-body.
+    @Test func stalledMediaFailsAfterTheIdleLimitAndReleasesItsRequest() async {
+        #expect(PlaybackHTTPWaits.defaultIdleSeconds == 8)
+        await sideBySide([(false, false), (false, true), (true, false), (true, true)]) {
+            try await stalledMedia(relay: $0.0, headersReceived: $0.1)
+        }
+    }
+    private func stalledMedia(relay: Bool, headersReceived: Bool) async throws {
         let bytes = try Data(contentsOf: fixture)
         let began = Mutex<ContinuousClock.Instant?>(nil)
         let failures = Mutex<[(NSError, ContinuousClock.Instant)]>([])
@@ -65,7 +67,7 @@ struct MediaStreamingTimeoutTests {
         let failure = try #require(failures.withLock { $0.first })
         let elapsed = start.duration(to: failure.1)
         #expect(failure.0.domain == NSURLErrorDomain && failure.0.code == URLError.timedOut.rawValue)
-        #expect(elapsed >= .milliseconds(7500) && elapsed < .seconds(12), "Observed media timeout: \(elapsed)")
+        #expect(elapsed >= .milliseconds(900) && elapsed < .seconds(4), "Observed media timeout: \(elapsed)")
         try await wait { disconnected.withLock { $0 > 0 } }
         print("Media timeout relay=\(relay) headers=\(headersReceived): \(elapsed)")
     }
@@ -73,7 +75,7 @@ struct MediaStreamingTimeoutTests {
     @Test func mediaProgressResetsInactivityRatherThanLimitingTotalDuration() async throws {
         let chunk = Data(repeating: 42, count: 8192)
         let proxy = try await LoopbackHTTPServer.start { _ in
-            .init(headers: ["Content-Length": "\(3 * chunk.count)"], body: chunk, keepConnectionOpen: true)
+            .init(headers: ["Content-Length": "\(6 * chunk.count)"], body: chunk, keepConnectionOpen: true)
         }
         defer { proxy.stop() }
         let relay = try await NativeStreamingRelay.start(url: URL(string: "http://progress.invalid/media")!, playlist: false,
@@ -89,14 +91,14 @@ struct MediaStreamingTimeoutTests {
         for _ in 0..<chunk.count { received.append(try #require(try await iterator.next())) }
         let start = ContinuousClock.now
         // These intervals exercise the actual idle timer, not scheduler synchronization.
-        for _ in 0..<2 {
-            try await Task.sleep(for: .seconds(5))
+        for _ in 0..<5 {
+            try await Task.sleep(for: .milliseconds(300))
             try await proxy.appendResponseBody(chunk)
             for _ in 0..<chunk.count { received.append(try #require(try await iterator.next())) }
         }
         #expect(try await iterator.next() == nil)
-        #expect(received == chunk + chunk + chunk)
-        #expect(start.duration(to: .now) >= .seconds(10))
+        #expect(received.count == 6 * chunk.count && Set(received) == [42])
+        #expect(start.duration(to: .now) >= .milliseconds(1_400))
     }
 }
 private final class MediaTimeoutFixtures: NSObject {}

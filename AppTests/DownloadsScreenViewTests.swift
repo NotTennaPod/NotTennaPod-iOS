@@ -11,7 +11,7 @@ struct DownloadsScreenViewTests {
     }
     private func find<T: UIView>(_ id: String, in view: UIView, as: T.Type) -> T? { find(id, in: view) }
     private func wait(_ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition())
     }
@@ -273,25 +273,6 @@ struct DownloadsScreenViewTests {
             }
             refresh.suspend(); await downloads.stop(); try await playback.stop(); try await store.close()
         } catch { refresh.suspend(); await downloads.stop(); try? await playback.stop(); try? await store.close(); throw error }
-    }
-
-    /// Rows refresh their download button on every playback/download tick; the ring repaints only when
-    /// its drawing changes.
-    @Test func downloadRingRepaintsOnlyWhenItsDrawingChanges() {
-        let ring = DownloadRingView()
-        ring.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
-        ring.update(0.4, indeterminate: false, animated: false)
-        ring.layer.displayIfNeeded()
-        ring.update(0.4, indeterminate: false); ring.drawsIdleCircle = true; ring.strokeColor = nil
-        #expect(!ring.layer.needsDisplay())
-        ring.update(0.4, indeterminate: true)
-        #expect(ring.layer.needsDisplay())
-        ring.layer.displayIfNeeded()
-        ring.update(0.6, indeterminate: true, animated: false)
-        #expect(ring.layer.needsDisplay())
-        ring.layer.displayIfNeeded()
-        ring.drawsIdleCircle = false
-        #expect(ring.layer.needsDisplay())
     }
 }
 

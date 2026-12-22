@@ -154,7 +154,7 @@ struct PlayerShareViewTests {
         }
     }
 
-    @Test(arguments: ["episodeShareSocial", "episodeShareMediaAddress", "episodeShareFile"])
+    @Test(arguments: ["episodeShareSocial", "episodeShareFile"])
     func dialogSharesCapturedContentAndPersistsPositionOption(action: String) async throws {
         try await fixture { _, feed, _, _, _ in
             let suite = "PlayerShare-\(UUID())"

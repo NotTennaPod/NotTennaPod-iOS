@@ -54,7 +54,7 @@ struct LocalPendingMetadataTests {
         func release() { releaseSignal.signal() }
     }
     private func wait(_ predicate: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(try await predicate())
     }

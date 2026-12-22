@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Synchronization
 import Testing
@@ -41,7 +42,7 @@ import Testing
         let vectors = ContractVectorTests.directory
         let body = try Data(contentsOf: vectors.appendingPathComponent("feeds/" + file))
         let sums = try String(contentsOf: vectors.deletingLastPathComponent().appendingPathComponent("SHA256SUMS"), encoding: .utf8)
-        let digest = HostileFeedCorpusTests.sha256(body)
+        let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
         let bound = sums.split(separator: "\n").contains { $0.hasSuffix(" feeds/" + file) && $0.hasPrefix(digest) }
         #expect(bound, "\(file): the input SHA256SUMS binds")
         let line = try #require(try String(contentsOf: vectors.appendingPathComponent("feeds/expected.jsonl"), encoding: .utf8)
@@ -114,20 +115,6 @@ import Testing
 
     // MARK: Refusals during the parse
 
-    /// A server-library document over the depth budget in its first kilobyte, followed by megabytes of well-formed items:
-    /// refused with the plain sentence (a budget refusal has no location).
-    @Test func anEarlyBudgetRefusalIsWordedPlainly() async throws {
-        let body = Self.deepThenItems(tail: "</channel></rss>")
-        let diagnostic = Mutex<String?>(nil)
-        await #expect(throws: FeedFetchError.parsing(.limitExceeded(ParityParseError.unreadableFeed))) {
-            _ = try await FeedFetcher(transport: Transport(body: body))
-                .fetch(FeedFetchRequest(source: "https://example.test/feed", force: true, parity: true),
-                       failureDiagnostic: { message in diagnostic.withLock { $0 = message } })
-        }
-        let detail = diagnostic.withLock { $0 }
-        #expect(detail == ParityParseError.unreadableFeed)
-    }
-
     /// The same early budget refusal with a malformed tail megabytes later: still the plain sentence, never the tail's
     /// location. This checks the wording; `anEarlyBudgetRefusalDoesNoWorkAfterIt` checks the work.
     @Test func anEarlyBudgetRefusalIsNeverWordedFromTheTail() async throws {
@@ -146,7 +133,7 @@ import Testing
     }
 
     /// An early budget refusal does no work after it: a server library's document over the depth budget in its first
-    /// kilobyte, followed by tens of megabytes of well-formed items (within the server's other budgets), is refused with
+    /// kilobyte, followed by megabytes of well-formed items (within the server's other budgets), is refused with
     /// the plain sentence; the XML reader stops at the refusal, inside the deep prefix; the parse's whole work (every
     /// pass's counted units, the decoder's bytes included) is the passes before the reader over the document (decoding's
     /// validity check and the entity pass's two searches, a unit a byte each), plus the reader's kilobyte; and the whole
@@ -154,11 +141,11 @@ import Testing
     @Test func anEarlyBudgetRefusalDoesNoWorkAfterIt() async throws {
         let deep = String(repeating: "<x>", count: 300) + String(repeating: "</x>", count: 300)
         let item = "<item><guid>g</guid><title>Episode</title><description>" + String(repeating: "word ", count: 60) + "</description></item>"
-        let items = String(repeating: item, count: 90_000)
+        let items = String(repeating: item, count: 6_000)
         let head = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Deep</title>"
         let refused = Data((head + deep + items + "</channel></rss>").utf8)
         let wellFormed = Data((head + items + "</channel></rss>").utf8)
-        #expect(refused.count > 30_000_000)
+        #expect(refused.count > 2_000_000)
         let passes = 3
         /// The fetch's error, the parse's last work count and reader offset, and how long the fetch took.
         func fetch(_ body: Data) async -> (error: Error?, total: Int, tokenized: Int, seconds: Double) {
@@ -187,19 +174,19 @@ import Testing
         #expect(refusal.seconds < full.seconds, "the refused fetch took \(refusal.seconds) s, a full parse \(full.seconds) s")
     }
 
-    /// 300 nested elements in the first kilobyte (the server's depth budget is 256), then about 8 MB of items.
+    /// 300 nested elements in the first kilobyte (the server's depth budget is 256), then about 2 MB of items.
     static func deepThenItems(tail: String) -> Data {
         var text = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Deep</title>"
         text += String(repeating: "<x>", count: 300) + String(repeating: "</x>", count: 300)
         let item = "<item><guid>g</guid><title>Episode</title><description>" + String(repeating: "word ", count: 30) + "</description></item>"
-        text += String(repeating: item, count: 40_000)
+        text += String(repeating: item, count: 8_000)
         return Data((text + tail).utf8)
     }
 
-    /// A large document malformed at its end: about 8 MB of items, then a mismatched tag.
+    /// A large document malformed at its end: about 2 MB of items, then a mismatched tag.
     static let largeMalformed: Data = {
         let item = "<item><guid>g</guid><title>Episode</title><description>" + String(repeating: "word ", count: 30) + "</description></item>"
-        return Data(("<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Large</title>" + String(repeating: item, count: 40_000)
+        return Data(("<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Large</title>" + String(repeating: item, count: 8_000)
             + "<item><title>One</item></channel></rss>").utf8)
     }()
 

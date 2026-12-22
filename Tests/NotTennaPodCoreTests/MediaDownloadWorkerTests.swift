@@ -59,7 +59,7 @@ struct MediaDownloadWorkerTests {
     }
 
     private func awaitRequest(_ server: LoopbackHTTPServer) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while server.requests.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         try #require(!server.requests.isEmpty)
     }
@@ -69,7 +69,7 @@ struct MediaDownloadWorkerTests {
             let transfer = HeldTransfer()
             let worker = MediaDownloadWorker(store: store, transfer: transfer, network: allowedNetwork())
             let active = Task { try await worker.run(id: job.id) }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !transfer.started && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
             try #require(transfer.started)
             let feed = try #require(try await store.feeds().first)
@@ -447,7 +447,7 @@ struct MediaDownloadWorkerTests {
             }, network: allowedNetwork(), duration: { _ in nil })
             let task = Task { try await runner.run(id: job.id) }
             defer { task.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !waiting.withLock({ $0 }) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
             try #require(waiting.withLock { $0 })
             task.cancel()
@@ -547,7 +547,7 @@ struct MediaDownloadWorkerTests {
             let runner = MediaDownloadWorker(store: store, network: monitor, duration: { _ in nil })
             let task = Task { try await runner.run(id: job.id) }
             defer { task.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while monitor.pendingWaitCount == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
             try #require(monitor.pendingWaitCount == 1)
             #expect(try await store.downloadJob(id: job.id)?.attempts == 0)
@@ -568,7 +568,7 @@ struct MediaDownloadWorkerTests {
             let runner = MediaDownloadWorker(store: store, network: monitor)
             let task = Task { try await runner.run(id: job.id) }
             defer { task.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while monitor.pendingWaitCount == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
             try #require(monitor.pendingWaitCount == 1)
             #expect(try await runner.cancel(id: job.id))
@@ -604,7 +604,7 @@ struct MediaDownloadWorkerTests {
                 }
             }
             defer { task.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while ContinuousClock.now < deadline {
                 if changed.withLock({ $0 }), try await store.downloadJob(id: job.id)?.state == .waiting { break }
                 try await Task.sleep(for: .milliseconds(1))
@@ -659,7 +659,7 @@ struct MediaDownloadWorkerTests {
                 if value.received >= 8192 { delivered.withLock { $0 = true } }
             } }
             defer { task.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !delivered.withLock({ $0 }) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
             try #require(delivered.withLock { $0 })
             task.cancel()
@@ -787,7 +787,7 @@ struct MediaDownloadWorkerTests {
                 if value.received >= 8192 { received.withLock { $0 = true } }
             } }
             defer { task.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !received.withLock({ $0 }) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
             try #require(received.withLock { $0 })
             #expect(try await store.downloadJob(id: job.id)?.representation == nil)

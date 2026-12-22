@@ -11,7 +11,7 @@ struct PCMSourceDurationTests {
             subdirectory: "Fixtures/StreamingFormats")))
     }
     private func wait(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !(await condition()) {
             guard ContinuousClock.now < deadline else { throw Failure.deadline }
             try await Task.sleep(for: .milliseconds(2))

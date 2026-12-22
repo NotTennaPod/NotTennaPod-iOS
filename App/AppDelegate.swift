@@ -120,8 +120,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// Download-log retention (source DatabaseMaintenanceWorker) and the background transfer router.
     var databaseMaintenance: DatabaseMaintenance?
     var downloadRouter: MediaDownloadRouter?
-    /// Work that must finish before maintenance may run (a DEBUG journey's seeded history).
-    private var maintenanceGate: Task<Void, Never>?
     /// Whether this library graph's background transfers were reconciled with its downloads.
     private var backgroundTransfersReconciled = false
     /// The app's one grant of background time and the work that holds it (`App/BackgroundWorkGrant.swift`).
@@ -136,11 +134,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     private var mobilePreferenceDelivery: Task<Void, Never>?
     var pendingNotification: EpisodeNotificationDestination?
     var pendingExternalRoute: ExternalEntry.Route?
-#if DEBUG
-    var removedEpisodeRefreshFixtureTask: Task<Void, Never>?
-    /// The library switching journey's request when playback first plays.
-    private var librarySwitchFixture: Task<Void, Never>?
-#endif
 
     func application(_ application: UIApplication, didDiscardSceneSessions sceneSessions: Set<UISceneSession>) {
         for session in sceneSessions {
@@ -152,9 +145,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         // Streaming temp files left by a kill mid-playback; nothing in this process owns one yet.
         PlaybackTemporaryFiles.removeOrphaned()
-#if DEBUG
-        HubBridge.start(arguments: ProcessInfo.processInfo.arguments, app: self)
-#endif
         UNUserNotificationCenter.current().delegate = self
         BGTaskScheduler.shared.register(forTaskWithIdentifier: NativePeriodicRefreshScheduler.identifier, using: .main) { [weak self] task in
             MainActor.assumeIsolated {
@@ -199,9 +189,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// periodic run: here whenever the app starts, becomes active or gets background time.
     func runDatabaseMaintenance() {
         guard let databaseMaintenance else { return }
-        let gate = maintenanceGate
         Task {
-            await gate?.value
             do { try await databaseMaintenance.runIfDue() }
             catch { Logger(subsystem: "org.nottennapod.app", category: "Maintenance").error("Download log maintenance retained for retry") }
         }
@@ -297,31 +285,15 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             var directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             var mutedPlayback = false
 #if DEBUG
-            let arguments = OPMLJourneyFixture.arguments(ProcessInfo.processInfo.arguments)
-            var preparesRemovedEpisodeFixture = false
-            var startRemovedEpisodePeriodicRefresh: (() -> Void)?
-            var testMissingMediaURL: URL?
-            var testRestrictedStreaming = false
+            let arguments = LaunchFixtures.arguments(ProcessInfo.processInfo.arguments)
             mutedPlayback = arguments.contains("-test-muted-playback")
             if let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
                let identifier = UUID(uuidString: arguments[index + 1]) {
                 directory.appendPathComponent("UITests-" + identifier.uuidString)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                preparesRemovedEpisodeFixture = !restart && arguments.contains("-test-removed-episode-refresh")
-                testRestrictedStreaming = arguments.contains("-test-restricted-streaming")
-                if arguments.contains("-test-missing-local-media") {
-                    // Exercise a real AVPlayer file error without deleting fixture/user media.
-                    testMissingMediaURL = directory.appendingPathComponent("missing-\(UUID().uuidString).media")
-                }
             }
 #endif
             libraryDirectory = directory
-#if DEBUG
-            if !restart {
-                try SeededLibraryFixtures.prepare(root: directory, arguments: arguments)
-                try LibrarySwitchJourneyFixture.prepare(root: directory, arguments: arguments)
-            }
-#endif
             // Before any library is migrated, moved by a Keep or opened: an import the system ended is completed or
             // rolled back, and its outcome kept until a person sees it. Evidence that cannot be read now makes the start
             // wait, so nothing moves the imported library before its import is decided.
@@ -369,10 +341,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             // installed once before the library opens. The path is supplied by the test runner.
             if !restart, directory.lastPathComponent.hasPrefix("UITests-"),
                let index = arguments.firstIndex(of: "-test-seed-android-database"), index + 1 < arguments.count {
-                try Self.seedAndroidDatabase(URL(fileURLWithPath: arguments[index + 1]), library: location.database)
-                if arguments.contains("-test-seed-android-downloads") {
-                    try StatisticsTabsJourneyFixture.markDownloads(from: URL(fileURLWithPath: arguments[index + 1]), directory: location.folder)
-                }
+                try LaunchFixtures.seedAndroidDatabase(URL(fileURLWithPath: arguments[index + 1]), library: location.database)
             }
 #endif
             let store = try FeedLibraryStore(url: location.database, ownedRoot: location.ownedRoot)
@@ -421,22 +390,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             navigationPreferences = try settingsFile("navigation-preferences.json") { try NavigationPreferenceStore(file: $0) }
             do { usage = try StreamDownloadUsageStore(file: directory.appendingPathComponent("stream-download-usage.json")) }
             catch { Logger(subsystem: "org.nottennapod.app", category: "Usage").error("Unable to load local usage history") }
-#if DEBUG
-            // Seed only an explicitly UUID-isolated test library, once. The eighth
-            // action and all suggestion handling still run through visible controls.
-            if directory.lastPathComponent.hasPrefix("UITests-"), let usage,
-               usage.value.streamExecutions == 0, usage.value.downloadExecutions == 0,
-               let index = arguments.firstIndex(of: "-test-usage-history"), index + 1 < arguments.count,
-               ["stream", "download"].contains(arguments[index + 1]) {
-                let download = arguments[index + 1] == "download"
-                for _ in 0..<7 { try usage.log(download ? .download : .stream) }
-                if download, let navigationPreferences {
-                    var preferences = navigationPreferences.value
-                    preferences.streamOverDownload = true
-                    try navigationPreferences.update(preferences)
-                }
-            }
-#endif
             intervalPreferences = try settingsFile("playback-intervals.json") { try PlaybackIntervalPreferenceStore(file: $0) }
             playbackHardwarePreferences = try settingsFile("playback-hardware.json") { try PlaybackHardwarePreferenceStore(file: $0) }
             notificationButtonPreferences = try settingsFile("notification-buttons.json") { try NotificationButtonPreferenceStore(file: $0) }
@@ -473,16 +426,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                index + 1 < arguments.count, let days = Double(arguments[index + 1]) {
                 backupClock = { Date().addingTimeInterval(days * 86_400) }
             }
-            // The removed-folder journey deletes the chosen export folder, as a user would in Files.
-            if directory.lastPathComponent.hasPrefix("UITests-"), arguments.contains("-test-auto-backup-remove-folder"),
-               let bookmark = backupPreferences.value.bookmark {
-                var stale = false
-                if let folder = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) {
-                    let scoped = folder.startAccessingSecurityScopedResource()
-                    defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
-                    try? FileManager.default.removeItem(at: folder)
-                }
-            }
 #endif
             let backupVault = feedAuthentication.credentialStore, backupRoot = directory
             automaticBackup = AutomaticDatabaseExportRuntime(preferences: backupPreferences, clock: backupClock, grant: backgroundWork, payload: { [weak self] in
@@ -493,18 +436,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                     current: { self?.exportOpenLibrary() }, vault: backupVault, gate: .shared)
                 return try source.databaseData()
             }, report: { [weak self] message in self?.reportAutomaticBackupError(message) })
-#if DEBUG
-            if directory.lastPathComponent.hasPrefix("UITests-") {
-                automaticBackup?.onOutcome = { outcome in
-                    for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
-                        // Cumulative so a later "scheduled" never hides an earlier result.
-                        for window in scene.windows {
-                            window.accessibilityLabel = (window.accessibilityLabel.map { $0 + " | " } ?? "automaticBackup: ") + outcome
-                        }
-                    }
-                }
-            }
-#endif
             let mobilePreferences = try settingsFile("mobile-network-preferences.json") { try MobileNetworkPreferenceStore(file: $0) }
             mobileNetworkPreferences = mobilePreferences
             let auxiliaryAdmission = AuxiliaryNetworkAdmission(preferences: mobilePreferences,
@@ -557,9 +488,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             preferences.onRefreshIntervalChange = { [weak self] in self?.restartPeriodicRefresh(replace: true) }
             let routes = RoutedPlaybackEngine(local: ApplicationPlaybackEngine(muted: mutedPlayback, source: { episode in
                 let url = try AVPlayerPlaybackEngine.mediaURL(episode)
-#if DEBUG
-                if url.isFileURL, let testMissingMediaURL { return testMissingMediaURL }
-#endif
                 return url
             }, localAccess: LocalPlaybackAccess(store: store), credentials: { episode in
                 try await feedAuthentication.credentials(feedID: store.feedID(forEpisode: episode.id))
@@ -575,13 +503,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             }, speedPreferences: speedPreferences, sleepTimerPreferences: sleepTimerPreferences, skipPreferences: { episode in
                 try await store.skipPreferences(forEpisode: episode.id)
             }, streamingAccess: { episode in
-#if DEBUG
-                // Supply cellular facts only for a UUID-isolated UI-test library.
-                // The real policy, preferences, coordinator and HTTP player still run.
-                if testRestrictedStreaming, StreamingAccessProvider.needsStreaming(episode) {
-                    return .init(needsStreaming: true, streamingAllowed: mobilePreferences.allows(.streaming), isCasting: routes.isRemote)
-                }
-#endif
                 var access = try await streaming.access(for: episode)
                 access.isCasting = routes.isRemote
                 return access
@@ -590,8 +511,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             })
             var enablesCast = true
 #if DEBUG
-            // Native/UI test libraries opt in explicitly to SDK session state.
-            enablesCast = !directory.lastPathComponent.hasPrefix("UITests-") || arguments.contains("-test-cast-enabled")
+            // Test libraries never look for receivers on the network.
+            enablesCast = !directory.lastPathComponent.hasPrefix("UITests-")
 #endif
             if enablesCast, let playback {
                 // The library's Cast tag (PROTOCOL §15.4 "Cast"): a server library's ID, which a library kept from it keeps.
@@ -600,21 +521,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 let access = CastMediaAccessOwner(store: store, authentication: feedAuthentication,
                     network: proxyNetwork, userAgent: HTTPUserAgent.current, library: castIdentity,
                     admission: auxiliaryAdmission)
-                let castSession: any CastApplicationSession
-                #if DEBUG
-                if directory.lastPathComponent.hasPrefix("UITests-"), arguments.contains("-test-cast-group") {
-                    castSession = CastGroupTestSession()
-                } else {
-                    let google = GoogleCastApplicationSession()
-                    google.testingEmptyDiscovery = directory.lastPathComponent.hasPrefix("UITests-") && arguments.contains("-test-cast-empty-discovery")
-                    castSession = google
-                }
-                #else
-                castSession = GoogleCastApplicationSession()
-                #endif
                 // The Google Cast SDK starts at the first Cast tap, or at launch to resume a session.
-                let runtime = CastApplicationRuntime(session: castSession, player: playback,
-                    routes: routes, media: access, memory: castSession is GoogleCastApplicationSession ? .defaults() : .init())
+                let runtime = CastApplicationRuntime(session: GoogleCastApplicationSession(), player: playback,
+                    routes: routes, media: access, memory: .defaults())
                 castRuntime = runtime; runtime.start()
             }
             let feedback = SleepTimerFeedbackRuntime { [weak playback] in try await playback?.resetSleepTimerAfterShake() }
@@ -672,7 +581,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             if let downloads {
                 // The system can open a library for background work before a scene is active.
                 downloads.setForeground(UIApplication.shared.applicationState != .background)
-                startDownloadErrorDelivery(downloads, directory: directory)
+                startDownloadErrorDelivery(downloads)
             }
             let automaticPreferences = try settingsFile("automatic-download-preferences.json") { try AutomaticDownloadPreferenceStore(file: $0) }
             automaticDownloadPreferences = automaticPreferences
@@ -741,26 +650,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                     let failure = error as NSError
                     Logger(subsystem: "org.nottennapod.app", category: "Refresh").error("Periodic refresh retained for retry: \(failure.domain, privacy: .public) code \(failure.code)")
                 }
-#if DEBUG
-                if preparesRemovedEpisodeFixture {
-                    // The opt-in fixture must commit its scan/queue/manifest before
-                    // the real startup scheduler may supersede that initial scan.
-                    startRemovedEpisodePeriodicRefresh = { [weak self] in
-                        guard let self else { return }
-                        periodicRefresh = runtime
-                        restartPeriodicRefresh(replace: false)
-                        runtime.setForeground(UIApplication.shared.connectedScenes.contains {
-                            $0.activationState == .foregroundActive
-                        })
-                    }
-                } else {
-                    periodicRefresh = runtime
-                    restartPeriodicRefresh(replace: false)
-                }
-#else
                 periodicRefresh = runtime
                 restartPeriodicRefresh(replace: false)
-#endif
                 delivery.onChange = { _ in
                     for controller in Self.libraryControllers { controller.refreshProgressChanged() }
                 }
@@ -789,30 +680,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 resumeRefreshServices()
             }
             automaticBackup?.resume()
-            var maintenanceClock: @Sendable () -> Date = { Date() }
-#if DEBUG
-            if directory.lastPathComponent.hasPrefix("UITests-") {
-                if let index = arguments.firstIndex(of: "-test-maintenance-clock-offset-hours"), index + 1 < arguments.count,
-                   let hours = Double(arguments[index + 1]) {
-                    maintenanceClock = { Date().addingTimeInterval(hours * 3600) }
-                }
-            }
-#endif
-            let maintenance = DatabaseMaintenance(store: store, file: directory.appendingPathComponent("database-maintenance.json"),
-                                                  clock: maintenanceClock)
+            let maintenance = DatabaseMaintenance(store: store, file: directory.appendingPathComponent("database-maintenance.json"))
             databaseMaintenance = maintenance
-#if DEBUG
-            if !restart, directory.lastPathComponent.hasPrefix("UITests-"), arguments.contains("-test-download-log-history") {
-                // The seeded history must exist before any maintenance looks at it.
-                maintenanceGate = Task {
-                    do { try await BackgroundWorkFixture.seedDownloadLog(store: store, directory: location.folder) }
-                    catch {
-                        Logger(subsystem: "org.nottennapod.app", category: "TestFixture")
-                            .error("Download log fixture failed: \(String(describing: error), privacy: .public)")
-                    }
-                }
-            }
-#endif
             runDatabaseMaintenance()
             // A recorded switch is re-checked after every player state change and Cast connection change.
             if let playback { librarySwitchEvents = librarySwitch?.observe(playback) }
@@ -825,30 +694,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 // The page names Cast as what the switch or the Keep waits for (PROTOCOL §15.5).
                 self?.serverAccounts?.pageChanged()
             }, problem: { _ in })
-#if DEBUG
-            // Library switching journey: once playback plays, a switch to the kept server library is requested; it
-            // waits for the activation rule. Windows carry the request for the runner.
-            if !restart, directory.lastPathComponent.hasPrefix("UITests-"), arguments.contains("-test-switch-library-when-playing"),
-               location.reference == .standalone, let playback {
-                let events = playback.events()
-                librarySwitchFixture = Task { [weak self, weak playback] in
-                    for await _ in events where playback?.phase == .playing {
-                        try? await self?.librarySwitch?.request(.server(LibrarySwitchJourneyFixture.libraryID), reason: .attach)
-                        for window in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).flatMap(\.windows) {
-                            window.accessibilityLabel = "librarySwitch: requested"
-                        }
-                        return
-                    }
-                }
-            }
-#endif
             // After an import the app is active and the replaced library's transfers go at once;
             // at launch the first activation does it (SceneDelegate).
             if UIApplication.shared.applicationState == .active { reconcileBackgroundTransfers() }
 #if DEBUG
             if !restart {
-                startLaunchFixtures(arguments: arguments, directory: directory, store: store, downloads: preferences,
-                                    startRemovedEpisodePeriodicRefresh: startRemovedEpisodePeriodicRefresh)
+                LaunchFixtures.start(arguments: arguments, directory: directory, store: store, downloads: preferences)
             }
 #endif
             // The start succeeded: a missing server library is said once, on the first screen a person sees.
@@ -916,9 +767,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// screens, the system controls, the widget, intents or Cast) and stops after the commands already admitted.
     /// A library switch runs it in the same main-actor step as its final activation check.
     func retireLibraryGraph() {
-#if DEBUG
-        librarySwitchFixture?.cancel(); librarySwitchFixture = nil
-#endif
         librarySwitchEvents?.cancel(); librarySwitchEvents = nil
         streamingRelayPlayback?.cancel(); streamingRelayPlayback = nil
         streamingRelayEligibility.setPlaybackActive(false)
@@ -943,7 +791,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         automaticDownloads?.suspend(); manualRefresh?.suspend(); synchronization?.suspend()
         periodicRefresh?.stop()
         automaticBackup?.stop(); automaticBackup = nil
-        databaseMaintenance = nil; maintenanceGate = nil
+        databaseMaintenance = nil
         downloadErrorEvents?.cancel(); downloadErrorEvents = nil; downloadErrors = nil
         await downloads?.stop()
         downloadRouter = nil

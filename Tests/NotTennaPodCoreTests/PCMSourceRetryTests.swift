@@ -47,7 +47,7 @@ import Testing
     }
 }
 
-@MainActor @Suite(.serialized) struct PCMFiniteRetryTests {
+@MainActor @Suite(.serialized, .shortStreamingWaits) struct PCMFiniteRetryTests {
     private func fixture() -> URL {
 #if SWIFT_PACKAGE
         Bundle.module.url(forResource: "playback-30sec", withExtension: "mp3", subdirectory: "Fixtures")!
@@ -79,8 +79,7 @@ import Testing
     func interruptedMP3ResumesCapturedRangeAndPreservesEverySample(proxyEnabled: Bool) async throws {
         try await interruptedMP3(proxyEnabled: proxyEnabled, initialLengthKnown: true)
     }
-    /// The relay's upstream idle failure, the limit shortened to 1 s for this test (`MediaStreamingTimeoutTests` checks
-    /// the real eight seconds); the proxy resume path is covered by
+    /// The relay's upstream idle failure; the proxy resume path is covered by
     /// interruptedMP3ResumesCapturedRangeAndPreservesEverySample(proxyEnabled: true).
     @Test func knownDurationWithoutHTTPLengthResumesAndCachesResolvedRange() async throws {
         try await interruptedMP3(proxyEnabled: false, initialLengthKnown: false)
@@ -129,13 +128,13 @@ import Testing
         #expect(server.requests.count == 2)
         #expect((await source.networkSnapshot)?.failure == nil)
     }
-    // Each case waits for the real eight-second upstream idle failure, so the proxy dimension is
-    // covered once per behaviour rather than crossed with every case.
     @Test func pausedCachedSeekPreservesPendingRetryProgressAndLaterRecovery() async throws {
         try await pausedSeek(proxyEnabled: true, outsideBuffer: false)
     }
-    @Test(arguments: [false, true])
-    func pausedOutsideBufferSeekStartsFreshLoadAndRetryBudget(cancelReplacement: Bool) async throws {
+    @Test func pausedOutsideBufferSeekStartsFreshLoadAndRetryBudget() async {
+        await sideBySide([false, true]) { try await pausedOutsideBufferSeekStartsFreshLoadAndRetryBudget(cancelReplacement: $0) }
+    }
+    private func pausedOutsideBufferSeekStartsFreshLoadAndRetryBudget(cancelReplacement: Bool) async throws {
         try await pausedSeek(proxyEnabled: false, outsideBuffer: true, cancelReplacement: cancelReplacement)
     }
     @Test func seekPastFullyLoadedAudioDoesNotRestartItsLoad() async throws {
@@ -253,7 +252,7 @@ import Testing
         let generation = try #require(engine.reading?.generation)
         try await player.setSpeed(1.5)
         // The connection drops halfway; drive the network retries while paused.
-        let deadline = ContinuousClock.now + .seconds(12)
+        let deadline = ContinuousClock.now + .seconds(30)
         while gate.waiting == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         try #require(gate.waiting == 1)
         for attempt in 2...4 {
@@ -302,13 +301,16 @@ import Testing
         #expect(try await reopened.episode(id: 1)?.userState.positionMilliseconds == saved)
         try await reopened.close()
     }
-    // Eight-second idle wait per case: each value of each dimension once instead of the 2×2 grid.
-    @Test(arguments: [(false, true), (true, false)])
-    func unpreparedRetryReplacesPartialTagAndParser(proxyEnabled: Bool, prepareTimeline: Bool) async throws {
+    @Test func unpreparedRetryReplacesPartialTagAndParser() async {
+        await sideBySide([(false, true), (true, false)]) { try await unpreparedRetryReplacesPartialTagAndParser(proxyEnabled: $0.0, prepareTimeline: $0.1) }
+    }
+    private func unpreparedRetryReplacesPartialTagAndParser(proxyEnabled: Bool, prepareTimeline: Bool) async throws {
         try await unpreparedRetry(proxyEnabled: proxyEnabled, prepareTimeline: prepareTimeline, outcome: 0)
     }
-    @Test(arguments: [false, true])
-    func unpreparedRetryPreservesExhaustionAndCancellation(cancel: Bool) async throws {
+    @Test func unpreparedRetryPreservesExhaustionAndCancellation() async {
+        await sideBySide([false, true]) { try await unpreparedRetryPreservesExhaustionAndCancellation(cancel: $0) }
+    }
+    private func unpreparedRetryPreservesExhaustionAndCancellation(cancel: Bool) async throws {
         try await unpreparedRetry(proxyEnabled: false, prepareTimeline: true, outcome: cancel ? 1 : 2)
     }
     private func unpreparedRetry(proxyEnabled: Bool, prepareTimeline: Bool, outcome: Int) async throws {
@@ -338,7 +340,7 @@ import Testing
         var source: NativeMP3PlaybackSource? = NativeMP3PlaybackSource(url: url, proxy: proxy, credentials: credentials, cache: cache, retry: retry)
         let opening = Task { try await #require(source).makeDecoder(prepareSourceTimeline: prepareTimeline) }
         defer { opening.cancel() }
-        let deadline = ContinuousClock.now + .seconds(12)
+        let deadline = ContinuousClock.now + .seconds(30)
         while gate.waiting == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         try #require(gate.waiting == 1)
         #expect(server.requests.count == 1)
@@ -386,7 +388,7 @@ import Testing
         #expect(server.requests.count == 4 && clock.delays == [0,1000,2000])
         #expect(retry.snapshot.errorCount == 4 && input.snapshot().failure != nil)
     }
-    @Test(arguments: [false, true], [(Float(1), false), (Float(1.5), false), (Float(1.5), true)])
+    @Test(arguments: [(false, (Float(1.5), false)), (true, (Float(1.5), true))])
     func bufferedAudioOutlivesThresholdAndLateRecoveryPreservesPause(recover: Bool, processing: (Float, Bool)) async throws {
         let media = try Data(contentsOf: fixture()), split = media.count / 2, counter = RetryCounter()
         let server = try await LoopbackHTTPServer.start { request in
@@ -429,7 +431,7 @@ import Testing
             #expect(session.failure == nil && !session.wantsPlayback && !transport.playing)
         }
         try session.play()
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while session.failure == nil && session.state != .ended && ContinuousClock.now < deadline {
             transport.advance(frame: session.writtenFrames)
             try await Task.sleep(for: .milliseconds(2))

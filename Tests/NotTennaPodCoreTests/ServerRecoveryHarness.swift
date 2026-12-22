@@ -70,8 +70,8 @@ final class DevicePhone: @unchecked Sendable {
     /// server it sees speaks protocol 1 only (`Protocol1Server`).
     static func attach(_ world: ExchangeWorld, name: String, protocol1: Bool = false) async throws -> DevicePhone {
         let secrets = MemoryServerSecrets()
-        let nonce = ContractIdentity.randomUUID()
-        let installation = try await world.server.signIn(nonce: nonce)
+        let installation = try await world.server.newInstallation()
+        let nonce = installation.nonce
         let token = installation.client.token ?? ""
         let libraryID = ContractIdentity.randomUUID()
         let root = world.root.appendingPathComponent("device-\(name)-\(UUID().uuidString.prefix(8))")
@@ -211,15 +211,10 @@ extension ExchangeWorld {
         await fresh.close()
     }
 
-    /// The server's key bundle exported and a backup taken with the server stopped (PROTOCOL §11), then the server started again.
+    /// A backup taken with the server stopped (PROTOCOL §11), then the server started again. Its key bundle is the template's.
     func backUp() async throws -> URL {
-        let keys = root.appendingPathComponent("keys.bundle"), backups = root.appendingPathComponent("backups-\(UUID().uuidString.prefix(8))")
-        let passphrase = root.appendingPathComponent("passphrase")
-        try Data("a test passphrase\n".utf8).write(to: passphrase)
+        let backups = root.appendingPathComponent("backups-\(UUID().uuidString.prefix(8))")
         server.stop(keepingData: true)
-        if !FileManager.default.fileExists(atPath: keys.path) {
-            _ = try server.command(["keys", "export", "--data-dir", server.data.path, "--out", keys.path, "--passphrase-file", passphrase.path])
-        }
         _ = try server.command(["backup", "--data-dir", server.data.path, "--out", backups.path])
         try await server.launch()
         return try #require(try FileManager.default.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil).first)
@@ -229,9 +224,14 @@ extension ExchangeWorld {
     /// holds keep working unless an access removal since the backup took them away (PROTOCOL §11.3).
     func restore(_ backup: URL) async throws {
         server.stop(keepingData: true)
-        _ = try server.command(["restore", "--data-dir", server.data.path, "--from", backup.path, "--keys",
-                                root.appendingPathComponent("keys.bundle").path, "--passphrase-file", root.appendingPathComponent("passphrase").path])
+        try await runRestore(backup)
         try await server.launch()
+    }
+
+    private func runRestore(_ backup: URL) async throws {
+        let template = try await ServerTemplate.shared()
+        _ = try server.command(["restore", "--data-dir", server.data.path, "--from", backup.path, "--keys", template.keys.path,
+                                "--passphrase-file", template.passphraseFile.path])
     }
 
     /// `backup` restored onto a new, empty data folder before the server's first start there (a new machine, OPERATIONS
@@ -239,8 +239,7 @@ extension ExchangeWorld {
     func restoreOntoANewFolder(_ backup: URL) async throws {
         try server.wipe()
         try FileManager.default.createDirectory(at: server.data, withIntermediateDirectories: true)
-        _ = try server.command(["restore", "--data-dir", server.data.path, "--from", backup.path, "--keys",
-                                root.appendingPathComponent("keys.bundle").path, "--passphrase-file", root.appendingPathComponent("passphrase").path])
+        try await runRestore(backup)
         try await server.launch()
     }
 

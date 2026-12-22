@@ -17,7 +17,7 @@ struct ShownotesLifetimeViewTests {
     /// newly booted Simulator under load has needed more than three seconds to finish loading (the same failures
     /// occurred before show-note policies existed), and nothing here measures speed.
     private func wait(details: () -> String = { "" }, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition(), "Expected shownotes state: \(details())")
     }

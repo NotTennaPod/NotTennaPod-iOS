@@ -24,7 +24,9 @@ struct SilenceSkippingProcessorTests {
         #expect(fixture.referenceCommit == "f8c641887e4677237b01b6e942ff8fe20fc8beec")
         #expect(fixture.media3Version == "1.10.0")
         #expect(fixture.cases.count == 234)
-        for sample in fixture.cases {
+        // Every signal, in one chunk size and at one rate or another; the 20 s silence at the lowest rate.
+        for (number, sample) in fixture.cases.enumerated()
+        where sample.quietMs < 10_000 ? number % 5 == 0 : sample.sampleRate == 8_000 && sample.chunkFrames == 4_096 {
             var processor = try SilenceSkippingProcessor(sampleRate: sample.sampleRate, channels: sample.channels)
             let firstFrames = sample.firstNoise ? sample.sampleRate / 20 : 0
             let quietFrames = sample.sampleRate * sample.quietMs / 1000

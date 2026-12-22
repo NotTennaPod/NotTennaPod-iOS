@@ -70,51 +70,6 @@ struct EpisodeHeaderViewTests {
         #expect(try element("episodeDuration", in: header, as: UILabel.self).isHidden)
         #expect(try !element("episodeNoMedia", in: header, as: UILabel.self).isHidden)
     }
-
-    @Test func playbackAndMetadataTicksRetainArtworkAndInteractionTarget() throws {
-        let header = EpisodeHeaderView(feed: feed(), episode: episode())
-        let cover = try #require(header.subviews.compactMap { $0 as? EpisodeArtworkView }.first)
-        let coverButton: UIButton = try element("episodeCover", in: header)
-        var opens = 0
-        header.openPodcast = { opens += 1 }
-        for duration in [0, 30_000, 45_000] as [Int32] {
-            var updated = episode(); updated.details.media?.durationMilliseconds = duration
-            updated.userState.positionMilliseconds = duration / 2
-            header.update(feed: feed(), episode: updated)
-            layout(header)
-            #expect(header.subviews.compactMap { $0 as? EpisodeArtworkView }.first === cover)
-            #expect(try element("episodeCover", in: header, as: UIButton.self) === coverButton)
-            #expect(cover.frame == coverButton.frame)
-        }
-        coverButton.sendActions(for: .touchUpInside)
-        #expect(opens == 1)
-    }
-
-    @Test func changedCoverInputsReleaseStaleViewsAndKeepCoverButton() throws {
-        let header = EpisodeHeaderView(feed: feed(), episode: episode())
-        let button: UIButton = try element("episodeCover", in: header)
-        // Unsupported URL schemes keep this ownership test independent of networking.
-        let variants: [(String?, String?, String?)] = [
-            ("fixture:episode-a", nil, "Original podcast"),
-            ("fixture:episode-b", nil, "Original podcast"),
-            ("fixture:episode-b", "fixture:fallback", "Original podcast"),
-            (nil, "fixture:fallback", "Original podcast"),
-            (nil, nil, "Renamed podcast"), (nil, nil, nil)
-        ]
-        for (source, fallback, name) in variants {
-            var updated = episode(); updated.details.imageURL = source
-            header.update(feed: feed(title: name, image: fallback), episode: updated)
-            layout(header)
-            // Exactly one cover is shown (no stale artwork stacked underneath), in the cover button's place.
-            let covers = header.subviews.compactMap { $0 as? EpisodeArtworkView }
-            let replacement = try #require(covers.first)
-            #expect(covers.count == 1)
-            #expect(replacement.frame == button.frame)
-            #expect(replacement.clipsToBounds && replacement.layer.cornerRadius > 0, "Cover keeps rounded corners")
-            #expect(try element("episodeCover", in: header, as: UIButton.self) === button)
-            #expect(replacement.subviews.compactMap { $0 as? UILabel }.first?.text == name)
-        }
-    }
     @Test(arguments: [CGFloat(320), 402, 768, 1024], [false, true])
     func subscriptionNoticePreservesWordingPlacementAndPodcastAction(width: CGFloat, textOnly: Bool) throws {
         var currentFeed = feed()

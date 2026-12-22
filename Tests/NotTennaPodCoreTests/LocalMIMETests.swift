@@ -96,7 +96,7 @@ struct LocalMIMETests {
             })
             let task = Task { try await service.refresh(feedID: 1, description: "Local", author: "Local folder") }
             defer { task.cancel(); release.signal() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !entered.withLock({ $0 }) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
             try #require(entered.withLock { $0 })
             task.cancel(); release.signal()

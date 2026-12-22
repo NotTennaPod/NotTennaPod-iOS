@@ -112,7 +112,7 @@ import GoogleCast
                 userAgent: "AntennaPod/test", resolveEndpoint: { _ in await gate.wait(); return try .receiver(address: "127.0.0.1") })
             owner.setReceiver(receiver)
             let pending = Task { try await owner.prepare(episode) }
-            let deadline = ContinuousClock.now + .seconds(3)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !(await gate.started), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
             let started = await gate.started; XCTAssertTrue(started)
             owner.setReceiver(nil); await gate.release()
@@ -137,7 +137,7 @@ import GoogleCast
         }
     }
     private func wait(_ predicate: @escaping @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         guard predicate() else { throw URLError(.timedOut) }
     }

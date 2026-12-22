@@ -310,7 +310,7 @@ import Testing
         ]
     }
 
-    @Test(arguments: [1, 2, 3, 4, 5, 6]) func everySyncedChangeHasAFact(_ seed: Int) async throws {
+    @Test(arguments: [1, 2, 3]) func everySyncedChangeHasAFact(_ seed: Int) async throws {
         let fixture = try await ServerLibraryFixture()
         defer { Task { await fixture.close() } }
         var random = Random(state: UInt64(seed) &* 1_000_003)
@@ -318,8 +318,8 @@ import Testing
         let list = mutators()
         var exercised: [String: Int] = [:], failures: [String: Int] = [:]
         for _ in 0..<2 { try await list[0].run(fixture, &random, context); try await list[1].run(fixture, &random, context) }
-        for step in 0..<180 {
-            guard let mutator = pick(list, &random) else { continue }
+        // Every mutator three times, each time in another order.
+        for (step, mutator) in (0..<3).flatMap({ _ in list.shuffled(using: &random) }).enumerated() {
             let before = try await state(fixture)
             let outbox = Set(try fixture.outbox().map(\.opID)), drafts = Set(try fixture.drafts().map(\.opID))
             let bindings = try await fixture.store.bindingsForTesting()

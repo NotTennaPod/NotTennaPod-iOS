@@ -12,8 +12,9 @@ public final class NativeNotificationAuthorization: Sendable {
         Self.permitsNotifications((await center.notificationSettings()).authorizationStatus)
     }
 
-    public func request() async throws -> Bool {
-        try await center.requestAuthorization(options: [.alert, .sound])
+    /// Asks the person when a setting that needs notifications is turned on. The setting is kept whatever they answer.
+    public func requestIfNeeded() async {
+        if await !isAuthorized() { _ = try? await center.requestAuthorization(options: [.alert, .sound]) }
     }
 
     static func permitsNotifications(_ status: UNAuthorizationStatus) -> Bool {

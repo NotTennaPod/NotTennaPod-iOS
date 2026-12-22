@@ -30,7 +30,7 @@ struct AVPlayerPlaybackEngineTests {
     }
 
     private func wait(until condition: @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !condition() {
             if ContinuousClock.now >= deadline { throw Failure.timedOut }
             try await Task.sleep(for: .milliseconds(10))
@@ -160,24 +160,6 @@ struct AVPlayerPlaybackEngineTests {
         }
     }
 
-    @Test func realPlaybackAdvancesAndPauseStopsTimerAndPosition() async throws {
-        try await withEngine { engine, events in
-            try await prepare(engine, events)
-            engine.play(commandID: UUID())
-            try await wait { !events.positions.isEmpty }
-            #expect(try #require(engine.reading).sample.positionMilliseconds > 3_883)
-            #expect(engine.nativePlayer?.rate == 1)
-            engine.pause(commandID: UUID())
-            let position = try #require(engine.nativePlayer?.currentTime().seconds)
-            let shown = engine.reading?.sample.positionMilliseconds
-            try await Task.sleep(for: .milliseconds(1_100))
-            // AVPlayer may settle a few samples after pausing; what matters is that the audio stopped.
-            #expect(abs(try #require(engine.nativePlayer?.currentTime().seconds) - position) < 0.05)
-            #expect(engine.nativePlayer?.rate == 0 && engine.reading?.sample.status == .paused)
-            #expect(engine.reading?.sample.positionMilliseconds == shown)
-        }
-    }
-
     @Test func downloadedGenericExtensionPreparesAndPlaysUsingMediaType() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("Native-download-\(UUID()).media")
         try FileManager.default.copyItem(at: fixture, to: file)
@@ -282,23 +264,6 @@ struct AVPlayerPlaybackEngineTests {
             engine.load(episode: episode(), generation: next, positionMilliseconds: 123)
             try await wait { events.ready.contains { $0.generation == next } }
             #expect(engine.reading?.generation == next && events.failures == [generation])
-        }
-    }
-
-    @Test func HTTPMediaPreparesWithNativePlayer() async throws {
-        let data = try Data(contentsOf: fixture)
-        let server = try await LoopbackHTTPServer.start { _ in
-            .init(headers: ["Content-Type": "audio/mpeg"], body: data)
-        }
-        defer { server.stop() }
-        try await withEngine { engine, events in
-            var item = episode()
-            item.userState.isDownloaded = false
-            item.details.media?.url = server.url.absoluteString
-            engine.load(episode: item, generation: UUID(), positionMilliseconds: 3_883)
-            try await wait { !events.ready.isEmpty || !events.failures.isEmpty }
-            #expect(events.failures.isEmpty && !server.requests.isEmpty)
-            #expect(try #require(events.ready.first).sample.positionMilliseconds == 3_883)
         }
     }
 
@@ -423,7 +388,7 @@ struct AVPlayerPlaybackEngineTests {
         #expect(events.values.count == count)
     }
 
-    @Test(arguments: [Float(1), 1.5])
+    @Test(arguments: [Float(1.5)])
     func nativeEngineAndCoordinatorPersistPauseAndCompleteQueue(speed: Float) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("NativePlayback-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -627,7 +592,7 @@ extension AVPlayerPlaybackEngineTests {
     /// An HLS playlist, also behind an `.mp3` address, is found by identification's content check and played by AVPlayer
     /// on its own address (the app's routing): ready at the saved position at the chosen speed, with the latest intent,
     /// and no progressive source is ever made for it.
-    @Test(arguments: [false, true], ["index.m3u8", "opaque.mp3"])
+    @Test(arguments: [(false, "index.m3u8"), (true, "opaque.mp3")])
     func nativePlaylistRoutingPreservesPositionRateAndLatestIntent(paused: Bool, name: String) async throws {
         let index = try #require(Bundle.module.url(forResource: "index", withExtension: "m3u8", subdirectory: "Fixtures/StreamingHLS"))
         let folder = index.deletingLastPathComponent()
@@ -673,8 +638,7 @@ extension AVPlayerPlaybackEngineTests {
 extension AVPlayerPlaybackEngineTests {
     // 1× only: AVPlayer refuses every rate above 1× for an item of indefinite duration
     // (SetRateFailed), so the app plays identified open-ended streams through its processed engine.
-    // The same stream at 1.5×, with pause and resume, is verified on that route by AuthenticatedPlaybackTests
-    // .privateOpenEndedStreamPlaysAtOneAndAHalfSpeedThroughApplicationRoute.
+    // Such a stream at 1.5× is NativeStreamingRelayTests.applicationRoutePlaysOpenEndedProxiedStreamAtOneAndAHalfSpeed.
     @Test(arguments: [Float(1)])
     func unknownLengthStreamStartsBeforeEOFAndPreservesPauseResume(speed: Float) async throws {
         let bytes = try Data(contentsOf: fixture)

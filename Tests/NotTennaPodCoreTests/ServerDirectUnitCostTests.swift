@@ -8,63 +8,45 @@ import Testing
 @Suite(.serialized) struct ServerDirectUnitCostTests {
     typealias Cutover = ServerBoundedCutoverTests
 
-    /// The steps the store's connection runs to apply `records` as a direct unit, on a library holding the arriving
-    /// podcast with `episodes` episodes (its first three queued), every other one of which was queued once and left.
-    static func steps(episodes: Int, _ records: [ServerRecord]) async throws -> Int64 {
-        let fixture = try await ServerLibraryFixture()
-        let applier = try await ServerProjectionUnitTests.Applier(fixture)
-        try await applier.apply(try Cutover.arrivingRecords(count: episodes))
-        try await applier.apply(stride(from: 4, through: episodes, by: 2).map {
-            ServerProjectionUnitTests.membership(Cutover.wire($0), Cutover.arrivingGeneration, false)
-        })
-        let before = await fixture.store.statementStepsForTesting()
-        let result = try await applier.apply(records)
-        let after = await fixture.store.statementStepsForTesting()
-        #expect(!result.published && result.work < 250, "a direct unit: \(result)")
-        await fixture.close()
-        return after - before
-    }
-
-    /// The same unit on a library of 600 and of 6,000 episodes: within a small allowance of each other.
-    static func expectBounded(_ label: String, _ records: @autoclosure () throws -> [ServerRecord],
-                              sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let small = try await steps(episodes: 600, try records())
-        let large = try await steps(episodes: 6_000, try records())
-        print("COST \(label): \(small) steps with 600 episodes, \(large) with 6,000")
-        #expect(large < small + small / 2 + 2_000, "\(label): \(small) steps with 600 episodes, \(large) with 6,000", sourceLocation: sourceLocation)
-    }
-
-    /// Another device removes the podcast: hidden in its unit, its episodes never listed there (they go afterwards).
-    @Test func aLargeRemovalsUnitDoesNotGrowWithThePodcast() async throws {
-        try await Self.expectBounded("removal", [Cutover.removal(Cutover.arriving, Cutover.arrivingGeneration)])
-    }
-
-    /// Another podcast subscribed elsewhere: its episodes are found by podcast, the queue's members by their own index.
-    @Test func aSubscriptionsUnitDoesNotGrowWithTheLibrary() async throws {
-        let podcast = "p1:" + String(repeating: "9", count: 64)
-        try await Self.expectBounded("subscription", [
-            ServerRecord(entity: "podcast", id: podcast, fieldGroup: "identity", value: ["refresh_url": "https://example.test/queue.xml",
-                "aliases": [["url": "https://example.test/queue.xml", "normalized": "https://example.test/queue.xml"]]]),
-            ServerRecord(entity: "podcast", id: podcast, fieldGroup: "subscription", value: ["state": "subscribed", "generation_id": .string("g1:" + String(repeating: "9", count: 64))]),
-            ServerRecord(entity: "podcast", id: podcast, fieldGroup: "policy", value: ["keep_updated": true, "new_episodes_action": "global"])])
-    }
-
-    /// One bounded transaction of a hidden removal reads its next batch only, not the podcast's whole list.
-    @Test func aHiddenRemovalBatchDoesNotGrowWithThePodcast() async throws {
-        func batch(_ episodes: Int) async throws -> Int64 {
+    /// On a library of 300 episodes of one podcast and on one of 3,000 (its first three queued, every other one queued once and left):
+    /// another podcast subscribed elsewhere, a queue edit, the podcast's removal (hidden in its unit, its episodes never
+    /// listed there) and one bounded transaction of the hidden removal each cost about the same.
+    @Test func directUnitsDoNotGrowWithTheLibrary() async throws {
+        let other = "p1:" + String(repeating: "9", count: 64)
+        let units: [(label: String, records: [ServerRecord])] = [
+            ("a subscription", [
+                ServerRecord(entity: "podcast", id: other, fieldGroup: "identity", value: ["refresh_url": "https://example.test/queue.xml",
+                    "aliases": [["url": "https://example.test/queue.xml", "normalized": "https://example.test/queue.xml"]]]),
+                ServerRecord(entity: "podcast", id: other, fieldGroup: "subscription", value: ["state": "subscribed", "generation_id": .string("g1:" + String(repeating: "9", count: 64))]),
+                ServerRecord(entity: "podcast", id: other, fieldGroup: "policy", value: ["keep_updated": true, "new_episodes_action": "global"])]),
+            ("a queue edit", [
+                ServerProjectionUnitTests.membership(Cutover.wire(250), Cutover.arrivingGeneration, true),
+                ServerProjectionUnitTests.position(Cutover.wire(250), Cutover.arrivingGeneration, try QueueKey.between(nil, nil, positionWriteID: UUID()))]),
+            ("a removal", [Cutover.removal(Cutover.arriving, Cutover.arrivingGeneration)])]
+        func costs(_ episodes: Int) async throws -> [(label: String, steps: Int64)] {
             let fixture = try await ServerLibraryFixture()
+            let store = fixture.store
             let applier = try await ServerProjectionUnitTests.Applier(fixture)
             try await applier.apply(try Cutover.arrivingRecords(count: episodes))
-            try await applier.apply([Cutover.removal(Cutover.arriving, Cutover.arrivingGeneration)])
-            let before = await fixture.store.statementStepsForTesting()
-            #expect(try await fixture.store.deleteHiddenRemovalBatch().progressed)
-            let after = await fixture.store.statementStepsForTesting()
+            try await applier.apply(stride(from: 4, through: episodes, by: 2).map {
+                ServerProjectionUnitTests.membership(Cutover.wire($0), Cutover.arrivingGeneration, false)
+            })
+            var costs: [(label: String, steps: Int64)] = []
+            for unit in units {
+                let before = await store.statementStepsForTesting()
+                let result = try await applier.apply(unit.records)
+                costs.append((unit.label, await store.statementStepsForTesting() - before))
+                #expect(!result.published && result.work < 250, "\(unit.label): a direct unit: \(result)")
+            }
+            let before = await store.statementStepsForTesting()
+            #expect(try await store.deleteHiddenRemovalBatch().progressed)
+            costs.append(("a batch of the hidden removal", await store.statementStepsForTesting() - before))
             await fixture.close()
-            return after - before
+            return costs
         }
-        let small = try await batch(600), large = try await batch(6_000)
-        print("COST hidden removal batch: \(small) steps with 600 episodes, \(large) with 6,000")
-        #expect(large < small + small / 2 + 2_000, "\(small) steps with 600 episodes, \(large) with 6,000")
+        for (small, large) in zip(try await costs(300), try await costs(3_000)) {
+            #expect(large.steps < small.steps + small.steps / 2 + 2_000, "\(small.label): \(small.steps) steps with 300 episodes, \(large.steps) with 3,000")
+        }
     }
 
     /// Queue edits of twenty episodes: the projection reads and decodes each row once (the feed's and the twenty
@@ -184,18 +166,11 @@ import Testing
             await fixture.close()
             return (longest, after - before, unit)
         }
-        let small = try await steps(1_000), large = try await steps(10_000)
-        print("COST staged catalog: longest staging transaction \(small.staging) steps for 1,000 episodes, \(large.staging) for 10,000; "
+        let small = try await steps(300), large = try await steps(3_000)
+        print("COST staged catalog: longest staging transaction \(small.staging) steps for 300 episodes, \(large.staging) for 3,000; "
               + "switch \(small.switch) (\(small.unit.rowsWritten) rows) and \(large.switch) (\(large.unit.rowsWritten) rows)")
-        #expect(large.staging < small.staging * 2 + 5_000, "staging: \(small.staging) steps for 1,000 episodes, \(large.staging) for 10,000")
-        #expect(large.switch < small.switch * 2 + 5_000, "switch: \(small.switch) steps for 1,000 episodes, \(large.switch) for 10,000")
-    }
-
-    /// A queue edit: the queue's projection reads the queue membership records, not every episode record.
-    @Test func aQueueEditsUnitDoesNotGrowWithTheLibrary() async throws {
-        try await Self.expectBounded("queue edit", [
-            ServerProjectionUnitTests.membership(Cutover.wire(500), Cutover.arrivingGeneration, true),
-            ServerProjectionUnitTests.position(Cutover.wire(500), Cutover.arrivingGeneration, try QueueKey.between(nil, nil, positionWriteID: UUID()))])
+        #expect(large.staging < small.staging * 2 + 5_000, "staging: \(small.staging) steps for 300 episodes, \(large.staging) for 3,000")
+        #expect(large.switch < small.switch * 2 + 5_000, "switch: \(small.switch) steps for 300 episodes, \(large.switch) for 3,000")
     }
 }
 

@@ -13,7 +13,7 @@ struct PlayerFavoriteViewTests {
         (view as? PlayerView) ?? view.subviews.lazy.compactMap { player(in: $0) }.first
     }
     private func wait(details: () -> String = { "" }, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition(), "Expected favorite state: \(details())")
     }

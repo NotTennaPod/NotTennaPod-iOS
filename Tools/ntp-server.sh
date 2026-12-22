@@ -10,8 +10,6 @@
 #                                             internal/webui/dist (what the web's install-into-server does), then
 #                                             the same `make build`, into .work/ntp-server/<server>+web-<web>/. The archived
 #                                             server source stays beside the binary in src/ (the witness runs there).
-#   Tools/ntp-server.sh --web-copy [commit]   prints the archived web copy (built, with node_modules) the web actor
-#                                             runs from: .work/ntp-web/<commit>/
 #   --commit <sha>                            build an exact server revision instead of the pin
 #
 # Both builds name their version explicitly (the server's Makefile would otherwise take `git describe` of whatever
@@ -28,11 +26,11 @@ mode=server
 web_commit=""
 while (( $# )); do
   case $1 in
-    --with-web|--web-copy)
-      mode=${1#--}
+    --with-web)
+      mode=with-web
       if (( $# > 1 )) && [[ $2 != --* ]]; then web_commit=$2; shift; fi;;
     --commit) (( $# > 1 )) || { print -u2 "ntp-server: --commit needs a commit"; exit 2 }; commit=$2; shift;;
-    *) print -u2 "usage: $0 [--with-web [commit] | --web-copy [commit]] [--commit <sha>]"; exit 2;;
+    *) print -u2 "usage: $0 [--with-web [commit]] [--commit <sha>]"; exit 2;;
   esac
   shift
 done
@@ -52,7 +50,7 @@ need_server() {
   git -C $checkout cat-file -e "$commit^{commit}" 2>/dev/null || { print -u2 "ntp-server: $checkout has no commit $commit"; exit 1 }
 }
 
-# The archived web copy, built, with the checkout's node_modules when the lockfiles match.
+# The archived web copy (.work/ntp-web/<commit>/), built with the checkout's node_modules when the lockfiles match.
 web_copy() {
   local web=$root/.work/ntp-web/$web_commit
   if [[ -f $web/.ready ]]; then print -r -- $web; return; fi
@@ -78,8 +76,6 @@ web_copy() {
 }
 
 case $mode in
-  web-copy)
-    web_copy;;
   with-web)
     out=$root/.work/ntp-server/$commit+web-$web_commit
     binary=$out/nottennapod-server

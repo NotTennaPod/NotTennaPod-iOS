@@ -15,7 +15,7 @@ import Testing
             delegate: RelaySessionDelegate(proxy: PodcastProxy()))
     }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         try #require(predicate())
     }

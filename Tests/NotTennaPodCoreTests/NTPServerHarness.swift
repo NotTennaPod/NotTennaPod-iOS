@@ -16,11 +16,13 @@ enum HarnessError: Error, CustomStringConvertible {
 struct NTPClient: Sendable {
     let base: URL
     var token: String?
+    var protocolVersion = 1
 
     func send(_ method: String, _ path: String, _ body: ContractJSON? = nil, origin: Bool = false) async throws -> ContractJSON {
-        var request = URLRequest(url: base.appendingPathComponent(path))
+        guard let url = URL(string: path, relativeTo: base) else { throw HarnessError.server("no address: \(path)") }
+        var request = URLRequest(url: url)
         request.httpMethod = method
-        request.setValue("1", forHTTPHeaderField: "NotTennaPod-Protocol")
+        request.setValue(String(protocolVersion), forHTTPHeaderField: "NotTennaPod-Protocol")
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try body.canonicalData()
@@ -38,6 +40,8 @@ struct NTPClient: Sendable {
 struct NTPInstallation: Sendable {
     let client: NTPClient
     let installID: String
+    /// The installation's transport nonce (PROTOCOL §15.4): signing in again with it resumes the installation.
+    let nonce: String
     let accountID: String
     let namespace: String
 

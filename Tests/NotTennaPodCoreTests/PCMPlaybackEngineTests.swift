@@ -44,7 +44,7 @@ import Testing
         }
         func requestCount() async -> Int { held.count }
         func waitForCount(_ count: Int) async throws {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
             while !(held.count >= count && held[count - 1].pending != nil) && ContinuousClock.now < deadline { await Task.yield() }
             try #require(held.count >= count && held[count - 1].pending != nil)
         }
@@ -365,7 +365,7 @@ import Testing
     }
 
     func wait(_ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !condition() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition(), sourceLocation: sourceLocation)
     }

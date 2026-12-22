@@ -9,16 +9,6 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-if python3 "$root/Tools/validation-lock.py" --verify; then
-    :
-elif [ "${1:-}" = "--check" ] && python3 "$root/Tools/validation-lock.py" --verify-readonly; then
-    # The host's existing --check helper uses Foundation Process, which can close extra descriptors.
-    # Its authenticated live ancestor still holds the lock; mutation never takes this branch.
-    :
-else
-    exec python3 "$root/Tools/validation-lock.py" --kind sync -- /bin/sh "$0" "$@"
-fi
-
 check=0
 if [ "${1:-}" = "--check" ]; then
     check=1

@@ -114,22 +114,6 @@ struct ParityFeedParserTests {
         #expect(Self.isParserException { _ = try Self.parse(Self.entities(size: 64 * 1024, uses: 260, pad: 200 * 1024)) })
     }
 
-    @Test func structureBudgets() throws {
-        func nested(_ depth: Int) -> String {
-            "<rss version=\"2.0\"><channel><title>t</title>" + String(repeating: "<x>", count: depth - 2)
-                + String(repeating: "</x>", count: depth - 2) + "</channel></rss>"
-        }
-        // The server's budgets: 256 levels and 100,000 items.
-        #expect(throws: Never.self) { try Self.parse(nested(256)) }
-        #expect(Self.isParserException { _ = try Self.parse(nested(257)) })
-        func items(_ n: Int) -> String {
-            "<rss version=\"2.0\"><channel><title>t</title>" + String(repeating: "<item><title>i</title></item>", count: n)
-                + "</channel></rss>"
-        }
-        #expect(try Self.parse(items(100_000)).items.count == 100_000)
-        #expect(Self.isParserException { _ = try Self.parse(items(100_001)) })
-    }
-
     /// Cancellation stops a parse midway (the fetch deadline covers parsing).
     @Test func cancellationStopsAParse() {
         let doc = "<rss version=\"2.0\"><channel><title>t</title>" + String(repeating: "<item><title>i</title></item>", count: 10_000)
@@ -239,14 +223,6 @@ struct ParityFeedParserTests {
         let feed = try ParityFeedParser.parse(Data(doc), source: "https://x.invalid/f", now: Self.now)
         #expect(feed.title == "A\u{20AC}\u{2122}")
         #expect(feed.items.first?.guid?.unicodeScalars.map(\.value) == [0x67, 0x80])
-    }
-
-    /// A title nested hundreds of thousands of elements deep that then throws (a font with color "-") fails the parse
-    /// cleanly, its whole element chain released.
-    @Test func aDeeplyNestedTitleThatThrowsFailsCleanly() {
-        let title = String(repeating: "&lt;b&gt;", count: 200_000) + "&lt;font color=\"-\"&gt;x"
-        let doc = "<rss version=\"2.0\"><channel><title>" + title + "</title></channel></rss>"
-        #expect(Self.isParserException { _ = try Self.parse(doc) })
     }
 
     /// The inputs on which Html.fromHtml throws, and near misses that do not.

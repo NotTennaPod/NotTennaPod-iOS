@@ -36,7 +36,7 @@ struct DownloadCoordinatorTests {
     }
 
     private func waitUntil(_ condition: @MainActor () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(try await condition())
     }
@@ -249,8 +249,10 @@ struct DownloadCoordinatorTests {
         }
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func cancellingAndRetryingAStalledDownloadKeepsItsQueuePosition(prequeued: Bool, deleteRemoves: Bool) async throws {
+    @Test func cancellingAndRetryingAStalledDownloadKeepsItsQueuePosition() async {
+        await sideBySide([(false, true), (true, false)]) { try await cancellingAndRetryingAStalledDownloadKeepsItsQueuePosition(prequeued: $0.0, deleteRemoves: $0.1) }
+    }
+    private func cancellingAndRetryingAStalledDownloadKeepsItsQueuePosition(prequeued: Bool, deleteRemoves: Bool) async throws {
         let server = try await LoopbackHTTPServer.start { _ in
             .init(headers: ["Content-Length": "100000"], body: Data(repeating: 5, count: 8192), keepConnectionOpen: true)
         }

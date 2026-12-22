@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-/// The parity parse against the shared feed vectors (NotTennaPod-Server `contract/vectors/feeds`, `feed_values.json`
-/// and `feed_date_symbols.json`): Android AntennaPod 3.12.1's own parser classes on the emulator, which the server's
+/// The parity parse's value rules against the shared vectors (NotTennaPod-Server `contract/vectors`, `feed_values.json`
+/// and `feed_date_symbols.json`; the whole documents are `FeedParserParityTests`'): Android AntennaPod 3.12.1's own parser classes on the emulator, which the server's
 /// parse passes too. Every applicable vector must pass. Strings in the vectors are exact UTF-16; as in the server's
 /// tests, an unpaired surrogate reads as U+FFFD (Swift strings, like Go's, hold none), and the parse's own output
 /// has U+FFFD there as well.
@@ -51,59 +51,6 @@ import Testing
             }
         }
         return try ContractJSON.decode(out)
-    }
-
-    /// The parse's outcome for one corpus file in the vectors' schema.
-    static func corpusResult(file: String) throws -> ContractJSON {
-        let data = try Data(contentsOf: vectors.appendingPathComponent("feeds/" + file))
-        do {
-            return try ParityFeedParser.parse(data, source: corpusSource + file, now: corpusNow).vectorObject
-        } catch let error as ParityParseError {
-            return ["error": .string(error.label), "detail": error.detail.map(ContractJSON.string) ?? .null]
-        }
-    }
-
-    /// The paths where two results differ (array positions kept).
-    static func differences(_ path: String, _ a: ContractJSON, _ b: ContractJSON, into output: inout [String]) {
-        if case .object(let left) = a, case .object(let right) = b {
-            for name in Set(left.names + right.names).sorted() {
-                differences(path + "." + name, left[name] ?? .null, right[name] ?? .null, into: &output)
-            }
-            return
-        }
-        if case .array(let left) = a, case .array(let right) = b, left.count == right.count {
-            for (index, pair) in zip(left, right).enumerated() { differences(path + "[\(index)]", pair.0, pair.1, into: &output) }
-            return
-        }
-        if a != b { output.append(path) }
-    }
-
-    // MARK: Feed corpus
-
-    /// Every corpus file parses to Android's result; hostile files compare only the outcome, the feed type or the
-    /// error label (Android has no budgets).
-    @Test func feedCorpus() throws {
-        let lines = try String(contentsOf: Self.vectors.appendingPathComponent("feeds/expected.jsonl"), encoding: .utf8)
-            .split(separator: "\n")
-        #expect(lines.count == 2947)
-        var failed: [String] = []
-        for line in lines {
-            let row = try Self.decode(Data(line.utf8))
-            let file = try #require(row["file"]?.stringValue)
-            var expected = try #require(row["result"])
-            var actual = try Self.corpusResult(file: file)
-            if file.hasPrefix("hostile-") {
-                expected = ["error": expected["error"] ?? .null, "type": expected["type"] ?? .null]
-                actual = ["error": actual["error"] ?? .null, "type": actual["type"] ?? .null]
-            }
-            var paths: [String] = []
-            Self.differences("", actual, expected, into: &paths)
-            if !paths.isEmpty {
-                failed.append("\(file) differs at \(paths.prefix(5))\n  parity:  \(((try? actual.canonicalString()) ?? "").prefix(700))\n  android: \(((try? expected.canonicalString()) ?? "").prefix(700))")
-            }
-        }
-        print("parity feed corpus: \(lines.count) files, \(failed.count) differ")
-        #expect(failed.isEmpty, "\(failed.count) of \(lines.count) corpus files differ:\n\(failed.prefix(8).joined(separator: "\n"))")
     }
 
     // MARK: Values

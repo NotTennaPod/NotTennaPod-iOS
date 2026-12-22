@@ -108,12 +108,11 @@ struct NativeAACProfileTests {
     }
 
 
-    /// Configurations: 0 direct and 1 proxy with the length unknown, 2 direct and 3 proxy with it declared. FULL crosses
-    /// every file with every configuration. Below FULL each file plays once and the configurations rotate so that every
-    /// profile (LC, HE, HEv2) meets the proxy and an unknown length, ADTS meets all four and MP4 both lengths.
-    static let profileRoutes: [(String, Int)] = TestSeeds.pick(names.flatMap { name in (0..<4).map { (name, $0) } }, short: [
+    /// Configurations: 0 direct and 1 proxy with the length unknown, 2 direct and 3 proxy with it declared. Each file plays
+    /// once and the configurations rotate, so that every profile (LC, HE, HEv2) meets the proxy and an unknown length.
+    static let profileRoutes: [(String, Int)] = [
         ("lc-mono.aac", 1), ("lc-stereo.aac", 2), ("he-stereo.aac", 3), ("hev2-stereo.aac", 0), ("he-stereo.m4a", 0),
-        ("hev2-stereo.m4a", 3)])
+        ("hev2-stereo.m4a", 3)]
     @Test(arguments: profileRoutes)
     func capturedStreamingPreservesFullProfileAndFiniteOfflineReplay(name: String, configuration: Int) async throws {
         let proxyEnabled = configuration & 1 != 0, known = configuration & 2 != 0

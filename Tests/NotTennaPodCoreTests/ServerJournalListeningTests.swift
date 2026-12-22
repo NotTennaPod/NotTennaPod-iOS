@@ -20,10 +20,9 @@ import Testing
 
     /// Overlapping sessions: this phone listens (its saves not exported yet) while another device's later listening of the
     /// episode arrives. Its last played and history show at once; marks that freeze both hide them.
-    @Test(arguments: TestSeeds.mutated) func anotherDevicesNewerListeningShowsDuringUnexportedListening(mutated: Bool) async throws {
+    @Test func anotherDevicesNewerListeningShowsDuringUnexportedListening() async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store
-        if mutated { await store.setAdoptionFaultsForTesting([.recordsOnlyListening]) }
         let player = StorePlayer(store)
         try await player.load(one)
         try await player.play(); try await player.listen(30)
@@ -32,11 +31,7 @@ import Testing
         let later = own + 3_600_000
         _ = try await store.applyRecordsForTesting(Self.listening(later))
         let state = try await Self.state(store, one)
-        if mutated {
-            #expect(state.lastPlayedTimeMilliseconds == own, "frozen by the marks")
-        } else {
-            #expect(state.lastPlayedTimeMilliseconds == later && state.lastPlayedHistoryMilliseconds == later, "\(state)")
-        }
+        #expect(state.lastPlayedTimeMilliseconds == later && state.lastPlayedHistoryMilliseconds == later, "\(state)")
         await fixture.close()
     }
 
@@ -47,13 +42,11 @@ import Testing
     /// A remote history cut while this phone's listening is unexported (five and thirty seconds of
     /// listening, a remote entry a minute and an hour later): the cut removes the remote entry and the history shows this
     /// phone's unexported save, which no remote cut can cover. Taking the unexported listening from what the row showed
-    /// (the first revision, a mutation) keeps the removed remote time.
-    @Test(arguments: [(5, Int64(60_000), false), (30, Int64(3_600_000), false)]
-          + (TestSeeds.full ? [(5, Int64(60_000), true)] : []))
-    func aRemoteHistoryCutLeavesOnlyTheUnexportedListening(seconds: Int, later: Int64, mutated: Bool) async throws {
+    /// keeps the removed remote time.
+    @Test(arguments: [(5, Int64(60_000)), (30, Int64(3_600_000))])
+    func aRemoteHistoryCutLeavesOnlyTheUnexportedListening(seconds: Int, later: Int64) async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store
-        if mutated { await store.setAdoptionFaultsForTesting([.displayedRowListening]) }
         let player = StorePlayer(store)
         try await player.load(one)
         try await player.play(); try await player.listen(seconds)
@@ -62,20 +55,15 @@ import Testing
         #expect(try await Self.state(store, one).lastPlayedHistoryMilliseconds == own + later, "the other device's later entry shows")
         _ = try await store.applyRecordsForTesting(Self.historyCut())
         let shown = try await Self.state(store, one).lastPlayedHistoryMilliseconds
-        if mutated {
-            #expect(shown == own + later, "the removed remote time stays")
-        } else {
-            #expect(shown == own, "only the unexported save stays: \(String(describing: shown)) vs \(own)")
-        }
+        #expect(shown == own, "only the unexported save stays: \(String(describing: shown)) vs \(own)")
         await fixture.close()
     }
 
     /// A save below an already shown remote time changes nothing the row shows, yet it is this phone's unexported entry: a
     /// later remote cut must leave it, not an empty history.
-    @Test(arguments: TestSeeds.mutated) func aSaveBelowARemoteTimeSurvivesTheRemoteCut(mutated: Bool) async throws {
+    @Test func aSaveBelowARemoteTimeSurvivesTheRemoteCut() async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store
-        if mutated { await store.setAdoptionFaultsForTesting([.displayedRowListening]) }
         _ = try await store.applyRecordsForTesting(Self.listening(Self.now + 3_600_000))
         let player = StorePlayer(store)
         try await player.load(one)
@@ -85,20 +73,15 @@ import Testing
         _ = try await store.applyRecordsForTesting(Self.historyCut())
         let shown = try await Self.state(store, one).lastPlayedHistoryMilliseconds
         let own = Self.now + 30_000
-        if mutated {
-            #expect(shown != own, "the save is lost: \(String(describing: shown))")
-        } else {
-            #expect(shown == own, "this phone's unexported listening: \(String(describing: shown))")
-        }
+        #expect(shown == own, "this phone's unexported listening: \(String(describing: shown))")
         await fixture.close()
     }
 
     /// Another device's later listening, then an accepted value that lowers it (its normalized time) while this phone's
     /// earlier listening is still unexported: last played and history show the lowered value, not the one replaced.
-    @Test(arguments: TestSeeds.mutated) func aLoweredRemoteValueIsShownOverTheReplacedOne(mutated: Bool) async throws {
+    @Test func aLoweredRemoteValueIsShownOverTheReplacedOne() async throws {
         let (fixture, _, one, _) = try await Local.library()
         let store = fixture.store
-        if mutated { await store.setAdoptionFaultsForTesting([.displayedRowListening]) }
         let player = StorePlayer(store)
         try await player.load(one)
         try await player.play(); try await player.listen(5)
@@ -106,11 +89,7 @@ import Testing
         _ = try await store.applyRecordsForTesting(Self.listening(own + 120_000))
         _ = try await store.applyRecordsForTesting(Self.listening(own + 60_000))
         let state = try await Self.state(store, one)
-        if mutated {
-            #expect(state.lastPlayedTimeMilliseconds == own + 120_000, "the replaced value stays")
-        } else {
-            #expect(state.lastPlayedTimeMilliseconds == own + 60_000 && state.lastPlayedHistoryMilliseconds == own + 60_000, "\(state)")
-        }
+        #expect(state.lastPlayedTimeMilliseconds == own + 60_000 && state.lastPlayedHistoryMilliseconds == own + 60_000, "\(state)")
         await fixture.close()
     }
 

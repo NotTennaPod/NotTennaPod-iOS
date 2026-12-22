@@ -58,13 +58,12 @@ import Testing
 
     /// Two subscribers from the start and a late one: every set reaches each, in order, with consecutive sequences, the
     /// right identity and origins; the late one gets exactly the suffix after its baseline; the store's close finishes all
-    /// three and its receipt is the last set. A hub that drops delivery (a mutation) leaves the subscribers empty.
-    @Test(arguments: TestSeeds.mutated) func everySubscriberGetsEverySetInOrder(mutated: Bool) async throws {
+    /// three and its receipt is the last set. A hub that drops delivery leaves the subscribers empty.
+    @Test func everySubscriberGetsEverySetInOrder() async throws {
         let fixture = try await ServerLibraryFixture(server: false)
         let store = fixture.store
         let feed = try await store.insert(ServerLibraryFixture.fetched(count: 6))
         let ids = feed.episodes.map(\.id)
-        if mutated { store.changes.setFaultsForTesting([.dropDelivery]) }
         let first = store.changes.subscribe(), second = store.changes.subscribe()
         #expect(first.baseline == second.baseline && first.identity == store.changes.identity)
         try await Self.writes(store, ids, rounds: 40)
@@ -75,11 +74,6 @@ import Testing
         try await store.close()
         let early = await Self.drain(first.changes), other = await Self.drain(second.changes), after = await Self.drain(late.changes)
         #expect(early != nil && other != nil && after != nil, "every stream finished at the close")
-        if mutated {
-            #expect(early?.isEmpty == true && after?.isEmpty == true, "dropped")
-            await fixture.close()
-            return
-        }
         for (name, sets, baseline) in [("first", early ?? [], first.baseline), ("second", other ?? [], second.baseline), ("late", after ?? [], late.baseline)] {
             #expect(sets.map(\.sequence) == Array((baseline + 1)...receipt), "\(name): \(sets.map(\.sequence))")
             #expect(sets.allSatisfy { $0.identity == store.changes.identity && !$0.isEmpty }, "\(name)")
@@ -103,15 +97,14 @@ import Testing
     }
 
     /// A subscription made after (or while) the store closes finishes at once: no consumer of a closed library waits for
-    /// sets that never come. Without the terminal state (a mutation), it never finishes.
-    @Test(arguments: TestSeeds.mutated) func aSubscriptionAfterTheCloseFinishesAtOnce(mutated: Bool) async throws {
+    /// sets that never come. Without the terminal state, it never finishes.
+    @Test func aSubscriptionAfterTheCloseFinishesAtOnce() async throws {
         let fixture = try await ServerLibraryFixture(server: false)
         let store = fixture.store
-        if mutated { store.changes.setFaultsForTesting([.noTerminalFlag]) }
         try await store.close()
         let late = store.changes.subscribe()
-        let sets = await Self.drain(late.changes, within: .seconds(mutated ? 2 : 10))
-        if mutated { #expect(sets == nil, "never finishes") } else { #expect(sets?.isEmpty == true) }
+        let sets = await Self.drain(late.changes, within: .seconds(10))
+        #expect(sets?.isEmpty == true)
         await fixture.close()
     }
 
@@ -274,9 +267,9 @@ import Testing
 
     /// Paused at 10 s while a recovery holds the position; the base already has another device's 25 s. The hold's release
     /// commits; its knowledge reaches the adoption before the step returns, so the player adopts and Play starts at 25 s.
-    /// Telling only at the exchange's end (a mutation) leaves the release untold while the exchange goes on: Play starts
+    /// Telling only at the exchange's end leaves the release untold while the exchange goes on: Play starts
     /// at the stale 10 s.
-    @Test(arguments: TestSeeds.mutated) func aHoldsReleaseIsToldBeforeTheExchangeGoesOn(mutated: Bool) async throws {
+    @Test func aHoldsReleaseIsToldBeforeTheExchangeGoesOn() async throws {
         typealias Baseline = ServerAdoptionBaselineTests
         let (fixture, store, one, _) = try await Baseline.library(at: 10_000)
         let player = StorePlayer(store)
@@ -284,11 +277,10 @@ import Testing
         let newer = ContractIdentity.randomUUID()
         try await store.installBaseUnderHoldForTesting(ServerLocalPlaybackTests.one, Baseline.position(newer, 25_000, lastPlayed: Baseline.now + 100_000))
         let engine = try Self.engine(fixture)
-        if mutated { await engine.setDeferDeliveryForTesting(true) }
         let events = await engine.events()
         _ = try await LibraryChangeOrigin.$current.withValue(.sync) { try await engine.releaseHoldsForTesting() }
         let untold = !store.syncChanges.isEmpty
-        let knowledge = await Self.first(events, within: .seconds(mutated ? 2 : 10)) { event in
+        let knowledge = await Self.first(events, within: .seconds(10)) { event in
             if case .positionKnowledge(let known) = event { return known.concerns(one) }
             return false
         }
@@ -296,12 +288,8 @@ import Testing
         if knowledge != nil { _ = try await player.adopt() }
         try await player.play()
         let start = try #require(try Baseline.lastStart(fixture))
-        if mutated {
-            #expect(untold && knowledge == nil && start["start_position"]?.integerValue == 10_000, "\(start)")
-        } else {
-            #expect(!untold, "nothing committed is left untold")
-            #expect(start["start_position"]?.integerValue == 25_000 && start["observed_claim"]?.stringValue == newer, "\(start)")
-        }
+        #expect(!untold, "nothing committed is left untold")
+        #expect(start["start_position"]?.integerValue == 25_000 && start["observed_claim"]?.stringValue == newer, "\(start)")
         await engine.close()
         await fixture.close()
     }
@@ -309,8 +297,8 @@ import Testing
     /// Against the server: another device's changes are pulled and archived but not applied yet, and this phone has a
     /// change to push. The Force full synchronization applies them as units, then pushes: at that request, and at every
     /// request of the engine, nothing it committed is left untold (the request barrier). Telling only at the exchange's
-    /// end (a mutation) leaves the units untold at the push.
-    @Test(arguments: TestSeeds.mutated) func nothingCommittedIsUntoldAtARequest(mutated: Bool) async throws {
+    /// end leaves the units untold at the push.
+    @Test func nothingCommittedIsUntoldAtARequest() async throws {
         try await ExchangeWorld.run { world in
             let (a, b, _, ids, _) = try await ServerExchangeConcurrencyTests.twoPhones(world)
             let onB = try await ServerExchangeConcurrencyTests.same(ids[0], from: a, on: b)
@@ -326,14 +314,13 @@ import Testing
                 requests.withLock { $0.append(path) }
                 if !store.syncChanges.isEmpty { violations.withLock { $0.append(path) } }
             }
-            if mutated { await a.engine.setDeferDeliveryForTesting(true) }
             await a.engine.requestFullSynchronization()
             _ = await a.engine.exchange(full: true)
             await a.exchange()
             let found = violations.withLock { $0 }
             #expect(requests.withLock { $0.contains("v1/push") }, "\(requests.withLock { $0 })")
             #expect(try await a.store.episode(id: ids[0])?.userState.isFavorite == true, "B's change applied")
-            if mutated { #expect(!found.isEmpty, "the deferred delivery is caught") } else { #expect(found.isEmpty, "untold at \(found)") }
+            #expect(found.isEmpty, "untold at \(found)")
         }
     }
 }

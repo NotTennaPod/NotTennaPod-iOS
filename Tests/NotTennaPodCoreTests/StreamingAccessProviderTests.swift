@@ -173,7 +173,7 @@ struct StreamingAccessProviderTests {
             let item = episode()
             let pending = Task { try await provider.access(for: item) }
             defer { pending.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while monitor.pendingObservationCount == 0 && ContinuousClock.now < deadline { await Task.yield() }
             try #require(monitor.pendingObservationCount == 1)
             try preferences.setAllowed(.streaming, true)

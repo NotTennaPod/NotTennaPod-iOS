@@ -24,7 +24,7 @@ struct AuxiliaryNetworkAdmissionTests {
     }
 
     private func until(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition())
     }

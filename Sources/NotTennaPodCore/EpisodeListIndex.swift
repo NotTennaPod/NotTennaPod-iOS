@@ -1,17 +1,5 @@
 import Foundation
 
-#if DEBUG
-/// Test-only mutations of the list model (`LibraryScreenMutationTests`): each must be caught by its witness.
-enum ScreenModelFault: Hashable, Sendable {
-    /// `tieByEpisodeOnly`: Episodes ties by episode ID alone. `nullsLast`: NULL sorts last ascending. `removeByNewKey`: a
-    /// removal is looked up by the new key. `equalKeyAfter`: an equal key goes on the wrong side of its ID tie.
-    /// `countsNotKept`: the per-feed counts are not kept. `feedResetIgnored`: a podcast that entered or left the lists (a
-    /// held removal, a reveal) is patched as a header change only.
-    case tieByEpisodeOnly, nullsLast, removeByNewKey, equalKeyAfter, countsNotKept, feedResetIgnored
-}
-nonisolated(unsafe) var screenModelFaults: Set<ScreenModelFault> = []
-#endif
-
 /// One of the episode lists a screen shows, with what decides its membership and order: Inbox, Episodes (with its
 /// filter), Favorites, Playback history and a podcast's own list. Queue and Downloads are the person's own collections and
 /// are recomputed from them instead.
@@ -85,16 +73,10 @@ public enum EpisodeListSpec: Equatable, Sendable {
     public func precedes(_ a: EpisodeListMember, _ b: EpisodeListMember) -> Bool {
         switch self {
         case .inbox(let sort), .favorites(let sort):
-#if DEBUG
-            if screenModelFaults.contains(.equalKeyAfter), Self.column(a, b, ascending: sort.ascending) == nil { return a.id > b.id }
-#endif
             return Self.column(a, b, ascending: sort.ascending) ?? (a.id < b.id)
         case .episodes(let filter, let sort):
             if let order = Self.column(a, b, ascending: sort.ascending) { return order }
-            var byEpisode = !Set(filter.effective.values).isDisjoint(with: ["played", "queued", "is_favorite"])
-#if DEBUG
-            if screenModelFaults.contains(.tieByEpisodeOnly) { byEpisode = true }
-#endif
+            let byEpisode = !Set(filter.effective.values).isDisjoint(with: ["played", "queued", "is_favorite"])
             if byEpisode || a.feedID == b.feedID { return a.id < b.id }
             return a.feedID < b.feedID
         case .history:
@@ -111,13 +93,6 @@ public enum EpisodeListSpec: Equatable, Sendable {
     private static func column(_ a: EpisodeListMember, _ b: EpisodeListMember, ascending: Bool) -> Bool? {
         guard case .integer(let left) = a.key, case .integer(let right) = b.key else { return nil }
         if left == right { return nil }
-#if DEBUG
-        if screenModelFaults.contains(.nullsLast) {
-            guard let left else { return !ascending }
-            guard let right else { return ascending }
-            return ascending ? left < right : left > right
-        }
-#endif
         guard let left else { return ascending }
         guard let right else { return !ascending }
         return ascending ? left < right : left > right
@@ -216,9 +191,6 @@ public struct EpisodeListIndex {
                     ? spec.member(feedID: value.feed.id, episode: value.episode) : nil
             }
             if let old, let new, !spec.precedes(old, new), !spec.precedes(new, old), old.feedID == new.feedID { continue }
-#if DEBUG
-            if screenModelFaults.contains(.removeByNewKey), old != nil, let new { leaving.append(new); joining.append(new); continue }
-#endif
             if let old { leaving.append(old) }
             if let new { joining.append(new) }
         }

@@ -19,7 +19,7 @@ struct StreamingFormatMatrixTests {
     }
 
     private func wait(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !(await condition()) {
             if ContinuousClock.now >= deadline { throw Failure.timedOut }
             try await Task.sleep(for: .milliseconds(10))

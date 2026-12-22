@@ -39,7 +39,7 @@ import Testing
         while clock.now < end {
             for phone in phones { await phone.exchange() }
             if try await condition() { return }
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(10))
         }
         throw HarnessError.server("\(label): the condition never held")
     }
@@ -54,8 +54,7 @@ import Testing
     /// The server is restored; A restores the release; B recovers from a full snapshot that holds it: B's ledger takes it
     /// once (to download and to notify), across a crash in the publication, and nothing brings it back once done: more
     /// exchanges, a relaunch, a repair. A phone attaching afterwards sees it as seen.
-    @Test(arguments: [nil, "full.written", "full.published"])
-    func scenario38ARecoverySnapshotsUnseenReleaseDrivesTheLedgerOnce(crash point: String?) async throws {
+    @Test func scenario38ARecoverySnapshotsUnseenReleaseDrivesTheLedgerOnce() async throws {
         try await ExchangeWorld.run { world in
             Discovery.serve(world, "/r38.xml", "R38", Discovery.items("r38", 1...3))
             let a = try await world.device("A")
@@ -76,12 +75,7 @@ import Testing
             try await world.restore(backup)
             _ = try await Recovery.recover(a)
             #expect(try Self.ledger(a).filter { $0[0] == wire }.count == 1, "A's own release, once")
-            if let point {
-                await b.engine.setCrashPoint(PushPull.crashOnce(at: point))
-                let crashed = await b.engine.exchange()
-                #expect(crashed.error == "InjectedCrash()", "\(point): \(crashed.error ?? "no crash")")
-                try await b.relaunch()
-            }
+            try await b.exchange(dyingAt: ["full.written", "full.published"])
             await b.exchange()
             let recovery = try #require(try await Recovery.recovery(b))
             #expect(recovery.finished && recovery.complete == true && recovery.prefix == false, "a full recovery: \(recovery)")
@@ -103,7 +97,7 @@ import Testing
             let c = try await world.attach("C")
             #expect(try c.rows("SELECT state, notified FROM ntp_ledger WHERE occurrence = '\(wire)'") == [["done", "1"]], "an attachment's release is seen")
             await c.close()
-            try await world.converge([a, b], "r38 \(point ?? "")")
+            try await world.converge([a, b], "r38")
         }
     }
 
@@ -440,47 +434,6 @@ extension ServerRecoveryDiscoveryTests {
     }
 
 
-    /// A (past the backup) subscribes to a new feed and finds release 4 while the registration is pending (its catalog
-    /// observation and discovery are drafts, its ledger entry keyed by the registration); it pushes only the
-    /// subscription, unpulled. Restored, B then A recover: the subscription's resolution, in A's full snapshot,
-    /// materializes the drafts (sent, the ledger keyed by the podcast's generation), and release 4 reaches the server.
-    @Test(arguments: [nil, "full.written", "full.published"])
-    func acceptedRegistrationInFullSnapshotResolvesItsDiscoveryDrafts(crash point: String?) async throws {
-        try await ExchangeWorld.run { world in
-            Discovery.serve(world, "/nr.xml", "NR", Discovery.items("nr", 1...3))
-            let (a, ids) = try await Copies.subscribed(world)
-            let b = try await world.device("B")
-            let backup = try await world.backUp()
-            try await a.store.setFavorite(episodeID: ids[0], favorite: true)
-            await a.exchange(); await b.exchange()
-            guard case .updated(let fetched) = try await FeedFetcher().fetch(FeedFetchRequest(source: world.url("nr.xml"), parity: true)) else { throw HarnessError.server("no feed") }
-            let feed = try await a.store.insert(fetched)
-            Discovery.serve(world, "/nr.xml", "NR", Discovery.items("nr", 1...4))
-            try await Self.refresh(a, feed.id)
-            #expect(try a.rows("SELECT count(*) FROM ntp_drafts") != [["0"]], "its discoveries wait as drafts")
-            #expect(try a.rows("SELECT count(*) FROM ntp_ledger WHERE generation_id LIKE 'registration:%'") != [["0"]])
-            _ = await a.engine.run([.push])
-            #expect(try a.rows("SELECT count(*) FROM ntp_outbox WHERE receipt IS NULL") == [["0"]], "the subscription sent, not pulled")
-            Discovery.serve(world, "/nr.xml", "NR", Discovery.items("nr", 1...3))
-            try await world.restore(backup)
-            _ = try await Recovery.recover(b)
-            if let point {
-                await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
-                #expect(await a.engine.exchange().error == "InjectedCrash()")
-                try await a.relaunch()
-            }
-            for _ in 0..<3 { await a.exchange() }
-            #expect(try await Recovery.recovery(a)?.finished == true)
-            #expect(try a.rows("SELECT state FROM ntp_registrations WHERE feed_id = \(feed.id)") == [["resolved"]], "resolved")
-            #expect(try a.rows("SELECT count(*) FROM ntp_drafts") == [["0"]], "the drafts materialized")
-            #expect(try await a.store.serverUnsentChanges() == 0, "and were sent")
-            #expect(try a.rows("SELECT count(*) FROM ntp_ledger WHERE generation_id LIKE 'registration:%'") == [["0"]], "the ledger keyed by the generation")
-            let fresh = try await world.attach("fresh-nr")
-            #expect(try await fresh.store.feeds().flatMap(\.episodes).contains { $0.details.identifier == "nr-4" }, "release 4 reached the server")
-            await fresh.close()
-            try await world.converge([a, b], "registration in full snapshot")
-        }
-    }
 }
 
 /// Recovery with discovery against the pinned server.
@@ -536,11 +489,11 @@ extension ServerRecoveryDiscoveryTests {
         }
     }
 
-    /// The accepted-registration recovery with a URL edit while the registration and its discoveries are drafts. The
+    /// A (past the backup) subscribes to a new feed, finds release 4 and edits the feed's URL while the registration is pending (its
+    /// discoveries are drafts, its ledger entry keyed by the registration); it pushes, unpulled, and is restored after B. The
     /// server fetched the catalog (old URL) before A's full snapshot: the snapshot's podcast is A's own feed (the
     /// registration's), never a second one, in one publication with the drafts' materialization, across both crashes.
-    @Test(arguments: [nil, "full.written", "full.published"])
-    func registrationWithPendingURLEdit(crash point: String?) async throws {
+    @Test func registrationWithPendingURLEdit() async throws {
         try await ExchangeWorld.run { world in
             Discovery.serve(world, "/ne.xml", "NE", Discovery.items("ne", 1...3))
             let (a, ids) = try await Copies.subscribed(world)
@@ -566,11 +519,7 @@ extension ServerRecoveryDiscoveryTests {
             try await Self.exchange(until: { try b.rows("SELECT count(*) FROM ntp_records WHERE entity = 'episode' AND field_group = 'identity' AND CAST(value AS TEXT) LIKE '%\"guid\":\"ne-1\"%'") == [["1"]] },
                                     [b], label: "the server's catalog")
             try await a.relaunch()
-            if let point {
-                await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
-                #expect(await a.engine.exchange().error == "InjectedCrash()")
-                try await a.relaunch()
-            }
+            try await a.exchange(dyingAt: ["full.written", "full.published"])
             for _ in 0..<3 { await a.exchange() }
             let recovery = try #require(try await Recovery.recovery(a))
             #expect(recovery.finished && recovery.complete == true && recovery.prefix == false, "\(recovery)")
@@ -580,6 +529,11 @@ extension ServerRecoveryDiscoveryTests {
             #expect(try await a.store.feeds().flatMap(\.episodes).filter { $0.details.identifier == "ne-1" }.count == 1)
             #expect(try a.rows("SELECT state FROM ntp_registrations WHERE feed_id = \(feed.id)") == [["resolved"]])
             #expect(try a.rows("SELECT count(*) FROM ntp_drafts") == [["0"]])
+            #expect(try await a.store.serverUnsentChanges() == 0, "the drafts materialized and were sent")
+            #expect(try a.rows("SELECT count(*) FROM ntp_ledger WHERE generation_id LIKE 'registration:%'") == [["0"]], "the ledger keyed by the generation")
+            let fresh = try await world.attach("fresh-ne")
+            #expect(try await fresh.store.feeds().flatMap(\.episodes).contains { $0.details.identifier == "ne-4" }, "release 4 reached the server")
+            await fresh.close()
             try await world.converge([a, b], "registration with a URL edit")
         }
     }

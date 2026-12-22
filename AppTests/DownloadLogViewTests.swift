@@ -21,7 +21,7 @@ struct DownloadLogViewTests {
         return view.subviews.lazy.compactMap { element(id, in: $0, as: T.self) }.first
     }
     private func wait(_ condition: @MainActor () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition())
     }

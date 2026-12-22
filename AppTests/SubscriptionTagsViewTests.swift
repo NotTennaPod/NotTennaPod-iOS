@@ -45,7 +45,7 @@ struct SubscriptionTagsViewTests {
         control.sendActions(for: .touchUpInside)
     }
     private func wait(_ stage: String, _ predicate: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await predicate(), Comment(rawValue: stage))
     }

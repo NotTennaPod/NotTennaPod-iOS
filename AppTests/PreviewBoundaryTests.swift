@@ -57,7 +57,7 @@ struct PreviewBoundaryTests {
         return view.subviews.lazy.compactMap { find(id, in: $0) as T? }.first
     }
     private func wait(_ message: String, _ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition(), "\(message)", sourceLocation: sourceLocation)
     }

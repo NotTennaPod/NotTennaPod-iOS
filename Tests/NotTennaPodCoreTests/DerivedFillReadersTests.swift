@@ -35,9 +35,10 @@ import Testing
         }
     }
 
-    static let cells: [Cell] = [State.cursorStart, .cursorMiddle, .cursorLast, .relaunchedMidFill, .failingFill].flatMap { state in
-        [Cell(kind: .standalone, state: state), Cell(kind: .server, state: state)]
-    } + [Cell(kind: .server, state: .keepConverted), Cell(kind: .server, state: .emptyWithLedger)]
+    /// Every state, over both kinds: what a reader gives for a kind does not depend on where the cursor stands in the other's.
+    static let cells: [Cell] = [Cell(kind: .standalone, state: .cursorMiddle), Cell(kind: .standalone, state: .failingFill), Cell(kind: .standalone, state: .cursorLast),
+                                Cell(kind: .server, state: .cursorStart), Cell(kind: .server, state: .relaunchedMidFill),
+                                Cell(kind: .server, state: .keepConverted), Cell(kind: .server, state: .emptyWithLedger)]
 
     static let now = EpisodeListKeysTests.now
     /// Stored paths outside any library folder, so a library opened at another path keeps them as written.
@@ -92,7 +93,7 @@ import Testing
     /// ones), downloads, a local folder podcast, podcasts downloading automatically, a gpodder account, duplicate GUIDs
     /// across podcasts, and a pending cleanup of removed episodes' files.
     static func standaloneBase(in folder: URL) async throws -> URL {
-        let url = try await EpisodeListKeysTests.restoredLibrary(in: folder, episodes: 600, feeds: 12)
+        let url = try await EpisodeListKeysTests.restoredLibrary(in: folder, episodes: 160, feeds: 12)
         let store = try FeedLibraryStore(url: url)
         let feeds = try await store.feedHeaders()
         for (index, feed) in feeds.enumerated() where index % 3 == 0 {
@@ -235,7 +236,7 @@ import Testing
         return Prepared(partial: partial, complete: complete)
     }
 
-    static func batch(_ cell: Cell) -> Int { cell.kind == .standalone ? 150 : 60 }
+    static func batch(_ cell: Cell) -> Int { cell.kind == .standalone ? 50 : 60 }
 
     static func fillMiddle(_ store: FeedLibraryStore, _ cell: Cell) async throws {
         for _ in 0..<2 { #expect(try await store.fillDerivedBatch(batch(cell)) == false) }

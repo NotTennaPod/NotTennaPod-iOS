@@ -66,7 +66,7 @@ struct FeedFilterEditorTests {
         var editor: FeedFilterEditor? = FeedFilterEditor(feed: feed, store: store)
         editor?.toggle(group: .favorite, index: 0)
         editor = nil // The dialog closes; nothing else holds the editor.
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while try await store.feed(id: feed.id)?.episodeFilter.values != ["is_favorite"], ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }

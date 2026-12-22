@@ -130,14 +130,16 @@ import Testing
     @Test func sourceAutoHideDelayDoesNotHideAnError() async throws {
         try #require(!UIAccessibility.isVoiceOverRunning, "This timing fixture requires VoiceOver off; accessibility keeps controls visible")
         let view = PlaybackVideoView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        #expect(view.autoHideDelay == .milliseconds(2500))
+        view.autoHideDelay = .milliseconds(100)
         let shown = ContinuousClock.now
         view.setControlsVisible(true)
         let deadline = shown + .seconds(5)
         while view.controlsVisible && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(!view.controlsVisible)
-        #expect(shown.duration(to: ContinuousClock.now) >= .milliseconds(2500))
+        #expect(shown.duration(to: ContinuousClock.now) >= .milliseconds(100))
         view.showError("Playback failed")
-        try await Task.sleep(for: .milliseconds(2700))
+        try await Task.sleep(for: .milliseconds(200))
         #expect(view.controlsVisible)
         view.cancelAutoHide()
     }

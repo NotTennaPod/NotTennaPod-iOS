@@ -378,8 +378,8 @@ enum ParityWebsite {
     /// The HTML5 entity table (Go's html package has the same one): with the semicolon any entity, without it only
     /// the legacy (jsoup "base") entities. A name longer than every entry is none, and is not hashed (the server's
     /// jsoupLongestEntity).
-    static func entity(_ name: [UInt8], semicolon: Bool, guarded: Bool = true) -> [UInt8]? {
-        if guarded && name.count > longestEntity { return nil }
+    static func entity(_ name: [UInt8], semicolon: Bool) -> [UInt8]? {
+        if name.count > longestEntity { return nil }
         if let r = singleEntities[name] {
             var out: [UInt8] = []
             GoStrings.appendRune(&out, r)

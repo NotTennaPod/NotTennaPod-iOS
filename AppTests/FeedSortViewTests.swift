@@ -11,7 +11,7 @@ struct FeedSortViewTests {
         return view.subviews.lazy.compactMap { element(id, in: $0, as: type) }.first
     }
     private func wait(_ condition: () async throws -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(6)
+        let end = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition())
     }

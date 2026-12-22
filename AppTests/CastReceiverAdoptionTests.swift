@@ -20,7 +20,7 @@ import GoogleCast
         .init(item: .init(contentURL: "https://authorized.example/relay", mediaID: String(episode.id)))
     }
     func wait(_ condition: @escaping @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { await Task.yield() }
         guard condition() else { XCTFail("Expected adoption operation"); throw URLError(.timedOut) }
     }

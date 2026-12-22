@@ -41,14 +41,6 @@ struct EpisodeListScreen {
     var spec: EpisodeListSpec? { if case .index(let index) = source { index.spec } else { nil } }
 }
 
-#if DEBUG
-/// Test-only mutations of the list patch (`IncrementalScreenViewTests`): the reading position is not kept, every built
-/// row is built again, every patch draws the whole screen, a queue change does not repaint rows, and a row is repainted
-/// only when its model was replaced (not from what it was painted from).
-enum ScreenPatchFault: Hashable { case readingPositionNotKept, everyRowRebuilt, renderEveryPatch, queueRepaintSkipped, paintedStateIgnored }
-nonisolated(unsafe) var screenPatchFaults: Set<ScreenPatchFault> = []
-#endif
-
 // Incremental list screens: committed changes reach the open screen as patches of the rows they change.
 extension LibraryViewController {
     enum CollectionList { case queue, downloads }
@@ -278,12 +270,7 @@ extension LibraryViewController {
         guard !holdForSwipe(id), let value = value ?? libraryEpisode(id) else { return false }
         let desired = RowPaint(episode: actionBindings[id]?.model.snapshot().episode ?? value.episode,
                                queued: isQueued(id), header: .init(value.feed))
-        var stale = desired != rowPaints[id] || actionBindings[id] == nil
-#if DEBUG
-        if screenPatchFaults.contains(.paintedStateIgnored) { stale = actionBindings[id] == nil }
-        if screenPatchFaults.contains(.everyRowRebuilt) { stale = true }
-#endif
-        return stale
+        return desired != rowPaints[id] || actionBindings[id] == nil
     }
 
     /// Whether a patch names what a row of episode `id` shows: the episode itself, its joining or leaving the queue
@@ -303,9 +290,6 @@ extension LibraryViewController {
     /// reading position, item-anchored. A list going to or from empty is drawn again (its empty state and toolbar).
     func patchEpisodeList(_ delta: LibraryMirrorDelta) {
         guard var screen = listScreen else { render(); return }
-#if DEBUG
-        if screenPatchFaults.contains(.renderEveryPatch) { render(); return }
-#endif
         // A podcast page whose filter or sort changed, or a list whose sort or filter preference changed, opens again.
         if let spec = screen.spec, spec != currentListSpec(spec) { retireActionPresentation(); render(); return }
         let before = screen.count
@@ -395,19 +379,9 @@ extension LibraryViewController {
                 actionBindings[id] = nil
             }
         }
-#if DEBUG
-        if screenPatchFaults.contains(.everyRowRebuilt) {
-            for id in list.views.keys where !inserted.contains(id) { changed.insert(id); actionBindings[id] = nil }
-        }
-#endif
         // Rows whose queue membership changed show it (an indicator and its spoken value), on every list: the episodes the
         // patch named as joining or leaving, never the whole queue.
-        var queueChanges = delta.queueMembers
-#if DEBUG
-        if screenPatchFaults.contains(.queueRepaintSkipped) { queueChanges = [] }
-#endif
-        queueMembershipChecks += queueChanges.count
-        for id in queueChanges where list.contains(id) && !inserted.contains(id) { changed.insert(id) }
+        for id in delta.queueMembers where list.contains(id) && !inserted.contains(id) { changed.insert(id) }
         for id in changed {
             guard let value = libraryEpisode(id) else { continue }
             displayedEpisodeValues[id] = value
@@ -417,11 +391,7 @@ extension LibraryViewController {
         if queueChanged { attachQueueDrag() }
         list.restoreViewOrder(in: content)
         episodeListResized()
-#if DEBUG
-        if !screenPatchFaults.contains(.readingPositionNotKept) { restoreItemAnchor(anchor, in: list) }
-#else
         restoreItemAnchor(anchor, in: list)
-#endif
         updateVisibleContent()
         // A podcast page's header: its stored fields in place (a height change draws the page again), and the
         // "interacted" state of its episodes.

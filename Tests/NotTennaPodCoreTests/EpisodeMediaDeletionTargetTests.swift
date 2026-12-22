@@ -318,7 +318,7 @@ import Synchronization
             let coordinator = LocalFolderCoordinator(store: store, refresh: { _ in Issue.record("stale commit must not refresh"); return .superseded })
             let deletion = Task { try await coordinator.deleteMedia(target: target, playback: playback, removeFromQueue: true) }
             defer { deletion.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !presenter.waiting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
             try #require(presenter.waiting)
             let replacementFolder = file.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("reconnected")

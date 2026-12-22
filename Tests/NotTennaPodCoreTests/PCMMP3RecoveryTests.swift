@@ -116,7 +116,7 @@ import Testing
         }
     }
 
-    @Test(arguments: [false, true], [false, true])
+    @Test(arguments: [(true, false), (false, true)])
     func unknownLengthMP3SeekAndRecoveryKeepPositionAndSettings(proxyEnabled: Bool, hasMLLT: Bool) async throws {
         // V2.4 native MLLT coverage complements the v2.3 persistent-store cases.
         let bytes = hasMLLT ? MP3RequiredID3MetadataTests.playbackTag(version: 4) + (try media(.plain)) : try media(.plain)

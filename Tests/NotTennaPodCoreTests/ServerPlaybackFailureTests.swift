@@ -85,7 +85,8 @@ import Testing
         await clean.fixture.close()
         #expect(!golden.isEmpty, "\(path.name) records a playback fact")
         #expect(clean.writes > 0)
-        for failAfter in 1...clean.writes {
+        // The first write, one in between and the last: all are inside the one savepoint.
+        for failAfter in Set([1, (clean.writes + 1) / 2, clean.writes]).sorted() {
             let (fixture, _, before, _) = try await Self.run(path, failAfter: failAfter)
             let label = "\(path.name) failing after write \(failAfter)"
             #expect(try fixture.newFacts(after: before).filter { Self.types.contains($0.type) }.isEmpty, "\(label): a fact survived")

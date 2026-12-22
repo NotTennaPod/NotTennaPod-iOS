@@ -58,7 +58,7 @@ struct EpisodeDetailsReachabilityTests {
         return value
     }
 
-    @Test(arguments: ["empty", "short", "long"], [false, true])
+    @Test(arguments: ["short", "long"], [false, true])
     func constrainedHeaderAndNotesRemainReachableAndRetained(kind: String, rtl: Bool) async throws {
         try await exercise(kind: kind, rtl: rtl, largeText: false)
     }

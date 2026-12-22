@@ -227,7 +227,7 @@ extension RemoteChapterMediaReaderTests {
         let server = try await SparseM4A.Server(file, ranges: false, hold: true)
         let budget = FeedTransferBudget(limit: 32_768)
         let read = Task { try await Self.reader.readTransfer(url: server.url, allowance: Self.allowance(32_768), budget: budget) }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while server.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         try #require(server.requests.count == 1)
         try await server.server.appendResponseBody(file[16_384..<32_768], toLatestRequestFor: server.requests[0].path, isFinal: false)

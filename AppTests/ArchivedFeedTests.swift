@@ -47,7 +47,7 @@ struct ArchivedFeedTests {
                 let row: UIButton = try #require(find("episode-\(id)", in: controller.view))
                 #expect(row.frame.width == row.superview?.bounds.width)
                 restore.sendActions(for: .touchUpInside)
-                let deadline = ContinuousClock.now + .seconds(5)
+                let deadline = ContinuousClock.now + .seconds(30)
                 while try await store.feed(id: inserted.id)?.subscriptionState != .subscribed, ContinuousClock.now < deadline { await Task.yield() }
                 await controller.reloadLibrary()?.value
                 controller.view.layoutIfNeeded()

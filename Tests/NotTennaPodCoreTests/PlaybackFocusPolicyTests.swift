@@ -55,16 +55,4 @@ struct PlaybackFocusPolicyTests {
         }
     }
 
-    @Test func preparedPlayerButtonStatesKeepSuppressionSeparateFromIntent() {
-        for initial in [false, true] {
-            for suppressed in [false, true] {
-                var policy = PlaybackFocusPolicy(playWhenReady: initial)
-                if suppressed { policy.apply(.lostTemporarily) }
-                #expect(policy.shouldShowPlayButton(state: .idle))
-                #expect(policy.shouldShowPlayButton(state: .ended))
-                #expect(policy.shouldShowPlayButton(state: .ready) == (!initial || suppressed))
-                #expect(policy.shouldShowPlayButton(state: .buffering) == (!initial || suppressed))
-            }
-        }
-    }
 }

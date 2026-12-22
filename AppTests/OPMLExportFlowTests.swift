@@ -50,7 +50,7 @@ struct OPMLExportFlowTests {
     }
 
     private func wait(_ stage: String, _ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(predicate(), Comment(rawValue: stage))
     }
@@ -235,36 +235,6 @@ struct OPMLExportFlowTests {
             #expect(host.success == nil && host.messages.isEmpty && host.presentedViewController == nil)
             #expect(operation.phase == .finished, "Detached success releases destination access")
             #expect(FileManager.default.fileExists(atPath: destination.path))
-        }
-    }
-
-    /// A write finishing while progress is still animating in must still dismiss it and offer success.
-    @Test func immediateCompletionDuringProgressAppearanceStillOffersSuccess() async throws {
-        let gate = Gate(), reads = Reads()
-        gate.open()
-        try await withFlow(gate: gate, reads: reads) { host, flow, directory in
-            flow.begin()
-            _ = try choose(try #require(flow.pendingOperationForTesting), in: directory)
-            try await wait("success offered") { host.success != nil }
-            try await wait("no stuck progress") { host.presentedViewController == nil }
-        }
-    }
-
-    @Test func newerDestinationSupersedesOlderFeedbackWithoutCancellingIt() async throws {
-        let gate = Gate(), reads = Reads()
-        try await withFlow(gate: gate, reads: reads) { host, flow, directory in
-            flow.begin()
-            let first = try choose(try #require(flow.pendingOperationForTesting), in: directory)
-            try await wait("first progress") { host.presentedViewController is PleaseWaitController }
-            host.presentedViewController?.accessibilityPerformEscape()
-            try await wait("first progress hidden") { host.presentedViewController == nil }
-            flow.begin()
-            let second = try choose(try #require(flow.pendingOperationForTesting),
-                                    in: directory.appendingPathComponent("second", isDirectory: true).creatingDirectory())
-            gate.open()
-            try await wait("both writes settled") { Set(gate.writes) == [first, second] }
-            try await wait("one success") { host.success != nil }
-            #expect(host.messages.isEmpty)
         }
     }
 

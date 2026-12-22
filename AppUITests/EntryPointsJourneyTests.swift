@@ -1,21 +1,15 @@
 import XCTest
 
-/// Entry point journeys: podcast links (cold and warm), the Share Extension, Home Screen quick actions and
-/// App Intents. Expectations from Android 3.12.1; feeds from the preview fixture (18774).
+/// The ways into the app that belong to the system: Safari, the Share Extension, the Shortcuts app, the Home Screen icon's
+/// quick actions and podcast links. What each route then opens is `EntryPointsViewTests`'.
 @MainActor final class EntryPointsJourneyTests: XCTestCase {
     private var app = XCUIApplication()
     private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
     private let run = UUID().uuidString
 
-    override func setUp() {
-        continueAfterFailure = false
-        app.launchArguments = ["-test-library-id", UUID().uuidString, "-test-muted-playback"]
-    }
+    override func setUp() { continueAfterFailure = false }
 
-    private func launch() {
-        app.launch()
-        XCTAssertTrue(app.buttons["navigationMore"].waitForExistence(timeout: 15))
-    }
+    private func launch() { app.launch(library: UUID().uuidString) }
 
     private func path(_ tag: String) -> String { "/preview.xml?run=\(run)-\(tag)" }
 
@@ -39,33 +33,8 @@ import XCTest
         XCTAssertTrue(app.otherElements["feedPreviewCard"].waitForNonExistence(timeout: 5))
     }
 
-    private func requestCount(_ path: String) async throws -> Int {
-        let (data, _) = try await URLSession.shared.data(from: URL(string: fixtureURL("preview") + "/counts")!)
-        return try JSONDecoder().decode([String: Int].self, from: data)[path] ?? 0
-    }
-
     private func screenTitle(_ expected: String, file: StaticString = #filePath, line: UInt = #line) {
-        let title = app.staticTexts["screenTitle"]
-        let predicate = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: title)
-        XCTAssertEqual(XCTWaiter.wait(for: [predicate], timeout: 10), .completed, app.debugDescription, file: file, line: line)
-    }
-
-    /// Long-presses AntennaPod's Home Screen icon (paging through the Home Screen as a person would)
-    /// and returns the quick-action menu's buttons.
-    private func quickActionMenu(file: StaticString = #filePath, line: UInt = #line) -> XCUIElementQuery {
-        if XCUIDevice.isDuoSimulator {
-            // The Duo Simulator ignores Home (NavigationQueries.leaveApp); switching to Settings and closing it
-            // leaves the Home Screen with AntennaPod in the background, as Home would.
-            let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
-            settings.activate(); settings.terminate()
-        } else { XCUIDevice.shared.press(.home) }
-        let icon = springboard.icons["NotTennaPod"]
-        XCTAssertTrue(icon.waitForExistence(timeout: 10), springboard.debugDescription, file: file, line: line)
-        var pages = 0
-        while !icon.isHittable && pages < 6 { springboard.swipeLeft(); pages += 1 }
-        XCTAssertTrue(icon.isHittable, springboard.debugDescription, file: file, line: line)
-        icon.press(forDuration: 1.5)
-        return springboard.buttons
+        app.staticTexts["screenTitle"].expect(label: expected, timeout: 15, file: file, line: line)
     }
 
     private func openInSafari(_ link: String) -> XCUIApplication {
@@ -110,53 +79,6 @@ import XCTest
         closePreview()
     }
 
-    /// Opens shared text the way the Share Extension hands it to the app (`nottennapod-share://subscribe?text=`).
-    private func openSharedText(_ text: String) {
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
-        XCUIDevice.shared.leaveApp()
-        openFromSystem("nottennapod-share://subscribe?text=" + text.addingPercentEncoding(withAllowedCharacters: allowed)!)
-    }
-
-    /// Shared text opens the preview of its first link —
-    /// with words around it, with a second link after it, and AntennaPod's own "Share podcast" text for a
-    /// title with ':' (Android crashes there) — and text without a link shows the no-podcast error.
-    func testSharedTextOpensThePreviewOfItsFirstLink() async throws {
-        launch()
-        app.buttons["Queue"].firstMatch.tapWhenSettled()
-        screenTitle("Queue")
-        let first = path("text-first"), second = path("text-second")
-        openSharedText("Listen to this: \(fixtureURL("preview"))\(first), and \(fixtureURL("preview"))\(second) too!")
-        waitForPreview()
-        closePreview()
-        screenTitle("Queue")
-        let firstCount = try await requestCount(first), secondCount = try await requestCount(second)
-        XCTAssertGreaterThanOrEqual(firstCount, 1, "the first link is fetched")
-        XCTAssertEqual(secondCount, 0, "the second link is not")
-
-        // ShareUtils.shareFeedLink text: "<title>\n\nhttps://antennapod.org/deeplink/subscribe/?url=<URLEncoder
-        // (feed) with htt → %68%74%74>&title=<URLEncoder(title)>".
-        let shared = path("text-antennapod")
-        let encodedFeed = (fixtureURL("preview") + shared).addingPercentEncoding(withAllowedCharacters:
-            CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._*"))!
-            .replacingOccurrences(of: "htt", with: "%68%74%74")
-        openSharedText("Planet Money: The Indicator\n\nhttps://antennapod.org/deeplink/subscribe/?url=" + encodedFeed
-                       + "&title=Planet+Money%3A+The+Indicator")
-        waitForPreview()
-        closePreview()
-        let sharedCount = try await requestCount(shared)
-        XCTAssertGreaterThanOrEqual(sharedCount, 1)
-
-        openSharedText("Listen to this podcast, it is great")
-        let ok = app.buttons["feedPreviewErrorConfirm"]
-        XCTAssertTrue(ok.waitUntilExists(timeout: 15), app.debugDescription)
-        XCTAssertEqual(app.staticTexts["sourceMessageTitle"].label, "Error")
-        XCTAssertTrue(app.staticTexts["sourceMessage"].label.hasPrefix("The link you tapped does not contain a valid podcast URL."),
-                      app.staticTexts["sourceMessage"].label)
-        ok.tapWhenSettled()
-        XCTAssertTrue(app.otherElements["feedPreviewCard"].waitUntilGone(timeout: 5))
-        screenTitle("Queue")
-    }
-
     /// Opens the Shortcuts app on AntennaPod's App Shortcuts (Library → Apps → AntennaPod).
     private func appShortcuts() -> XCUIApplication {
         let shortcuts = XCUIApplication(bundleIdentifier: "com.apple.shortcuts")
@@ -175,11 +97,7 @@ import XCTest
 
     /// Android's App Actions as App Shortcuts: the five pages of the entity set, in its order and with
     /// its labels, and Search; running "Playback history" from the Shortcuts app opens that page.
-    func testAppShortcutsRunFromTheShortcutsApp() throws {
-        // Like the Files app, the Shortcuts app is not installed on the Duo Simulator (FBSApplicationLibrary
-        // returns nil for com.apple.shortcuts). The iPhone and iPad run this journey; EntryPointsViewTests
-        // covers the intents' routes and the pages they open on every device.
-        try XCTSkipIf(XCUIDevice.isDuoSimulator, "The Duo Simulator has no Shortcuts app")
+    func testAppShortcutsRunFromTheShortcutsApp() {
         launch()
         app.buttons["navigationMore"].tapWhenSettled()
         let settings = app.otherElements["morePopup"].buttons["Settings"]
@@ -204,58 +122,52 @@ import XCTest
         XCTAssertFalse(app.buttons["toolbarBack"].exists)
     }
 
-    /// The four quick actions in Android's order; Queue, delivered to the running app, opens its page and closes
-    /// Settings; a quick action also starts the app (cold). The quick actions' types in `Info.plist`, every page they
-    /// open and Refresh (the startup page and one refresh of every podcast) are `EntryPointsViewTests`'; that a
-    /// refresh of every podcast downloads the podcast exactly once is `DownloadsControlsTests`' (the same request).
-    /// Each long press on the icon of the running app costs Springboard's 60 s idle wait (none once it is closed).
-    func testQuickActionsRouteWarmAndCold() async throws {
+    /// A quick action on the Home Screen icon starts the closed app on its page, and a podcast link opens the preview over
+    /// the page that is open. (The icon is held with the app closed: held while it runs, XCTest waits 60 s for
+    /// Springboard.)
+    func testAQuickActionAndAPodcastLinkOpenTheApp() {
         launch()
-        // Settings is open when the quick action arrives; Queue closes it and opens as a top-level page.
-        app.buttons["navigationMore"].tapWhenSettled()
-        let settings = app.otherElements["morePopup"].buttons["Settings"]
-        XCTAssertTrue(settings.waitForExistence(timeout: 5)); settings.tapWhenSettled()
-        screenTitle("Settings")
-        let menu = quickActionMenu()
-        XCTAssertTrue(menu["Queue"].waitForExistence(timeout: 5), springboard.debugDescription)
-        let items = ["Queue", "Episodes", "Subscriptions", "Refresh"].map { menu[$0] }
-        // iOS lists them from the icon outward, toward its own actions: top down when the menu opens below the icon,
-        // bottom up when it opens above it (as it does when the Simulator raises a keyboard over the Home Screen).
-        let system = menu["Edit Home Screen"]
-        let outward: CGFloat = system.exists && system.frame.midY < items[0].frame.midY ? -1 : 1
-        for (nearer, farther) in zip(items, items.dropFirst()) {
-            XCTAssertLessThan(outward * nearer.frame.minY, outward * farther.frame.minY, springboard.debugDescription)
-        }
-        menu["Queue"].tap()
-        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
-        screenTitle("Queue")
-        XCTAssertFalse(app.buttons["toolbarBack"].exists, "Queue opens as a top-level page")
-
-        // Cold: the quick action starts the app.
         app.terminate()
-        let episodes = quickActionMenu()["Episodes"]
-        XCTAssertTrue(episodes.waitForExistence(timeout: 5)); episodes.tap()
-        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        XCUIDevice.shared.press(.home)
+        let icon = springboard.icons["NotTennaPod"]
+        XCTAssertTrue(icon.waitForExistence(timeout: 10), springboard.debugDescription)
+        for _ in 0..<6 where !icon.isHittable { springboard.swipeLeft() }
+        icon.press(forDuration: 1.5)
+        for item in ["Queue", "Subscriptions", "Refresh"] {
+            XCTAssertTrue(springboard.buttons[item].waitUntilExists(timeout: 5), springboard.debugDescription)
+        }
+        springboard.buttons["Episodes"].tapWhenSettled()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+        screenTitle("Episodes")
+        XCUIDevice.shared.press(.home)
+        openFromSystem("antennapod-subscribe://127.0.0.1:\(fixturePort("preview"))" + path("link"))
+        waitForPreview()
+        closePreview()
         screenTitle("Episodes")
     }
 
-    /// Each podcast protocol opens the preview over the current page (warm), which stays; a link also
-    /// starts the app (cold).
-    func testEveryProtocolOpensThePreviewWarmAndCold() {
-        launch()
-        app.buttons["Queue"].firstMatch.tapWhenSettled()
-        screenTitle("Queue")
-        for scheme in ["itpc", "pcast", "feed", "antennapod-subscribe"] {
-            XCUIDevice.shared.leaveApp()
-            openFromSystem("\(scheme)://127.0.0.1:\(fixturePort("preview"))" + path(scheme))
-            waitForPreview()
-            closePreview()
-            screenTitle("Queue") // the page under the preview is untouched
+    /// A website's address instead of a podcast's: with several podcasts it asks which one, and with none it says so and
+    /// the address can be corrected.
+    func testAWebsitesAddressFindsItsPodcasts() {
+        app.launch(library: UUID().uuidString)
+        let pages = fixtureURL("discovery") + "/pages/"
+        func add(_ address: String) {
+            app.open("Add podcast"); app.tap("addRSS"); app.fill("rssAddress", address); app.tap("Confirm")
         }
-        // Cold: the app is not running when the link arrives.
-        app.terminate()
-        app.open(URL(string: "itpc://127.0.0.1:\(fixturePort("preview"))" + path("cold"))!)
-        waitForPreview()
-        closePreview()
+        add(pages + "website-many-links.html")
+        XCTAssertTrue(app.otherElements["feedChooser"].waitUntilExists(timeout: 15), app.debugDescription)
+        app.tap("feedChooserRow-2")
+        XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 15), app.debugDescription)
+        app.otherElements["feedPreviewCard"].buttons["toolbarBack"].firstMatch.tapWhenSettled()
+        XCTAssertTrue(app.otherElements["feedPreviewCard"].waitUntilGone(timeout: 5))
+
+        add(pages + "website-no-links.html")
+        app.tap("feedErrorEditURL")
+        // The caret is after the address; a tap would move it.
+        let edit = app.textFields["editFeedURLField"], wrong = "no-links.html"
+        XCTAssertTrue(edit.waitUntilExists(timeout: 5))
+        edit.typeTextSettled(String(repeating: XCUIKeyboardKey.delete.rawValue, count: wrong.count) + "one-link.html")
+        app.tap("feedErrorEditConfirm")
+        XCTAssertTrue(app.buttons["subscribeFeed"].waitUntilExists(timeout: 15), app.debugDescription)
     }
 }

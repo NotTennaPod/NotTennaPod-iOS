@@ -96,7 +96,7 @@ extension FeedLibraryStore {
         // timeline reset does, and so does every other write. In a server library so does the minute's checkpoint
         // export (PROTOCOL §8.2): a power loss loses at most the saves since it.
         let durable = try synchronize || resetsTimeline || playbackExportDue(local: sessionID, now: timestamp)
-        let saved: (episode: LibraryEpisode, session: LibraryPlaybackSession)? = try write(.playbackSave, durable: durable, now: now) {
+        return try write(.playbackSave, durable: durable, now: now) {
             guard var session = try playbackSession(), session.id == sessionID,
                   var episode = try loadEpisode(session.episodeID), episode.details.media != nil else { return nil }
             episode.userState.positionMilliseconds = sample.positionMilliseconds
@@ -148,13 +148,6 @@ extension FeedLibraryStore {
             try Task.checkCancellation()
             return (episode, session)
         }
-#if DEBUG
-        if let saved, let observer = ServerDebugHooks.observer {
-            observer.saved(.init(episodeID: saved.episode.id, positionMilliseconds: saved.episode.userState.positionMilliseconds,
-                                 durable: synchronize || resetsTimeline, serverLibrary: isServerLibrary))
-        }
-#endif
-        return saved
     }
 
     public func endPlayback(sessionID: UUID, reason: PlaybackEndReason, preferences: PlaybackEndPreferences = .init(),

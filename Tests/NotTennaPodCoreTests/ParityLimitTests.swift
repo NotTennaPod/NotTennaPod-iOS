@@ -21,26 +21,31 @@ struct ParityLimitTests {
         }
     }
 
-    // MARK: Text and attribute values: 64 MiB (67,108,864 bytes) counted
+    // MARK: Text, attribute values, items and element depth
 
-    /// The decoded text and attribute values inside the document element are counted in UTF-8 bytes: the version
-    /// attribute (3), the title (1) and 33,554,430 "é" (67,108,860) are exactly 67,108,864, the most there may be.
-    @Test func textUpToSixtyFourMebibytes() {
-        let head = "<rss version=\"2.0\"><channel><title>T</title><x>"
-        let tail = "</x></channel></rss>"
-        let text = String(repeating: "\u{E9}", count: 33_554_430)
-        #expect(Self.outcome(head + text + tail) == "accepted")
-        #expect(Self.outcome(head + text + "x" + tail) == "parser_exception")
-    }
-
-    /// Attribute values and text count together; namespace declarations and white space outside the document
-    /// element do not count.
-    @Test func attributesAndTextUpToSixtyFourMebibytes() {
-        let head = "\n <rss version=\"2.0\" xmlns:itunes=\"http://www.itunes.com/dtds/podcast-1.0.dtd\"><channel><title>T</title><x a=\""
-        let value = String(repeating: "a", count: 33_554_432)
-        let text = String(repeating: "\u{E9}", count: 16_777_214)  // 33,554,428 bytes: with 3 + 1, 67,108,864
-        #expect(Self.outcome(head + value + "\">" + text + "</x></channel></rss>\n") == "accepted")
-        #expect(Self.outcome(head + value + "\">" + text + "x</x></channel></rss>\n") == "parser_exception")
+    /// A server library reads what the server reads: 64 MiB (67,108,864 bytes) of text, 100,000 items, 256 levels. The
+    /// limits hold to the byte and the item, here small ones: the decoded text and attribute values inside the document
+    /// element are counted in UTF-8 bytes (the version attribute 3, the title 1); namespace declarations and white space
+    /// outside the document element are not. A standalone library's parse has none.
+    @Test func textAndItemsUpToTheirLimits() {
+        #expect(ParityLimits.server == ParityLimits(depth: 256, items: 100_000, text: 67_108_864))
+        #expect(ParityLimits.device == ParityLimits(depth: nil, items: nil, text: nil))
+        func accepts(_ doc: String, _ limits: ParityLimits) -> Bool {
+            (try? ParityFeedParser.parse(Data(doc.utf8), source: "https://example.com/feed.xml", now: Parse.now, limits: limits,
+                                         isCancelled: { false }))?.title == "T"
+        }
+        let head = "\n <rss version=\"2.0\" xmlns:itunes=\"http://www.itunes.com/dtds/podcast-1.0.dtd\"><channel><title>T</title>"
+        func text(_ extra: String) -> String {
+            head + "<x a=\"" + String(repeating: "a", count: 100_000) + "\">" + String(repeating: "\u{E9}", count: 50_000) + extra
+                + "</x></channel></rss>\n"
+        }
+        #expect(accepts(text(""), ParityLimits(depth: nil, items: nil, text: 200_004)))
+        #expect(!accepts(text("x"), ParityLimits(depth: nil, items: nil, text: 200_004)))
+        #expect(accepts(text("x"), .device))
+        func items(_ count: Int) -> String { head + String(repeating: "<item><title>i</title></item>", count: count) + "</channel></rss>" }
+        #expect(accepts(items(1_000), ParityLimits(depth: nil, items: 1_000, text: nil)))
+        #expect(!accepts(items(1_001), ParityLimits(depth: nil, items: 1_000, text: nil)))
+        #expect(accepts(items(1_001), .device))
     }
 
     // MARK: Entity text: 16 MiB (16,777,216 bytes) charged

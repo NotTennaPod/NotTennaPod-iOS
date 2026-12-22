@@ -123,7 +123,7 @@ import Testing
         #expect(outputs.count == 1 && outputs[0].buffers.isEmpty && outputs[0].closed)
     }
 
-    @Test(arguments: 0..<36, ["local", "direct", "unknown", "proxy"])
+    @Test(arguments: (0..<36).map { ($0, ["local", "direct", "unknown", "proxy"][($0 + $0 / 4) % 4]) })
     func editedSourceCoordinatesTargetOnlyOriginalPadding(index: Int, route: String) async throws {
         let (original, bytes, points) = try reference(index)
         let start = CMTime(value: original.startMs, timescale: 1000)

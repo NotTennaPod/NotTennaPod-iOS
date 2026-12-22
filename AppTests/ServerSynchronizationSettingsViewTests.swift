@@ -239,7 +239,7 @@ struct ServerSynchronizationSettingsViewTests {
     }
 
     private func wait(_ condition: @MainActor () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition(), "The component must reach its observable completion state")
     }

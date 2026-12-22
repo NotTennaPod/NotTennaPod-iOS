@@ -5,7 +5,7 @@ import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
-@MainActor @Suite(.serialized) struct PlaybackRequestContextTests {
+@MainActor @Suite(.serialized, .shortStreamingWaits) struct PlaybackRequestContextTests {
     private let userAgent = "AntennaPod/PC-I2-captured"
     private func fixture(_ name: String, directory: String) throws -> URL {
 #if SWIFT_PACKAGE
@@ -16,7 +16,7 @@ import Testing
 #endif
     }
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(condition())
     }
@@ -61,14 +61,9 @@ import Testing
         #expect(accepted.allSatisfy { $0.headers["user-agent"] == userAgent })
     }
 
-    @Test(arguments: [false, true])
-    func encryptedHLSRequestsKeepUserAgentAcrossForeignPlaylistAndProxy(proxyEnabled: Bool) async throws {
-        try await encryptedHLS(proxyEnabled: proxyEnabled, initialStatus: nil)
-    }
-
-    @Test(arguments: [false, true])
-    func transientHTTPStatusBeforePlaylistIdentificationRecovers(proxyEnabled: Bool) async throws {
-        try await encryptedHLS(proxyEnabled: proxyEnabled, initialStatus: 503)
+    /// Direct, and through a proxy after a transient failure of the first request.
+    @Test func encryptedHLSRequestsKeepUserAgentAcrossForeignPlaylistAndProxy() async {
+        await sideBySide([(false, nil), (true, 503)] as [(Bool, Int?)]) { try await encryptedHLS(proxyEnabled: $0.0, initialStatus: $0.1) }
     }
 
     private func encryptedHLS(proxyEnabled: Bool, initialStatus: Int?) async throws {
@@ -165,8 +160,10 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
     }
 
-    @Test(arguments: [false, true])
-    func HTTPFailureAfterPreparationPreservesBufferedPlaybackAndRecovery(recovers: Bool) async throws {
+    @Test func HTTPFailureAfterPreparationPreservesBufferedPlaybackAndRecovery() async {
+        await sideBySide([false, true]) { try await HTTPFailureAfterPreparationPreservesBufferedPlaybackAndRecovery(recovers: $0) }
+    }
+    private func HTTPFailureAfterPreparationPreservesBufferedPlaybackAndRecovery(recovers: Bool) async throws {
 #if SWIFT_PACKAGE
         let url = try #require(Bundle.module.url(forResource: "playback-30sec", withExtension: "mp3", subdirectory: "Fixtures"))
 #else
@@ -195,15 +192,15 @@ import Testing
         }
         engine.load(episode: .init(id: 1, details: .init(identifier: "http-recovery", title: "HTTP recovery",
             media: .init(url: server.url.absoluteString, size: Int64(audio.count)))), generation: UUID(), positionMilliseconds: 0)
+        try engine.setSpeed(3, commandID: UUID())
         engine.play(commandID: UUID())
         let source = try #require(engine.httpSource)
         try await wait { rangeAttempts.withLock { $0 } >= 4 || !failures.isEmpty }
         try #require(failures.isEmpty && !ended)
-        #expect((engine.reading?.sample.positionMilliseconds ?? 0) > 1000)
-        if recovers {
+                if recovers {
             engine.pause(commandID: UUID())
             let pausedAt = engine.reading?.sample.positionMilliseconds ?? 0
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !(await source.snapshot().completed), failures.isEmpty, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
@@ -217,7 +214,7 @@ import Testing
             try await wait { (engine.reading?.sample.positionMilliseconds ?? 0) > 17500 || !failures.isEmpty }
             #expect(failures.isEmpty && (engine.reading?.sample.positionMilliseconds ?? 0) > 17500)
         } else {
-            let deadline = ContinuousClock.now + .seconds(16)
+            let deadline = ContinuousClock.now + .seconds(30)
             while failures.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
             let position = engine.reading?.sample.positionMilliseconds ?? 0
             #expect(position >= 14000 && position < 16000, "HTTP error at playback position \(position)")

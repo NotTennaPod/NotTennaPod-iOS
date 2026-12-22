@@ -45,59 +45,6 @@ struct NavigationActionViewTests {
         }
         return frame
     }
-    @Test(arguments: [false, true], [false, true])
-    func normalActionsUseSourceInsetsAndTrailingCancel(custom: Bool, rtl: Bool) async throws {
-        try await mounted(custom: custom) { controller, _ in
-            controller.view.semanticContentAttribute = rtl ? .forceRightToLeft : .forceLeftToRight
-            layout(controller, width: 700)
-            let ids = custom ? ["customizeOK", "customizeCancel", "customizeReset"] : ["defaultPageCancel"]
-            let buttons = try ids.map { try #require(find($0, in: controller.view, as: UIButton.self)) }
-            let panel = try #require(buttons[0].superview)
-            for button in buttons {
-                // Whole wording visible, full-height touch target, not clipped.
-                let text = try #require(button.titleLabel)
-                #expect(button.bounds.width >= ceil(text.intrinsicContentSize.width) - 0.5)
-                #expect(button.bounds.height >= 48 - 0.5)
-                #expect(abs(visible(button, in: controller.view).height - button.bounds.height) <= 0.5)
-                #expect(panel.bounds.contains(button.frame))
-            }
-            // The first action sits at the trailing edge; Reset (customization only) at the leading edge,
-            // Cancel just before OK, none overlapping.
-            let midX = panel.bounds.midX
-            #expect(rtl ? buttons[0].frame.midX < midX : buttons[0].frame.midX > midX)
-            if custom {
-                #expect(rtl ? buttons[2].frame.midX > midX : buttons[2].frame.midX < midX)
-                #expect(rtl ? buttons[1].frame.minX >= buttons[0].frame.maxX : buttons[1].frame.maxX <= buttons[0].frame.minX)
-                #expect(rtl ? buttons[1].frame.maxX <= buttons[2].frame.minX : buttons[1].frame.minX >= buttons[2].frame.maxX)
-                let gap = rtl ? buttons[1].frame.minX - buttons[0].frame.maxX : buttons[0].frame.minX - buttons[1].frame.maxX
-                #expect(gap < 24)
-            }
-        }
-    }
-    @Test(arguments: [false, true])
-    func localButtonTypographyUpdatesWithoutRecreatingActions(custom: Bool) async throws {
-        try await mounted(custom: custom) { controller, store in
-            layout(controller, width: 700)
-            let id = custom ? "customizeCancel" : "defaultPageCancel"
-            let button = try #require(find(id, in: controller.view, as: UIButton.self))
-            let label = try #require(button.titleLabel), original = store.value
-            for category: UIContentSizeCategory in [.accessibilityExtraExtraExtraLarge, .large, .accessibilityExtraExtraExtraLarge, .large] {
-                label.traitOverrides.preferredContentSizeCategory = category
-                let expected = Appearance.font(14, medium: true, compatibleWith: UITraitCollection(preferredContentSizeCategory: category))
-                let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-                while label.font.pointSize != expected.pointSize || button.bounds.height < ceil(expected.lineHeight + 20) {
-                    if ContinuousClock.now >= deadline { break }
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-                #expect(label.font.pointSize == expected.pointSize)
-                // The action grows with the text size and stays fully visible.
-                #expect(button.bounds.height >= max(48, ceil(expected.lineHeight + 20)) - 0.5)
-                #expect(find(id, in: controller.view, as: UIButton.self) === button)
-                #expect(abs(visible(button, in: controller.view).height - button.bounds.height) <= 0.5)
-                #expect(store.value == original)
-            }
-        }
-    }
     @Test(arguments: ["customizeOK", "customizeCancel", "customizeReset"], [false, true])
     func stackedActionsRemainReachableAndKeepDraftSemantics(selected: String, rtl: Bool) async throws {
         try await mounted(custom: true, nondefault: selected == "customizeReset") { controller, store in

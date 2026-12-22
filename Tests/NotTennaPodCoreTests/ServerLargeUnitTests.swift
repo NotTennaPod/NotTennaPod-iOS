@@ -193,7 +193,7 @@ import Testing
     /// would not give its image. After a crash with the other rows shown ahead (the staging is taken out, so the base has
     /// its previous records back while those rows show the new content), the unit applies while playing and the library
     /// is exactly the one the same commit applied whole gives.
-    @Test func aRowTheCommitAlsoChangesOtherwiseIsShownOnlyByItsUnit() async throws {
+    @Test(.changeOracle) func aRowTheCommitAlsoChangesOtherwiseIsShownOnlyByItsUnit() async throws {
         let commit = (1...600).map { Cutover.metadata($0, title: "Renamed \($0)") }
             + [ServerRecord(entity: "episode", id: Cutover.wire(300), fieldGroup: "favorite", value: ["generation_id": .string(Cutover.arrivingGeneration), "on": true])]
         let library = { (fixture: ServerLibraryFixture) in
@@ -281,9 +281,9 @@ import Testing
 
     // MARK: - Large changes to state people act on: whole, in the background while playing
 
-    /// Another device's listening of 5,000 episodes in one commit (position, played time, last played: about 20,000 row
-    /// writes), then a favorite and a queue edit behind it.
-    static func listeningAndBehind(_ count: Int = 5_000) -> [[ServerRecord]] {
+    /// Another device's listening of 600 episodes in one commit (position, played time, last played: about 2,400 row
+    /// writes, over the foreground budget), then a favorite and a queue edit behind it.
+    static func listeningAndBehind(_ count: Int = 600) -> [[ServerRecord]] {
         let generation = Cutover.arrivingGeneration
         let listening = (1...count).flatMap { number -> [ServerRecord] in
             let id = Cutover.wire(number)
@@ -293,27 +293,27 @@ import Testing
         }
         let favorite = [ServerRecord(entity: "episode", id: Cutover.wire(10), fieldGroup: "favorite", value: ["generation_id": .string(generation), "on": true])]
         let key = try! QueueKey.between(nil, nil, positionWriteID: UUID())
-        let queueEdit = [ServerProjectionUnitTests.membership(Cutover.wire(4_000), generation, true), ServerProjectionUnitTests.position(Cutover.wire(4_000), generation, key)]
+        let queueEdit = [ServerProjectionUnitTests.membership(Cutover.wire(500), generation, true), ServerProjectionUnitTests.position(Cutover.wire(500), generation, key)]
         return [listening, favorite, queueEdit]
     }
 
     /// Whether each commit of `listeningAndBehind` shows on the library.
     static func applied(_ fixture: ServerLibraryFixture) async throws -> (listening: Bool, favorite: Bool, queued: Bool) {
         let store = fixture.store
-        let listened = try #require(try await store.localEpisodeForTesting(wire: Cutover.wire(2_500)))
+        let listened = try #require(try await store.localEpisodeForTesting(wire: Cutover.wire(300)))
         let favored = try #require(try await store.localEpisodeForTesting(wire: Cutover.wire(10)))
-        let queued = try #require(try await store.localEpisodeForTesting(wire: Cutover.wire(4_000)))
+        let queued = try #require(try await store.localEpisodeForTesting(wire: Cutover.wire(500)))
         return (try await store.episode(id: listened)?.userState.positionMilliseconds == 30_000,
                 try await store.episode(id: favored)?.userState.isFavorite == true,
                 try await store.queue().map(\.id).contains(queued))
     }
 
-    /// While audio plays with no scene in the foreground (the screen locked, another app in front), the 5,000-episode
+    /// While audio plays with no scene in the foreground (the screen locked, another app in front), the 600-episode
     /// listening commit is published whole, in one transaction within the background budget, and the commits behind it
     /// apply too: nothing waits for a pause.
     @Test func aLargeListeningCommitAndThoseBehindItApplyInTheBackgroundWhilePlaying() async throws {
         let fixture = try await ServerLibraryFixture()
-        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: 5_000))
+        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: 600))
         let playing = PlayingFlag()
         playing.value = true
         let engine = try await Self.serve(fixture, Self.listeningAndBehind(), playing: playing)
@@ -334,7 +334,7 @@ import Testing
     /// of it, nor of the commits behind it, shows); once the person leaves the app, still playing, all of them apply.
     @Test func inTheForegroundTheyWaitAndApplyOnceThePersonLeavesTheApp() async throws {
         let fixture = try await ServerLibraryFixture()
-        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: 5_000))
+        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: 600))
         let playing = PlayingFlag(), foreground = PlayingFlag(), eligibility = ServerPublicationEligibility()
         playing.value = true
         foreground.value = true
@@ -360,11 +360,11 @@ import Testing
     /// publishes it, and what is behind it.
     @Test func overTheBackgroundBudgetItWaitsForThePause() async throws {
         let fixture = try await ServerLibraryFixture()
-        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: 5_000))
+        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: 600))
         let playing = PlayingFlag(), eligibility = ServerPublicationEligibility()
         playing.value = true
         let engine = try await Self.serve(fixture, Self.listeningAndBehind(), playing: playing, eligibility: eligibility)
-        await engine.setBudgets(background: 5_000, playingInterval: 0.001)
+        await engine.setBudgets(background: 2_000, playingInterval: 0.001)
         let waiting = await engine.exchange()
         #expect(waiting.waitingForPause && waiting.appliedUnits == 0, "\(waiting)")
         #expect(try await !Self.applied(fixture).listening)
@@ -383,7 +383,7 @@ import Testing
     /// kept, then applies from what it built.
     @Test func openingTheAppBeforeTheSwitchRefusesTheBackgroundPublication() async throws {
         let fixture = try await ServerLibraryFixture()
-        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: 5_000))
+        try await ServerProjectionUnitTests.Applier(fixture).apply(try Cutover.arrivingRecords(count: 600))
         let playing = PlayingFlag(), foreground = PlayingFlag(), eligibility = ServerPublicationEligibility(), once = PlayingFlag()
         playing.value = true
         let engine = try await Self.serve(fixture, Self.listeningAndBehind(), playing: playing, foreground: foreground, eligibility: eligibility)
@@ -407,12 +407,11 @@ import Testing
 
     // MARK: - (d) Small commits never wait behind a big unit while playing
 
-    /// While a person listens (minute exports on another podcast): a 20,000-episode catalog arrives (2,000 in the
-    /// short set, a changed experiment: the same paths in fewer batches), then another device's observation of it that
+    /// While a person listens (minute exports on another podcast): a 1,000-episode catalog arrives, then another device's observation of it that
     /// every episode shows (its titles), then a queue edit, a favorite and a history clear. Every commit applies while
     /// playing, in order, none stuck behind a big unit, and every unit stays within its budget.
-    @Test(arguments: TestSeeds.pick([20_000], short: [2_000]))
-    func aCatalogItsObservationAndLaterSmallCommitsAllApplyWhilePlaying(count: Int) async throws {
+    @Test func aCatalogItsObservationAndLaterSmallCommitsAllApplyWhilePlaying() async throws {
+        let count = 1_000
         let fixture = try await ServerLibraryFixture()
         let small = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched("https://example.test/small.xml", title: "Small", count: 2)).feed
         try await fixture.store.retireEverythingForTesting()

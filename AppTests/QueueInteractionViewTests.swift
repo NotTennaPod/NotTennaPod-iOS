@@ -18,16 +18,16 @@ struct QueueInteractionViewTests {
         while try await !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await predicate())
     }
-    private func fixture(_ body: @MainActor (LibraryViewController, FeedLibraryStore, QueueInteractionPreferenceStore, URL) async throws -> Void) async throws {
+    private func fixture(episodes: Int = 4, _ body: @MainActor (LibraryViewController, FeedLibraryStore, QueueInteractionPreferenceStore, URL) async throws -> Void) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("QueueView-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
         do {
-            _ = try await store.insert(.init(feed: .init(format: .rss, title: "Queue", episodes: (1...4).map {
+            _ = try await store.insert(.init(feed: .init(format: .rss, title: "Queue", episodes: (1...episodes).map {
                 .init(identifier: "\($0)", title: "Episode \($0)", media: .init(url: "https://example.invalid/\($0).mp3", size: 123456, durationMilliseconds: 120_000))
             }), source: "https://example.invalid/feed", responseURL: URL(string: "https://example.invalid/feed")!, validator: nil, permanentRedirectURL: nil))
-            _ = try await store.enqueue([1,2,3,4])
+            _ = try await store.enqueue((1...episodes).map(Int64.init))
             let navigation = try NavigationPreferenceStore(file: directory.appendingPathComponent("navigation.json"))
             var value = navigation.value; value.defaultPage = NavigationDestination.queue.rawValue; try navigation.update(value)
             let preferences = try QueueInteractionPreferenceStore(file: directory.appendingPathComponent("queue.json"))
@@ -323,4 +323,29 @@ struct QueueInteractionViewTests {
         }
     }
 
+    /// A queue longer than the screen: a row held over the bottom edge scrolls the list to its end, the other rows moving
+    /// up past it (synthetic recognizer phases; the finger stays where it is). With a keyboard, T shows the queue's top and B its end.
+    @Test func aRowHeldAtTheEdgeScrollsTheQueueAndTheKeyboardReachesBothEnds() async throws {
+        try await fixture(episodes: 30) { controller,_,_,_ in
+            let scroll: UIScrollView = try #require(find("libraryContent",in:controller.view)), order = (1...30).map(Int64.init)
+            @MainActor func shown(_ id: Int64) -> EpisodeRowView? { (find("episode-\(id)", in: controller.view) as UIButton?)?.superview as? EpisodeRowView }
+            @MainActor func press(_ key: String, shows id: Int64) async throws {
+                let command = try #require(controller.keyCommands?.first { $0.input == key })
+                controller.perform(command.action, with: command)
+                do { try await wait { shown(id).map { scroll.bounds.insetBy(dx: 0, dy: -1).contains($0.frame) } == true } }
+                catch { Issue.record("\(key): \(scroll.bounds) of \(scroll.contentSize), row \(id) at \(String(describing: shown(id)?.frame))"); throw error }
+            }
+            try await press("b", shows: 30)
+            try await press("t", shows: 1)
+            let held = try #require(order.first { id in shown(id).map { $0.frame.midY > scroll.bounds.maxY } == true })
+            let source = try #require(shown(held))
+            scroll.contentOffset.y = source.frame.midY - scroll.bounds.height; controller.view.layoutIfNeeded()
+            let gesture = try #require(source.gestureRecognizers?.compactMap { $0 as? QueueRowDrag }.first)
+            gesture.state = .began
+            do { try await wait { controller.queueDragController?.holds(held) == true && shown(30).map { $0.frame.maxY <= source.frame.midY } == true } }
+            catch { Issue.record("held: \(scroll.bounds) of \(scroll.contentSize), \(source.frame), 30 at \(String(describing: shown(30)?.frame))"); throw error }
+            try await wait { scroll.contentOffset.y >= scroll.contentSize.height - scroll.bounds.height - 1 }
+            gesture.state = .cancelled
+        }
+    }
 }

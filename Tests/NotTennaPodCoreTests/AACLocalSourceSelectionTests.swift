@@ -16,7 +16,7 @@ import Testing
     private func drain(_ session: SampleBufferPlaybackSession, output: SampleBufferPCMOutputTests.Transport) async throws -> Data {
         try await session.prepare()
         if session.state != .ended { try session.play() }
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
             if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()

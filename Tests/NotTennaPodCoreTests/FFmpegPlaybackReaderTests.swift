@@ -15,7 +15,7 @@ import Testing
         return result
     }
     private func wait(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !(await predicate()) {
             guard ContinuousClock.now < deadline else { throw Failure.deadline }
             try await Task.sleep(for: .milliseconds(5))

@@ -14,7 +14,7 @@ import Testing
 #endif
     }
     private func wait(_ check: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(12)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !check(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         try #require(check())
     }

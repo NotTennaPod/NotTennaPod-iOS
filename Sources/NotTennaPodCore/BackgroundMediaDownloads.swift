@@ -147,6 +147,8 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
     public let sessionIdentifier: String
     private let state = Mutex(State())
     private let fileAccess: FileAccess
+    /// AntennaPod's read timeout; a test gives a shorter one.
+    private let idleTimeout: TimeInterval
     /// The one owned-path resolution (PROTOCOL §15.4): a record's destination in its library's current folder. Installed by the
     /// app; without one, destinations are used as recorded.
     private let resolver = Mutex<(@Sendable (_ destination: String, _ library: String?) -> String)?>(nil)
@@ -220,9 +222,10 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
 
     public convenience init(identifier: String) { self.init(identifier: identifier, fileAccess: FileAccess()) }
 
-    init(identifier: String, fileAccess: FileAccess) {
+    init(identifier: String, fileAccess: FileAccess = FileAccess(), idleTimeout: TimeInterval = MediaDownloadRequest.idleTimeout) {
         sessionIdentifier = identifier
         self.fileAccess = fileAccess
+        self.idleTimeout = idleTimeout
         super.init()
     }
 
@@ -239,7 +242,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
             configuration.httpCookieStorage = nil
             configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
             // AntennapodHttpClient read timeout (AntennapodHttpClient.java:25–26, 74–76).
-            configuration.timeoutIntervalForRequest = MediaDownloadRequest.idleTimeout
+            configuration.timeoutIntervalForRequest = idleTimeout
             configuration.httpMaximumConnectionsPerHost = 8
             let queue = OperationQueue()
             queue.maxConcurrentOperationCount = 1
@@ -381,11 +384,11 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
         }
 
         mutating func expired(received bytes: Int64, foregroundSince: ContinuousClock.Instant?,
-                              now: ContinuousClock.Instant = .now) -> Bool {
+                              after limit: TimeInterval = MediaDownloadRequest.idleTimeout, now: ContinuousClock.Instant = .now) -> Bool {
             if bytes > received { lastProgress = now }
             received = bytes
             guard let foregroundSince else { return false }
-            return max(lastProgress, foregroundSince).duration(to: now) >= .seconds(MediaDownloadRequest.idleTimeout)
+            return max(lastProgress, foregroundSince).duration(to: now) >= .seconds(limit)
         }
     }
 
@@ -424,7 +427,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
             if let data = LibraryMoveLock.withLock({ files.resumeData(matching: record) }) {
                 task = session.downloadTask(withResumeData: data)
             } else {
-                var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: MediaDownloadRequest.idleTimeout)
+                var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: idleTimeout)
                 let unmetered = input.networkConstraint == .unmetered
                 // UNMETERED: WorkManager's NET_CAPABILITY_NOT_METERED; on iOS neither an expensive
                 // (cellular, hotspot) nor a constrained (Low Data Mode) network.
@@ -453,7 +456,7 @@ public final class BackgroundMediaDownloads: NSObject, URLSessionDownloadDelegat
             var timer = initial
             repeat {
                 try await Task.sleep(for: .seconds(1))
-            } while !timer.expired(received: task.countOfBytesReceived, foregroundSince: input.foregroundSince())
+            } while !timer.expired(received: task.countOfBytesReceived, foregroundSince: input.foregroundSince(), after: self.idleTimeout)
             self.interrupt(task, record: record, token: token, error: URLError(.timedOut))
         }
         defer { watchdog.cancel() }

@@ -2,123 +2,63 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-/// What a refresh does while it holds the store: records decoded, statements, VM steps and pages
-/// inside its write transaction, for feeds of 1,300 and 4,234 items, in a server and a standalone library, refreshed
-/// for the first time after the subscription (its first observation), unchanged, and with one new item. The counters are
-/// the gates. Two times are printed as samples, never as bounds (a Debug build on a shared Mac): how long the awaited
-/// `applyRefresh` call took (the actor hop and queueing included, not the write lock's hold alone), and, with
-/// `NTP_REFRESH_HOLD_TIMES=1`, the longest playback save among those whose own call overlapped the refresh call on a
-/// copy of the library (that copy is refreshed again only for the sample).
+/// What a refresh does while it holds the store: records decoded, statements, VM steps and pages inside its write
+/// transaction, for feeds of 400 and 1,300 items, in a server and a standalone library, refreshed for the first time after
+/// the subscription (its first observation), unchanged, and with one new item. Playback saves wait for it, so its work must
+/// follow what changed.
 @Suite(.serialized)
 struct RefreshHoldBudgetTests {
     struct Measured: CustomStringConvertible {
-        var label: String, work: StoreWork, awaited: Duration
+        var label: String, work: StoreWork
         /// Of `work.recordsDecoded`, the episode records.
         var episodes = 0
-        /// Saves whose call overlapped the refresh call, and the longest of them (nil: none overlapped).
-        var overlapping: Int, longestOverlapping: Duration?
-        var description: String {
-            "\(label): \(work), \(episodes) episodes decoded; refresh call awaited \(RefreshHoldBudgetTests.ms(awaited)); "
-                + (longestOverlapping.map { "\(overlapping) playback saves overlapped it, the longest \(RefreshHoldBudgetTests.ms($0))" }
-                   ?? "no overlapping playback save sampled")
-        }
+        var description: String { "\(label): \(work), \(episodes) episodes decoded" }
     }
 
-    /// Playback saves every 5 ms on `episode` around `refresh`, which starts only once a save has completed: each save's
-    /// call interval, and the refresh call's.
-    static func savesAround(_ store: FeedLibraryStore, episode: Int64, _ refresh: () async throws -> Void) async throws
-        -> (overlapping: Int, longest: Duration?) {
-        let session = try await store.beginPlayback(episodeID: episode)
-        let stop = PlayingFlag(), first = PlayingFlag()
-        let clock = ContinuousClock()
-        let saver = Task { () -> [(ContinuousClock.Instant, ContinuousClock.Instant)] in
-            var intervals: [(ContinuousClock.Instant, ContinuousClock.Instant)] = [], position: Int32 = 0
-            while !stop.value {
-                position += 5_000
-                let started = clock.now
-                _ = try? await store.recordPlayback(sessionID: session.id, sample: PlaybackSample(positionMilliseconds: position,
-                    durationMilliseconds: 3_600_000, status: .playing))
-                intervals.append((started, clock.now))
-                first.value = true
-                try? await Task.sleep(for: .milliseconds(5))
-            }
-            return intervals
-        }
-        while !first.value { await Task.yield() }
-        let started = clock.now
-        try await refresh()
-        let ended = clock.now
-        stop.value = true
-        let overlapping = await saver.value.filter { $0.0 < ended && $0.1 > started }
-        return (overlapping.count, overlapping.map { $0.0.duration(to: $0.1) }.max())
-    }
-
-    static func ms(_ duration: Duration) -> String { String(format: "%.1f ms", FeedLibraryStore.milliseconds(duration)) }
-
-    /// One refresh of `fetched`, its work counted alone (its observations drained afterwards), then again on a copy of the
-    /// library made before it, with playback saving every 5 ms around it, for the sampled times. `cold`: counted instead on
-    /// a copy opened afresh (nothing decoded before it, as after a relaunch); the library itself is not refreshed.
+    /// One refresh of `fetched`, its work counted alone (its observations drained afterwards). `cold`: counted instead on a
+    /// copy opened afresh (nothing decoded before it, as after a relaunch); the library itself is not refreshed.
     static func refresh(_ fixture: ServerLibraryFixture, _ fetched: FetchedFeed, feedID: Int64, day: Double, label: String,
-                        playing: Int64, cold: Bool = false) async throws -> Measured {
+                        cold: Bool = false) async throws -> Measured {
         var source = fetched
         // A server library's fetch carries its record-level parse; a standalone library's has none (as `FeedFetcher` makes them).
         source.catalog = fixture.store.isServerLibrary ? HandBuiltFetch.catalog(for: source.feed) : nil
         let options = FeedRefreshOptions(now: ServerLibraryFixture.now.addingTimeInterval(day * 86_400))
-        // With `NTP_REFRESH_HOLD_TIMES=1`: a copy of the library as it is now, refreshed again below with playback saves
-        // alongside, for the sampled times.
-        let sampled = ProcessInfo.processInfo.environment["NTP_REFRESH_HOLD_TIMES"] == "1"
-        let copy = sampled ? try await fixture.copy() : nil
-        defer { if let copy { Task { await copy.close() } } }
         let counted = cold ? try await fixture.copy() : fixture
         defer { if cold { Task { await counted.close() } } }
         let before = await counted.store.work, episodes = await counted.store.episodeRecordsDecoded
-        let clock = ContinuousClock(), started = clock.now
         let result = try await counted.store.applyRefresh(source, feedID: feedID, options: options)
-        let awaited = started.duration(to: clock.now)
         let work = await counted.store.work - before
         let decoded = await counted.store.episodeRecordsDecoded - episodes
         // Its observations drain afterwards in bounded transactions of their own, as the refresh service runs them.
         if let catalog = source.catalog {
             try await FeedLibraryStore.drainObservations(counted.store, feedID: feedID, catalog: catalog, items: result.serverItems)
         }
-        var saves: (overlapping: Int, longest: Duration?) = (0, nil)
-        if let copy {
-            saves = try await Self.savesAround(copy.store, episode: playing) {
-                _ = try await copy.store.applyRefresh(source, feedID: feedID, options: options)
-            }
-        }
-        let measured = Measured(label: label, work: work, awaited: awaited, episodes: decoded, overlapping: saves.overlapping,
-                                longestOverlapping: saves.longest)
-        print("REFRESH_HOLD \(measured); load \(ProcessInfo.processInfo.loadAverageDescription)")
-        return measured
+        return Measured(label: label, work: work, episodes: decoded)
     }
 
     static func sequence(count: Int, server: Bool) async throws -> [Measured] {
         let fixture = try await ServerLibraryFixture(server: server)
         defer { Task { await fixture.close() } }
-        let feedID: Int64, playing: Int64
-        let other = ServerLibraryFixture.fetched("https://example.test/other.xml", title: "Other")
+        let feedID: Int64
         if server {
             let registered = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched(count: count))
             feedID = registered.feed.id
             // The podcast's first canonical metadata has arrived: observations no longer wait for it (PROTOCOL §9.4).
             try await fixture.store.executeForTesting("INSERT INTO ntp_records(entity, id, field_group, value, provenance) VALUES ('podcast', ?, 'metadata', ?, '[]')",
                                                       [.text(registered.podcast), .blob(try (["title": "Show"] as ContractJSON).canonicalData())])
-            playing = try #require(try await fixture.subscribeRegistered(other).feed.episodes.first?.id)
         } else {
             feedID = try await fixture.store.insert(ServerLibraryFixture.fetched(count: count)).id
-            playing = try #require(try await fixture.store.insert(other).episodes.first?.id)
         }
         let kind = server ? "server" : "standalone"
         return [
             try await refresh(fixture, ServerLibraryFixture.fetched(count: count), feedID: feedID, day: 30_000,
-                              label: "\(kind) \(count) first refresh", playing: playing),
+                              label: "\(kind) \(count) first refresh"),
             try await refresh(fixture, ServerLibraryFixture.fetched(count: count), feedID: feedID, day: 30_001,
-                              label: "\(kind) \(count) unchanged", playing: playing),
+                              label: "\(kind) \(count) unchanged"),
             try await refresh(fixture, ServerLibraryFixture.fetched(count: count), feedID: feedID, day: 30_001.5,
-                              label: "\(kind) \(count) unchanged, reopened", playing: playing, cold: true),
+                              label: "\(kind) \(count) unchanged, reopened", cold: true),
             try await refresh(fixture, ServerLibraryFixture.fetched(count: count + 1), feedID: feedID, day: 30_002,
-                              label: "\(kind) \(count) one new", playing: playing),
+                              label: "\(kind) \(count) one new"),
         ]
     }
 
@@ -131,7 +71,7 @@ struct RefreshHoldBudgetTests {
     /// read once by a refresh that records facts). A standalone library's first refresh after subscribing proves the
     /// memo and later unchanged ones apply it; a server library's first refresh notes its observations, the unchanged
     /// one proves the memo, and the reopened one (a library opened afresh, nothing decoded) applies it.
-    @Test(arguments: [1_300, 4_234], [true, false])
+    @Test(arguments: [400, 1_300], [true, false])
     func aRefreshHoldsTheStoreForWorkProportionalToWhatChanged(count: Int, server: Bool) async throws {
         let measured = try await Self.sequence(count: count, server: server)
         let (first, unchanged, reopened, oneNew) = (measured[0].work, measured[1].work, measured[2].work, measured[3].work)

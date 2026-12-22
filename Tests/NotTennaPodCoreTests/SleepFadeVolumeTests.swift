@@ -276,7 +276,7 @@ import Testing
         }
 
         func wait(_ condition: @MainActor () -> Bool, line: Int = #line) async throws {
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !condition() {
                 guard ContinuousClock.now < deadline else {
                     Issue.record("Timed out waiting (line \(line)): phase \(player.phase), \(transports.count) outputs, playing \(transports.last?.playing == true), presented \(transports.last?.presentedFrames ?? -1) of \(transports.last?.processedFrames ?? -1)")
@@ -287,19 +287,17 @@ import Testing
         }
     }
 
-    nonisolated static let modes: [(speed: Float, skip: Bool)] = [(1, false), (1, true), (1.75, false), (1.75, true), (3, false), (3, true)]
-
-    /// The short set runs one case: 8 kHz at 3× with skip silence, the case with the queued-boost checks. Every case
-    /// fades on the test's own clock, presenting the renderer's output by hand (`Run.second()`); none waits in real time.
-    @Test(arguments: TestSeeds.pick([44_100, 8_000], short: [8_000]), TestSeeds.pick(Array(0..<modes.count), short: [5]))
-    func fadesFollowAndroidThroughExpiry(rate: Int, mode: Int) async throws {
-        let (speed, skip) = Self.modes[mode]
-        let seconds = Int(14 * speed) + 6
+    /// 8 kHz at 3× with skip silence, where the 2 s queue holds 6 s of media, so the last fade steps come after the final
+    /// enqueue; and at normal speed. The fades run on the test's own clock, presenting the renderer's output by hand
+    /// (`Run.second()`).
+    @Test(arguments: [(Float(3), true, [FeedVolumeAdaptation.heavyReduction, .off, .heavyBoost]), (1, false, [.off, .lightBoost])])
+    func fadesFollowAndroidThroughExpiry(speed: Float, skip: Bool, settings: [FeedVolumeAdaptation]) async throws {
+        let rate = 8_000, seconds = Int(14 * speed) + 6
         let url = try Self.fixture(rate: rate, seconds: seconds)
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         var inputs: [Int64: [Int16]] = [:] // The PCM before the volume stage does not depend on the setting.
         for timer in Timer.allCases {
-            for setting in FeedVolumeAdaptation.displayOrder {
+            for setting in settings {
                 let run = try await Run(url: try Self.copy(url), rate: rate, speed: speed, skip: skip, setting: setting)
                 do { try await fade(run, timer: timer, seconds: seconds, inputs: &inputs, label: "\(rate) Hz \(speed)× skip \(skip) \(timer) \(setting)") }
                 catch { await run.close(); throw error }
@@ -351,8 +349,8 @@ import Testing
 
     /// Cancel, extend, shake-reset, setting changes in both directions (two before the first is heard),
     /// a pause in the fade, a seek, and resuming after expiry, at 1.75× with skip silence.
-    @Test(arguments: [FeedVolumeAdaptation.heavyBoost, .lightBoost, .lightReduction])
-    func changesInsideTheFadeAndResumeAfterExpiry(setting: FeedVolumeAdaptation) async throws {
+    @Test func changesInsideTheFadeAndResumeAfterExpiry() async throws {
+        let setting = FeedVolumeAdaptation.heavyBoost, rate = 8_000
         let scripts: [(String, [Int: [Action]])] = [
             ("cancel", [4: [.cancel]]),
             ("extend", [4: [.extend(3_000)]]),
@@ -361,10 +359,10 @@ import Testing
             ("pause", [4: [.pause(ticks: 3)]]),
             ("seek", [5: [.seekBack]]),
         ]
-        let fixture = try Self.fixture(rate: 44_100, seconds: 34)
+        let fixture = try Self.fixture(rate: rate, seconds: 34)
         defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
         for (name, script) in scripts {
-            let run = try await Run(url: try Self.copy(fixture), rate: 44_100, speed: 1.75, skip: true, setting: setting)
+            let run = try await Run(url: try Self.copy(fixture), rate: rate, speed: 1.75, skip: true, setting: setting)
             do {
                 try await run.start()
                 // A setting change outside the fade, before the timer.

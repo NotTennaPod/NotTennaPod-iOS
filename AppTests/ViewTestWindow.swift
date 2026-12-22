@@ -26,7 +26,7 @@ import Testing
     // Simulator cold launches have repeatedly activated after the old three-
     // second setup deadline. This awaits readiness, not an application timing
     // requirement; lifecycle assertions and their deadlines below are unchanged.
-    let activationDeadline = ContinuousClock.now + .seconds(10)
+    let activationDeadline = ContinuousClock.now + .seconds(30)
     while !UIApplication.shared.connectedScenes.contains(where: { $0.activationState == .foregroundActive }),
           ContinuousClock.now < activationDeadline {
         try await Task.sleep(for: .milliseconds(10))
@@ -72,7 +72,7 @@ import Testing
     scene.requestGeometryUpdate(.iOS(interfaceOrientations: UIInterfaceOrientationMask(rawValue: 1 << orientation.rawValue))) {
         refusal = String(describing: $0)
     }
-    let deadline = ContinuousClock.now + .seconds(6)
+    let deadline = ContinuousClock.now + .seconds(30)
     while refusal == nil, scene.effectiveGeometry.interfaceOrientation != orientation, ContinuousClock.now < deadline {
         try? await Task.sleep(for: .milliseconds(10))
     }
@@ -97,4 +97,17 @@ func windowingRefusesRotation(_ error: String?) -> Bool { error?.contains("UISce
     window.rootViewController = nil
     window.isHidden = true
     previous?.makeKey()
+}
+
+/// The view test bundle's principal class: every window's animations run ten times as fast, so a test that presents a
+/// dialog waits for UIKit's real completion without its half second. A test of motion itself sets its window's
+/// `layer.speed` back to 1.
+@objc(ViewTestAnimationSpeed) final class ViewTestAnimationSpeed: NSObject {
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(forName: UIWindow.didBecomeVisibleNotification, object: nil, queue: nil) { note in
+            nonisolated(unsafe) let window = note.object as? UIWindow
+            MainActor.assumeIsolated { window?.layer.speed = 10 }
+        }
+    }
 }

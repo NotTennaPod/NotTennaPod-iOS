@@ -271,13 +271,13 @@ extension AppDelegate {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: ServerSyncBackgroundTasks.refresh, using: .main) { [weak self] task in
             MainActor.assumeIsolated {
                 guard let self else { task.setTaskCompleted(success: false); return }
-                self.runServerSyncInBackground(NativeServerSyncBackgroundLease(task, kind: "server-sync-refresh"), work: .refresh)
+                self.runServerSyncInBackground(NativeServerSyncBackgroundLease(task), work: .refresh)
             }
         }
         BGTaskScheduler.shared.register(forTaskWithIdentifier: ServerSyncBackgroundTasks.processing, using: .main) { [weak self] task in
             MainActor.assumeIsolated {
                 guard let self else { task.setTaskCompleted(success: false); return }
-                self.runServerSyncInBackground(NativeServerSyncBackgroundLease(task, kind: "server-sync-processing"), work: .processing)
+                self.runServerSyncInBackground(NativeServerSyncBackgroundLease(task), work: .processing)
             }
         }
     }
@@ -287,8 +287,7 @@ extension AppDelegate {
     /// foreground, a recovery, a pull cut off before its last page. Both stop at expiration; all of it is resumable. The
     /// successors are asked for before the work, and again before the task completes and at expiration (iOS may suspend
     /// the app as soon as it completes, `ServerSyncBackgroundWindow`). Background work never starts a library switch (the
-    /// switcher only applies in the foreground). The handler of both tasks; in DEBUG also run by the hub bridge's
-    /// `run_server_sync`, with a lease standing in for the `BGTask`.
+    /// switcher only applies in the foreground). The handler of both tasks.
     func runServerSyncInBackground(_ lease: any ServerSyncBackgroundLeasing, work: ServerSyncScheduler.BackgroundWork) {
         let scheduler = serverSync, accounts = serverAccounts
         // While this task's window lasts, the shared background grant neither covers nor parks the exchange.
@@ -346,19 +345,13 @@ extension AppDelegate {
 }
 
 /// The `BGTask` of a server-sync background task, completed exactly once, whichever of its work or its expiration
-/// ends first. In DEBUG the hub bridge is told of it and may call its expiration handler, as iOS would.
+/// ends first.
 @MainActor final class NativeServerSyncBackgroundLease: ServerSyncBackgroundLeasing {
     private var task: BGTask?
     var expiration: (@MainActor () -> Void)?
-#if DEBUG
-    private var hubLease: String?
-#endif
-    init(_ task: BGTask, kind: String) {
+    init(_ task: BGTask) {
         self.task = task
         task.expirationHandler = { [weak self] in Task { @MainActor in self?.expiration?() } }
-#if DEBUG
-        hubLease = HubBridge.shared?.leaseTaken(kind: kind) { [weak task] in task?.expirationHandler?() }
-#endif
     }
     func complete(success: Bool) {
         guard let task else { return }
@@ -366,9 +359,6 @@ extension AppDelegate {
         expiration = nil
         task.expirationHandler = nil
         task.setTaskCompleted(success: success)
-#if DEBUG
-        if let hubLease { HubBridge.shared?.leaseEnded(hubLease, state: "released", success: success) }
-#endif
     }
 }
 

@@ -3,15 +3,20 @@ import Synchronization
 import Testing
 @testable import NotTennaPodCore
 
-/// The capture oracle on every store the sync suites open (`ServerLibraryFixture`, `ExchangePhone`), when the run asks for
-/// it (`NTP_CHANGE_ORACLE=1`): the existing sync scenarios (merges, recovery, Force full synchronization, staging, shown-
-/// ahead rows, hidden removals, pin release, the exchange prefixes) then check every transaction they make against the
-/// oracle, and report any difference when their store closes.
+/// Runs a test with the capture oracle on every store the sync suites open (`ServerLibraryFixture`, `ExchangePhone`): each
+/// transaction of the scenario is checked against it, and a difference is reported when its store closes. The seeded
+/// sequence of `ServerChangeSetCaptureTests` checks every operation; this is for the paths it does not take.
+struct ChangeOracleTrait: TestTrait, TestScoping {
+    func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
+        try await ChangeOracleRegistry.$enabled.withValue(true, operation: function)
+    }
+}
+extension Trait where Self == ChangeOracleTrait { static var changeOracle: Self { Self() } }
+
 enum ChangeOracleRegistry {
-    static let enabled = ProcessInfo.processInfo.environment["NTP_CHANGE_ORACLE"] != nil
+    @TaskLocal static var enabled = false
     private static let lock = NSLock()
     nonisolated(unsafe) private static var oracles: [ObjectIdentifier: ChangeSetOracle] = [:]
-    nonisolated(unsafe) private static var checked = 0
 
     static func install(_ store: FeedLibraryStore) async {
         guard enabled else { return }
@@ -23,14 +28,11 @@ enum ChangeOracleRegistry {
     /// The oracle's verdict on `store`, recorded as an issue when it found a difference.
     static func verify(_ store: FeedLibraryStore, _ label: String, sourceLocation: SourceLocation = #_sourceLocation) {
         guard enabled, let oracle = lock.withLock({ oracles.removeValue(forKey: ObjectIdentifier(store)) }) else { return }
-        lock.withLock { checked += oracle.transactions }
         if !oracle.mismatches.isEmpty {
             Issue.record("change oracle, \(label): \(oracle.mismatches.count) mismatches in \(oracle.transactions) transactions\n\(oracle.report)",
                          sourceLocation: sourceLocation)
         }
     }
-
-    static var transactionsChecked: Int { lock.withLock { checked } }
 }
 
 /// The capture oracle: before and after every write transaction it reads the whole visible model with SQL of
@@ -409,13 +411,8 @@ extension FeedLibraryStore {
         return log
     }
 
-    /// Installs the capture again with test faults (mutation checks).
-    func setChangeCaptureFaultsForTesting(_ faults: Set<LibraryChangeCapture.Fault>) throws {
-        try database.enableChangeCapture(faults: faults)
-    }
 
     /// The capture's digest inputs so far (its own work budget).
     func captureDigestInputsForTesting() -> Int64 { database.capture?.counter.inputs ?? 0 }
-    func captureDrainRowsForTesting() -> Int64 { database.capture?.drainRows ?? 0 }
     func databaseForTesting<T>(_ body: (LibrarySQLite) throws -> T) rethrows -> T { try body(database) }
 }

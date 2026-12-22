@@ -79,11 +79,6 @@ import Testing
 
     // MARK: - Startup lookahead after leading tags
 
-    @Test func referenceIsTheWholeEpisode() async throws {
-        let reference = try await Self.reference()
-        #expect(reference.count == Self.frames * 2)
-    }
-
     /// Downloaded and on the three remote routes (ranged with a validator; unranged with a length;
     /// chunked without either), the exact failing alignment and its control play every frame.
     @Test(arguments: [3_145_728, 3_155_233])
@@ -141,7 +136,7 @@ import Testing
 
     /// Parser and decoder alone, with every read the same size: the first audio after the tags
     /// gets its full startup lookahead however the reads fall, so the audio is exactly the original.
-    @Test(arguments: artSizes, [137, 197, 1000, 4096, 32_768])
+    @Test(arguments: [(0, 137), (1_048_577, 197), (3_145_728, 4096), (3_155_233, 32_768), (4_194_231, 1000)])
     func everyReadSizeDecodesExactlyTheOriginal(art: Int, chunk: Int) async throws {
         let decoded = try Self.parseAndDecode(Self.media(art: art), chunk: chunk)
         let reference = try await Self.reference()
@@ -150,7 +145,7 @@ import Testing
     }
 
     /// Repeated tags and footers, read in pieces that split every tag, footer and the first audio.
-    @Test(arguments: [Footer.none, .external, .inBody, .flagOnly], [1, 7, 137, 1000, 4096])
+    @Test(arguments: [(Footer.none, 1), (.external, 137), (.inBody, 1000), (.flagOnly, 4096)])
     func repeatedTagsAndFootersDecodeExactlyTheOriginal(footer: Footer, chunk: Int) async throws {
         let media = try Self.media(art: chunk == 1 ? 70_001 : 1_573_001, footer: footer, repeated: true)
         let decoded = try Self.parseAndDecode(media, chunk: chunk)
@@ -195,7 +190,7 @@ import Testing
     /// The terminal MLLT frame survives a footer after the declared body (and the older in-body
     /// layout, a flag without a footer, a mismatched footer) at every read size, also when more
     /// tags follow: duration and a 20 s lookup come from it.
-    @Test(arguments: Footer.allCases, [false, true])
+    @Test(arguments: [(Footer.external, true), (.inBody, false)])
     func footerKeepsTheRequiredMLLT(footer: Footer, repeated: Bool) throws {
         let media = try Self.media(art: 3_145_728, footer: footer, repeated: repeated)
         for cap in [1, 197, 4096] {

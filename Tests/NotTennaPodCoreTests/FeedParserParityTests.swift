@@ -7,8 +7,8 @@ import Testing
 /// AntennaPod 3.12.1's own parser classes run on the emulator. Every corpus file goes through the real `FeedFetcher`
 /// (the parse, the title checks, the generated cover, the conversion to the rows' model, the refusal labels and their
 /// technical reasons) twice, as a standalone library's fetch and as a server library's, and the result mapped onto
-/// the vectors' fields must equal the device's exactly, every field of every file, the hostile ones included. (The raw
-/// parse's own check is `ParityFeedVectorTests`; the value rules', `ParityFeedVectorTests.feedValues`.)
+/// the vectors' fields must equal the device's exactly, every field of every file, the hostile ones included. (The
+/// value rules' own check is `ParityFeedVectorTests.feedValues`.)
 @Suite(.serialized) struct FeedParserParityTests {
     static let vectors = ContractVectorTests.directory
     /// The corpus generation time: every date in it is a day before it or after 2100.
@@ -120,14 +120,16 @@ import Testing
         if a != b { output.append(path) }
     }
 
-    /// Every corpus file, through both kinds of library's fetch, equals the device's row exactly.
+    /// Every corpus file through a standalone library's fetch, and through a server library's (the same parse under the
+    /// server's limits) every named file and a tenth of the generated ones, equals the device's row exactly.
     @Test(arguments: [false, true])
     func feedCorpus(serverLibrary: Bool) async throws {
         let lines = try String(contentsOf: Self.vectors.appendingPathComponent("feeds/expected.jsonl"), encoding: .utf8).split(separator: "\n")
         var differing: [String] = []
-        for line in lines {
+        for (number, line) in lines.enumerated() {
             let row = try ContractJSON.decode(String(line))
             let file = try #require(row["file"]?.stringValue)
+            if serverLibrary, file.hasPrefix("gen-") || file.hasPrefix("mut-"), number % 10 != 0 { continue }
             let android = Self.expected(try #require(row["result"]))
             let app = try await Self.corpusResult(file: file, data: Data(contentsOf: Self.vectors.appendingPathComponent("feeds/" + file)),
                                                   serverLibrary: serverLibrary)

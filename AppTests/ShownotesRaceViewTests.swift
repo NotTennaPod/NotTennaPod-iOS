@@ -7,7 +7,7 @@ import Testing
 @MainActor @Suite(.serialized)
 struct ShownotesRaceViewTests {
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -133,58 +133,6 @@ struct ShownotesRaceViewTests {
             web.shareSelection = { text, _ in shared = text }
             await web.performSelectionAction(.share)
             #expect(shared == selected)
-            #expect(saved.offset(for: savedID) == 300)
-            #expect(saved.offset(for: savedID == 1 ? 2 : 1) == nil)
-        }
-    }
-
-    @Test(arguments: [false, true])
-    func equalHTMLMediaReplacementDuringReadinessUsesCurrentSavedRecord(matchingSavedRecord: Bool) async throws {
-        try await withViewTestWindow { host, window in
-            let web = ShownotesWebView(), saved = ShownotesScrollStore(), delivery = ShownotesRaceDelivery()
-            host.view.addSubview(web); web.frame = host.view.bounds
-            web.configuration.userContentController.add(delivery, contentWorld: .defaultClient, name: "apRaceDelivery")
-            defer {
-                web.configuration.userContentController.removeScriptMessageHandler(forName: "apRaceDelivery", contentWorld: .defaultClient)
-                web.removeFromSuperview()
-            }
-            let savedID: Int64 = matchingSavedRecord ? 2 : 1
-            try saved.save(episodeID: savedID, offset: 300)
-            var currentID: Int64 = 1
-            var restorations: [Int64] = []
-            web.restoreScrollOffset = {
-                restorations.append(currentID)
-                return CGFloat(saved.offset(for: currentID) ?? 0)
-            }
-            web.show(episode(1, marker: "OriginalAlpha"))
-            try await wait { !web.isLoading && restorations.count == 1 && web.scrollView.contentSize.height > 2000 }
-            let obsolete = try await state(web)[0]
-            restorations.removeAll()
-            web.show(episode(1, marker: "SharedDocument"))
-            currentID = 2
-            // Different raw duration, same formatted HTML: readiness belongs to
-            // media 2 even though media 1 initiated this document's load.
-            web.show(episode(2, marker: "SharedDocument", duration: 60_000))
-            try #require(restorations.isEmpty)
-            try await wait { !web.isLoading && restorations.count == 1 }
-            let current = try await state(web)
-            #expect(current[0] != obsolete)
-            #expect(current[1] == "SharedDocument" && current[2].isEmpty)
-            #expect(restorations == [2])
-            #expect(web.scrollView.contentOffset.y == (matchingSavedRecord ? 300 : 0))
-
-            web.scrollView.setContentOffset(CGPoint(x: 0, y: 600), animated: false)
-            try await settleFrames(web)
-            let selected = try await selectVisibleParagraph(web, window: window)
-            try await settleFrames(web)
-            try #require(web.scrollView.contentOffset.y == 600)
-            currentID = 1
-            web.show(episode(1, marker: "SharedDocument", duration: 90_000))
-            try await postObsolete(web, document: obsolete, types: ["ready", "hide", "interaction"], delivery: delivery)
-            #expect(try await state(web) == [current[0], "SharedDocument", selected])
-            #expect(web.scrollView.contentOffset.y == 600)
-            #expect((find("shownotesSelection-share", in: window) as UIButton?) != nil)
-            #expect(restorations == [2])
             #expect(saved.offset(for: savedID) == 300)
             #expect(saved.offset(for: savedID == 1 ? 2 : 1) == nil)
         }

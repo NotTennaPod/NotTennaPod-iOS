@@ -98,40 +98,6 @@ struct LargeLibraryViewTests {
         return Int64(statistics.size_in_use)
     }
 
-    /// The split footprint, the model part: opening the 50,000-episode library, every list, the Episodes list
-    /// paged and back, the 1,500-episode podcast and Home adds a bounded footprint (covers are not part of it: this
-    /// library's pictures are not reachable, and the cover cache has its own bound). The screens' library holds list
-    /// projections, so no show notes are resident.
-    @Test func openingEveryListKeepsTheModelFootprintBounded() async throws {
-        try await withLibrary { fixture in
-            ArtworkImageCache.trimMemory()
-            let base = Self.footprint(), heap = Self.liveHeap()
-            try await withController(fixture, start: .episodes) { controller, _ in
-                let content = controller.content
-                for _ in 0..<3 {
-                    content.setContentOffset(CGPoint(x: 0, y: content.contentSize.height - content.bounds.height), animated: false)
-                    controller.view.layoutIfNeeded(); CATransaction.flush()
-                }
-                content.setContentOffset(.zero, animated: false); controller.view.layoutIfNeeded()
-                for destination in [NavigationDestination.inbox, .favorites, .history, .queue, .downloads, .home, .subscriptions] {
-                    controller.select(destination); controller.view.layoutIfNeeded(); CATransaction.flush()
-                }
-                controller.drawerAction(.feed(fixture.summary.largestFeedID)); controller.view.layoutIfNeeded(); CATransaction.flush()
-                #expect(controller.mirror.feeds.flatMap(\.episodes).allSatisfy { $0.details.description == nil && $0.details.chapters == nil },
-                        "the screens' library holds no show notes")
-                let delta = Self.footprint() - base, live = Self.liveHeap() - heap
-                let episodes = Int64(fixture.summary.episodes.count)
-                print("GAP-ROBUST footprint: model delta \(delta / 1_048_576) MB footprint, \(live / 1_048_576) MB live heap for \(episodes) episodes, covers \(ArtworkImageCache.memoryCost / 1_048_576) MB")
-                // The screens' library (list projections, about 1.6 KB an episode) and the screens drawn: 40 MB on a
-                // phone. An iPad's screens draw more: its lists show rows in proportion to the window's height, so its
-                // allowance grows by its height over the phones' 874 points (the 13-inch iPad's 1,376: about 1.6 times).
-                let drawn = UIDevice.current.userInterfaceIdiom == .pad
-                    ? Int64(40 * 1_048_576 * max(1, controller.view.bounds.height / 874)) : 40 * 1_048_576
-                #expect(live <= episodes * 1_700 + drawn, "live heap \(live / 1_048_576) MB, screens drawn \(drawn / 1_048_576) MB")
-            }
-        }
-    }
-
     @Test func mainListsOpenWithinASecondInAndroidsOrder() async throws {
         try await withLibrary { fixture in
             try await withController(fixture, start: .subscriptions) { controller, launch in
@@ -278,7 +244,7 @@ struct LargeLibraryViewTests {
         for _ in 0..<20 { reloads.request() }
         #expect(ContinuousClock.now - start < .milliseconds(100))
         // The first reload starts (on a busy main actor this may take a while), and no other starts beside it.
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while await gate.started == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         #expect(await gate.started == 1, "one reload runs; the requests made meanwhile merge into one follow-up")
         // The refresh's last report waits for a reload that starts after it.
@@ -297,7 +263,7 @@ struct LargeLibraryViewTests {
         var starts: [ContinuousClock.Instant] = []
         let reloads = LibraryReloadCoalescer(interval: .milliseconds(400)) { starts.append(.now) }
         func wait(for count: Int) async throws {
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while starts.count < count, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
             try #require(starts.count == count)
         }

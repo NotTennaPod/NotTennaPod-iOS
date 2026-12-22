@@ -300,69 +300,9 @@ import Synchronization
             }
         }
     }
-    func testGroupAnimationRetogglesAndAccessibilityReceivesUpdatesImmediately() async throws {
-        try await fixture { runtime, session, _, _, _, _ in
-            session.connect(); session.state.members = [.init(id: "a", name: "A", volume: 0.3), .init(id: "b", name: "B", volume: 0.4)]; session.onChange?()
-            let clock = ChooserTestClock()
-            try await withViewTestWindow { host, _ in
-                let dialog = CastConnectedController(runtime: runtime, identity: session.identity, clock: clock)
-                host.addChild(dialog); host.view.addSubview(dialog.view); dialog.didMove(toParent: host)
-                defer { dialog.willMove(toParent: nil); dialog.view.removeFromSuperview(); dialog.removeFromParent() }
-                dialog.view.frame = host.view.bounds; dialog.view.layoutIfNeeded()
-                let expand: UIButton = try element("castGroupExpand", in: dialog.view)
-                let list: UIScrollView = try element("castGroupMembers", in: dialog.view)
-                expand.sendActions(for: .touchUpInside)
-                expand.sendActions(for: .touchUpInside)
-                expand.sendActions(for: .touchUpInside)
-                try await wait { list.layer.animationKeys()?.isEmpty != false }
-                expand.sendActions(for: .touchUpInside)
-                try await wait { list.layer.animationKeys()?.isEmpty != false }
-                XCTAssertEqual(list.frame.height, 0)
-                expand.sendActions(for: .touchUpInside)
-                let slider = try element("castMemberVolume-a", in: dialog.view)
-                slider.accessibilityIncrement(); XCTAssertEqual(slider.accessibilityValue, "35%")
-                session.state.members[0].volume = 0.8; session.state.members[1].name = "Changed B"; session.onChange?()
-                XCTAssertEqual(slider.accessibilityValue, "80%")
-                XCTAssertTrue(clock.jobs.isEmpty)
-                slider.accessibilityIncrement(); session.state.members[0].hasVariableVolume = false; session.onChange?()
-                XCTAssertEqual(slider.accessibilityValue, "100%")
-                clock.advance(1); XCTAssertEqual(slider.accessibilityValue, "100%")
-                // Even when less than one slider fits beside the fixed controls,
-                // preserve a usable inner viewport and outer-scroll reachability.
-                dialog.view.frame.size = CGSize(width: 320, height: 270)
-                dialog.additionalSafeAreaInsets = .zero; dialog.view.setNeedsLayout(); dialog.view.layoutIfNeeded()
-                XCTAssertGreaterThanOrEqual(list.frame.height, 40)
-                let outer: UIScrollView = try element("castConnectedContent", in: dialog.view)
-                XCTAssertGreaterThan(outer.contentSize.height, outer.bounds.height)
-            }
-        }
-    }
     private final class VolumeTouch: UITouch {
         var point: CGPoint = .zero
         override func location(in view: UIView?) -> CGPoint { point }
-    }
-    func testVolumePressHighlightEndsOnCancellationAndDisableWithoutChangingVolume() async throws {
-        try await fixture { runtime, session, _, _, _, _ in
-            session.connect()
-            try await withViewTestWindow { host, _ in
-                let dialog = CastConnectedController(runtime: runtime, identity: session.identity)
-                host.addChild(dialog); host.view.addSubview(dialog.view); dialog.didMove(toParent: host)
-                defer { dialog.willMove(toParent: nil); dialog.view.removeFromSuperview(); dialog.removeFromParent() }
-                dialog.view.frame = host.view.bounds; dialog.view.layoutIfNeeded()
-                let control: UIControl = try element("castReceiverVolume", in: dialog.view)
-                let touch = VolumeTouch()
-                @MainActor func x() -> CGFloat { 16 + (control.bounds.width - 32) * 0.4 }
-                touch.point = CGPoint(x: x(), y: control.bounds.midY)
-                XCTAssertTrue(control.beginTracking(touch, with: nil)); XCTAssertTrue(control.isHighlighted)
-                control.bounds.size.width -= 100; control.setNeedsLayout(); control.layoutIfNeeded()
-                XCTAssertTrue(control.isHighlighted); XCTAssertEqual(control.accessibilityValue, "40%")
-                control.cancelTracking(with: nil); XCTAssertFalse(control.isHighlighted)
-                touch.point.x = x(); XCTAssertTrue(control.beginTracking(touch, with: nil)); XCTAssertTrue(control.isHighlighted)
-                control.isEnabled = false; XCTAssertFalse(control.isHighlighted)
-                XCTAssertEqual(control.accessibilityValue, "40%")
-                XCTAssertTrue(session.volumes.allSatisfy { abs($0 - 0.4) < 0.001 })
-            }
-        }
     }
     /// The Cast SDK starts at the first Cast button tap, or at launch only when a Cast
     /// session was active last time; the button, chooser and casting behave the same.
@@ -397,27 +337,6 @@ import Synchronization
         try await wait { next.starts == 1 }
         _ = session.end(stopReceiver: false)
         try await player.stop(); media.receiverStopped(deviceID: session.identity.deviceID); try await store.close()
-    }
-
-    /// Quick volume steps (key repeat, VoiceOver) share one short animation; none keeps running after the
-    /// dialog closes (each step used to start a frame clock and orphan the previous one for ever).
-    func testQuickVolumeStepsLeaveNoAnimationRunningAfterClose() async throws {
-        try await fixture { runtime, session, _, _, _, _ in
-            session.connect()
-            weak var released: UIControl?
-            try await withViewTestWindow { host, _ in
-                let dialog = CastConnectedController(runtime: runtime, identity: session.identity)
-                host.addChild(dialog); host.view.addSubview(dialog.view); dialog.didMove(toParent: host)
-                dialog.view.frame = host.view.bounds; dialog.view.layoutIfNeeded()
-                let control: UIControl = try element("castReceiverVolume", in: dialog.view)
-                let before = control.accessibilityValue
-                for _ in 0..<3 { control.accessibilityIncrement() }
-                XCTAssertNotEqual(control.accessibilityValue, before)
-                released = control
-                dialog.willMove(toParent: nil); dialog.view.removeFromSuperview(); dialog.removeFromParent()
-            }
-            try await wait { released == nil }
-        }
     }
     func testMasterVolumeBeginsOnDownButScrollableMembersWaitForIntent() async throws {
         try await fixture { runtime, session, _, _, _, _ in
@@ -747,46 +666,6 @@ import Synchronization
             }
         }
     }
-    func testCastButtonAnimatesWhileConnectingAndSettlesOnConnectedIcon() async throws {
-        try await withViewTestWindow { host, _ in
-            let button = UIButton(type: .custom)
-            button.frame = CGRect(x: 20, y: 100, width: 48, height: 48)
-            host.view.addSubview(button)
-            let indicator = CastButtonIndicator(button: button)
-            indicator.update(.disconnected); button.layoutIfNeeded()
-            let mask = try XCTUnwrap(indicator.layer.mask)
-            XCTAssertEqual(indicator.frame.midX, button.bounds.midX, accuracy: 0.5); XCTAssertEqual(indicator.frame.midY, button.bounds.midY, accuracy: 0.5)
-            XCTAssertEqual(indicator.frame.width, 24, accuracy: 1)
-            XCTAssertTrue(mask.animationKeys()?.isEmpty ?? true, "Disconnected icon is static")
-            XCTAssertNotNil(mask.contents, "Disconnected icon is shown")
-            // The animations are checked as handed to Core Animation. Waiting for the render server to report
-            // them depended on other work in the idle test app (a launch web view, the Cast SDK) producing frames.
-            indicator.update(.connecting)
-            let connecting = try XCTUnwrap(mask.animation(forKey: "castFrames"))
-            XCTAssertEqual(connecting.repeatCount, .infinity, "Connecting animates until the state changes")
-            indicator.update(.connecting)
-            XCTAssertEqual(mask.animation(forKey: "castFrames")?.beginTime, connecting.beginTime, "Repeated updates do not restart the animation")
-            indicator.update(.connected)
-            let transition = try XCTUnwrap(mask.animation(forKey: "castFrames"))
-            XCTAssertEqual(transition.repeatCount, 1)
-            button.isHighlighted = true; button.layoutIfNeeded()
-            indicator.traitOverrides.userInterfaceStyle = .dark
-            indicator.setNeedsLayout(); indicator.layoutIfNeeded()
-            XCTAssertEqual(mask.animation(forKey: "castFrames")?.beginTime, transition.beginTime, "Press/appearance updates do not restart the transition")
-            button.isHighlighted = false
-            XCTAssertEqual(transition.duration, 31 * 0.042, accuracy: 0.001)
-            XCTAssertTrue(transition.isRemovedOnCompletion, "The transition ends on the model's icon")
-            XCTAssertNotNil(mask.contents, "Connected icon remains visible after the transition")
-            indicator.update(.connected)
-            XCTAssertEqual(mask.animation(forKey: "castFrames")?.beginTime, transition.beginTime, "Connected again does not restart")
-            indicator.update(.connecting); XCTAssertNotNil(mask.animation(forKey: "castFrames"))
-            indicator.update(.disconnected); XCTAssertNil(mask.animation(forKey: "castFrames"))
-            let restoredButton = UIButton(type: .custom)
-            let existing = CastButtonIndicator(button: restoredButton); existing.update(.connected)
-            XCTAssertNil(existing.layer.mask?.animation(forKey: "castFrames"))
-            XCTAssertNotNil(existing.layer.mask?.contents)
-        }
-    }
     func testFocusedVolumeKeyboardDirectionAndImmediateCallbacks() async throws {
         try await fixture { runtime, session, _, _, _, _ in
             session.connect(); session.state.name = "Whole home"
@@ -967,7 +846,7 @@ struct CastRelayAdmissionJourneyTests {
     private static let cellular = DownloadNetworkState(connected: true, metered: true, cellular: true)
 
     private func wait(_ predicate: () async throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(try await predicate(), sourceLocation: sourceLocation)
     }

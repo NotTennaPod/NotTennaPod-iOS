@@ -10,7 +10,7 @@ import Testing
 @MainActor @Suite(.serialized)
 struct PlayerWidgetViewTests {
     private func wait(_ what: String = "", _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition(), "\(what)")
     }

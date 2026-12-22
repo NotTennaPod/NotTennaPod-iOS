@@ -56,9 +56,9 @@ import Testing
         defer { proxy.stop() }
         let transport = try URLSessionFeedTransport(proxy: .init(kind: .http, host: "127.0.0.1", port: proxy.url.port!, username: "fixture-user", password: "fixture-secret"))
         // The fixture accepts the tunnel and then reads nothing more, so TLS never starts: the client gives up at the
-        // request's own timeout (3 s, not the transport's 30). It proves proxy negotiation, not an HTTPS origin exchange.
+        // request's own timeout (1 s, not the transport's 30). It proves proxy negotiation, not an HTTPS origin exchange.
         await #expect(throws: (any Error).self) {
-            try await transport.send(URLRequest(url: URL(string: "https://proxy-target.invalid/feed")!, timeoutInterval: 3))
+            try await transport.send(URLRequest(url: URL(string: "https://proxy-target.invalid/feed")!, timeoutInterval: 1))
         }
         try #require(!proxy.requests.isEmpty)
         #expect(proxy.requests.allSatisfy { $0.method == "CONNECT" && $0.path == "proxy-target.invalid:443" && $0.headers["authorization"] == nil })

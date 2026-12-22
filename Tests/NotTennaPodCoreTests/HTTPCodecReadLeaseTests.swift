@@ -11,7 +11,7 @@ struct HTTPCodecReadLeaseTests {
         try #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures/StreamingFormats"))
     }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate() {
             guard ContinuousClock.now < deadline else { throw Failure.deadline }
             try await Task.sleep(for: .milliseconds(10))
@@ -102,6 +102,8 @@ struct HTTPCodecReadLeaseTests {
         #expect(FileManager.default.fileExists(atPath: cache.path))
         lease = nil
         // ...and releasing the last reader leaves no stray media file on disk.
+        let deadline = ContinuousClock.now + .seconds(30)
+        while FileManager.default.fileExists(atPath: cache.path), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         #expect(!FileManager.default.fileExists(atPath: cache.path))
     }
 

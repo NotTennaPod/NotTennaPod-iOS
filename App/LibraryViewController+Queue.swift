@@ -4,16 +4,10 @@ import NotTennaPodCore
 // Queue toolbar, lock, drag and information.
 extension LibraryViewController {
     @objc func queueKeyScroll(_ command: UIKeyCommand) {
-#if DEBUG
-        QueueGestureFixture.recordControllerEvent("key-handler-entry", controller: self, input: command.input)
-#endif
         guard queueVisible else { return }
         let top = -content.adjustedContentInset.top
         let bottom = max(top, content.contentSize.height - content.bounds.height + content.adjustedContentInset.bottom)
         content.setContentOffset(CGPoint(x: content.contentOffset.x, y: command.input == "t" ? top : bottom), animated: true)
-#if DEBUG
-        QueueGestureFixture.recordControllerEvent("key-handler-scroll-requested", controller: self, input: command.input)
-#endif
     }
 
     func renderQueueToolbar(heading: UILabel) {

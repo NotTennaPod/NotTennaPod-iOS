@@ -37,6 +37,7 @@ def acquire():
     try:
         disk("diskutil", "eraseVolume", "APFS", VOLUME.name, device)
         VOLUME.chmod(0o700)
+        (VOLUME / ".metadata_never_index").touch()  # Spotlight reads thousands of throwaway libraries otherwise
         TMP.mkdir(mode=0o700)
     except (OSError, subprocess.CalledProcessError):
         detach(device)

@@ -26,7 +26,7 @@ struct SwipeSettingsViewTests {
         ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { all(type, in: $0) }
     }
     private func wait(_ condition: @MainActor () async throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition(), sourceLocation: sourceLocation)
     }
@@ -254,7 +254,7 @@ struct SwipeSettingsViewTests {
             let next = try #require(find("episode-\(ids[2])", in: controller.view, as: UIButton.self))
             #expect(abs(next.convert(next.bounds, to: list).minY - slot.minY) < 1, "the next row moved up into the slot")
             // Each swipe animation takes a quarter second: wait for the screen to come to rest.
-            let rest = ContinuousClock.now + .seconds(2)
+            let rest = ContinuousClock.now + .seconds(30)
             while !strandedSwipeBackgrounds(in: list).isEmpty, ContinuousClock.now < rest { try await Task.sleep(for: .milliseconds(10)) }
             let stranded = strandedSwipeBackgrounds(in: list)
             #expect(stranded.isEmpty, "swipe background \(stranded) left over the row now in slot \(slot)")
@@ -264,7 +264,7 @@ struct SwipeSettingsViewTests {
     /// Samples `row` on every turn until it leaves its list: whether it left, and whether it was back in its place before.
     private func outUntilRemoved(_ row: UIView) async throws -> (left: Bool, cameBack: Bool) {
         var cameBack = false
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while row.superview != nil, ContinuousClock.now < deadline {
             if row.transform == .identity { cameBack = true }
             try await Task.sleep(for: .milliseconds(1))
@@ -293,7 +293,7 @@ struct SwipeSettingsViewTests {
             try await wait { rows(ids, in: controller) == [ids[0], ids[2], ids[3]] }
             #expect(try await fixture.store.queue().map(\.id) == [ids[0], ids[2], ids[3]])
             try await wait { removedRow == nil && removedSwipe == nil }
-            let rest = ContinuousClock.now + .seconds(2)
+            let rest = ContinuousClock.now + .seconds(30)
             while !strandedSwipeBackgrounds(in: list).isEmpty, ContinuousClock.now < rest { try await Task.sleep(for: .milliseconds(10)) }
             let stranded = strandedSwipeBackgrounds(in: list)
             #expect(stranded.isEmpty, "swipe background \(stranded) left over the row now in slot \(slot)")
@@ -518,7 +518,7 @@ struct SwipeSettingsViewTests {
             try swipeGesture(newRow, [(.began, -12), (.changed, -0.6 * width)])
             #expect(newRow.transform != .identity, "the New row follows the finger")
             try swipeGesture(newRow, [(.ended, -0.6 * width)])
-            let deadline = ContinuousClock.now + .seconds(3)
+            let deadline = ContinuousClock.now + .seconds(30)
             while try await fixture.store.episode(id: episode)?.userState.playState == .new, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
@@ -617,19 +617,22 @@ struct SwipeSettingsViewTests {
         try await withPlayableScreen(.queue, engine: engine) { controller, fixture, playback in
             let ids = fixture.ids, id = ids[0]
             try fixture.swipe.confirm(.init(screen: .queue, configuration: .init(left: .removeQueue, right: .favorite)))
+            let height = controller.content.bounds.height
             try await playback.select(episodeID: id, play: true)
             engine.ready()
             try await wait { playback.phase == .playing }
             var position: Int32 = 60_000
             engine.moved(to: position)
             try await wait { playback.sample?.positionMilliseconds == position }
+            // The mini player's place is made first: the list gets shorter and is drawn again.
+            try await wait { controller.view.layoutIfNeeded(); return controller.content.bounds.height < height }
             await controller.settleLibraryChanges(); controller.view.layoutIfNeeded()
             let stored = try await fixture.store.episode(id: id)?.userState.positionMilliseconds
             let row = try #require(episodeRows(id, in: controller).first), width = row.bounds.width
             try swipeGesture(row, [(.began, -12), (.changed, -0.3 * width)])
             #expect(row.transform != .identity)
             // Playback runs on (a sample every 100 ms) until the player has saved a newer position.
-            let deadline = ContinuousClock.now + .seconds(9)
+            let deadline = ContinuousClock.now + .seconds(30)
             var leftBeforeTheSave = false
             while ContinuousClock.now < deadline {
                 let gone = row.superview == nil

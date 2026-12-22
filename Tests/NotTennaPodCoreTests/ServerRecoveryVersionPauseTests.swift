@@ -10,43 +10,11 @@ import Testing
 @Suite(.serialized) struct ServerRecoveryVersionPauseTests {
     typealias Copies = ServerCopiesTests
 
-    /// What one refusal did: the report of the Synchronize now it refused, and how often the refused path was sent by
-    /// then, after automatic work, and after Synchronize now with the server updated.
-    struct Observed: Sendable {
-        var refused: ServerExchangeReport?
-        var sentByRefusal = 0, sentAfterAutomaticWork = 0, sentAfterRetry = 0
-        var needsProcessingTime = true
-        var retried: ServerExchangeReport?
-    }
-
-    /// A scheduler on the phone's engine, with the pinned server refusing every request of `path` as a whole until the
-    /// explicit retry.
-    @MainActor static func observe(_ phone: DevicePhone, refusing path: String) async -> Observed {
-        var observed = Observed()
-        func sent() -> Int { phone.transport.requests.filter { $0.path.hasPrefix(path) }.count }
-        phone.transport.handler = { method, requested, body, server in
-            if requested.hasPrefix(path) { throw ServerExchangeError.server(status: 426, code: "version_unsupported", retryAfter: nil) }
-            return try await server.send(method, requested, body: body)
-        }
-        let scheduler = ServerSyncScheduler(engine: phone.engine, hints: nil, outbox: nil, network: ServerSyncSurfacesTests.Permitted())
-        scheduler.start()
-        observed.refused = await scheduler.synchronizeNow()
-        observed.sentByRefusal = sent()
-        _ = await scheduler.runInBackground(.processing)
-        _ = await scheduler.runInBackground(.refresh)
-        observed.sentAfterAutomaticWork = sent()
-        observed.needsProcessingTime = scheduler.needsProcessingTime
-        phone.transport.handler = nil
-        observed.retried = await scheduler.synchronizeNow()
-        observed.sentAfterRetry = sent()
-        await scheduler.stop()
-        return observed
-    }
-
-    @Test(arguments: [("v1/installations/successor", ServerRefusedRequest.installation), ("v1/snapshot", .recovery),
-                      ("v1/sync/recovery/inventory", .recovery), ("v1/sync/recovery/upload", .recovery), ("v1/sync/recovery/finish", .recovery)])
-    func aRefusedRecoveryRequestWaitsForAnExplicitRetry(path: String, request: ServerRefusedRequest) async throws {
-        try await ExchangeWorld.run { world in
+    /// The server refuses one request of the recovery after another, each until the next explicit retry: every refusal pauses and
+    /// is named, automatic work neither sends it again nor asks for processing time, and Synchronize now goes on from there.
+    @MainActor @Test func aRefusedRecoveryRequestWaitsForAnExplicitRetry() async throws {
+        let world = try await ExchangeWorld.start()
+        do {
             let (a, ids) = try await Copies.subscribed(world)
             await a.exchange()
             let backup = try await world.backUp()
@@ -54,22 +22,32 @@ import Testing
             try await a.store.setFavorite(episodeID: ids[0], favorite: true)
             await a.exchange()
             try await world.restore(backup)
-
-            let observed = await Self.observe(a, refusing: path)
-            let refused = try #require(observed.refused)
-            #expect(refused.pause == .versionUnsupported && refused.refusedRequests == [request] && refused.retryAfter == nil, "\(refused)")
-            #expect(observed.sentByRefusal >= 1, "\(path) was sent")
-            #expect(observed.sentAfterAutomaticWork == observed.sentByRefusal, "automatic work does not send \(path) again")
-            #expect(!observed.needsProcessingTime, "no processing time is asked for a refused recovery")
-            #expect(try await a.log().contains { $0.kind == "paused" && $0.detail.contains("HTTP 426 refused the \(request.rawValue)") })
-            #expect(observed.sentAfterRetry > observed.sentAfterAutomaticWork, "Synchronize now sends \(path) again")
-            #expect(observed.retried?.pause == nil, "\(String(describing: observed.retried))")
-            let recovery = try #require(try await a.store.serverRecovery())
-            #expect(recovery.finished && recovery.complete == true, "\(recovery)")
-            try await world.converge([a], path)
-            #expect(try await a.view().episodes[try #require(try await a.store.wireEpisodeForTesting(ids[0]))]?.favorite == true)
+            let scheduler = Self.started(a)
+            for (path, request) in [("v1/installations/successor", ServerRefusedRequest.installation), ("v1/snapshot", .recovery),
+                                    ("v1/sync/recovery/inventory", .recovery), ("v1/sync/recovery/upload", .recovery), ("v1/sync/recovery/finish", .recovery)] {
+                a.transport.handler = { method, requested, body, server in
+                    if requested.hasPrefix(path) { throw ServerExchangeError.server(status: 426, code: "version_unsupported", retryAfter: nil) }
+                    return try await server.send(method, requested, body: body)
+                }
+                let before = Self.sent(a, path)
+                let refused = try #require(await scheduler.synchronizeNow())
+                #expect(refused.pause == .versionUnsupported && refused.refusedRequests == [request] && refused.retryAfter == nil, "\(path): \(refused)")
+                let sent = Self.sent(a, path)
+                #expect(sent > before, "Synchronize now sends \(path)")
+                _ = await scheduler.runInBackground(.processing)
+                _ = await scheduler.runInBackground(.refresh)
+                #expect(Self.sent(a, path) == sent, "automatic work does not send \(path) again")
+                #expect(!scheduler.needsProcessingTime, "\(path): no processing time is asked for a refused recovery")
+                #expect(try await a.log().contains { $0.kind == "paused" && $0.detail.contains("HTTP 426 refused the \(request.rawValue)") })
+            }
+            a.transport.handler = nil
+            let retried = await scheduler.synchronizeNow()
+            #expect(retried?.pause == nil, "\(String(describing: retried))")
+            await scheduler.stop()
+            try await Self.converged(world, a, ids[0], "every request refused once")
             await a.close()
-        }
+        } catch { await world.stop(); throw error }
+        await world.stop()
     }
 
     /// A started scheduler on the phone's engine: its launch exchange is automatic work.
@@ -136,39 +114,13 @@ import Testing
         #expect(try await phone.view().episodes[wire]?.favorite == true, "\(label)")
     }
 
-    /// A recovery advances only once it caught up: the server's head pulled in this exchange and every commit up to it
-    /// applied. In a prefix recovery whose catch-up pull or secret the server refused (426 `version_unsupported`),
-    /// nothing the uploads restored gives way to a base without its commit: across automatic exchanges and a relaunch
-    /// the person's favorite stays shown, the recovery is neither caught up nor finished, and no finish is sent. The
-    /// explicit retry catches up and finishes it, and the library converges.
-    @Test(arguments: [ServerRefusedRequest.pull, .secret])
-    func aRecoveryNeverAdvancesPastARefusedCatchUp(request: ServerRefusedRequest) async throws {
-        try await ExchangeWorld.run { world in
-            let (a, ids) = try await Self.restored(world, prefix: true, otherDeviceLogin: request == .secret)
-            Self.refuse(a, Self.path(request))
-            let refused = await a.engine.exchange()
-            #expect(refused.pause == .versionUnsupported && refused.refusedRequests == [request], "\(refused)")
-            try await Self.held(a, ids[0], "refused")
-            for _ in 0..<2 { _ = await a.engine.exchange() }
-            try await Self.held(a, ids[0], "automatic exchanges")
-            try await a.relaunch()
-            _ = await a.engine.exchange()
-            try await Self.held(a, ids[0], "after a relaunch")
-            // The explicit retry (Synchronize now) with the server updated.
-            a.transport.handler = nil
-            try await a.engine.resume()
-            let retried = await a.engine.exchange()
-            #expect(retried.pause == nil && retried.error == nil, "\(retried)")
-            try await Self.converged(world, a, ids[0], "\(request)")
-            await a.close()
-        }
-    }
-
     /// A recovery waiting for a request it needs next that the server refused asks no processing time and is not
     /// prepared again: a full recovery whose snapshot names a secret the server refused,
     /// and a prefix recovery whose catch-up pull it refused. Background tasks and a relaunch send nothing of it, and
-    /// Synchronize now (an explicit retry) finishes it.
-    @Test(arguments: [("full", ServerRefusedRequest.secret), ("prefix", .pull)])
+    /// Synchronize now (an explicit retry) finishes it. It advances only once it caught up (the server's head pulled in this
+    /// exchange and every commit up to it applied): nothing the uploads restored gives way to a base without its commit, so the
+    /// person's favorite stays shown, and no finish is sent.
+    @Test(arguments: [("full", ServerRefusedRequest.secret), ("prefix", .pull), ("prefix", .secret)])
     func aRecoveryWaitingForARefusedRequestAsksNoProcessingTime(kind: String, request: ServerRefusedRequest) async throws {
         try await ExchangeWorld.run { world in
             let (a, ids) = try await Self.restored(world, prefix: kind == "prefix", otherDeviceLogin: request == .secret)

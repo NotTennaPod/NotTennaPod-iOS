@@ -101,14 +101,14 @@ import Testing
             // The period ends for the waiting reader once the error is committed.
             let ended = Mutex<String?>(nil)
             let watcher = Task { let value = await waiting.value; ended.withLock { $0 = value } }
-            let periodEnded = await playbackEventually(seconds: 3) { ended.withLock { $0 } == "end" }
+            let periodEnded = await playbackEventually { ended.withLock { $0 } == "end" }
             #expect(periodEnded, "the waiting read did not end after the commit: \(ended.withLock { $0 } ?? "still waiting")")
             let before = measure()
             input.gate.open(late == .success ? .data : .error(lateError))
             // The loader processes the late result and exits on its own.
             let exited = Mutex(false)
             let exit = Task { await join(); exited.withLock { $0 = true } }
-            let exitedAlone = await playbackEventually(seconds: 10) { exited.withLock { $0 } }
+            let exitedAlone = await playbackEventually { exited.withLock { $0 } }
             #expect(exitedAlone, "the load did not exit after the late \(late) read")
             let after = measure()
             if !exitedAlone || ended.withLock({ $0 }) == nil { stop() }
@@ -162,7 +162,7 @@ import Testing
             }
             defer { stop() }
             try self.failFourTimes(retry)
-            let surfaced = await playbackEventually(seconds: 3) { outcome.withLock { $0 } != nil }
+            let surfaced = await playbackEventually { outcome.withLock { $0 } != nil }
             if !surfaced { stop() }
             _ = await playbackEventually { outcome.withLock { $0 } != nil }
             #expect(surfaced && outcome.withLock { $0 } == "URLError \(URLError.networkConnectionLost.rawValue)",

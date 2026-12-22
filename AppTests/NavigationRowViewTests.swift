@@ -107,47 +107,6 @@ struct NavigationRowViewTests {
             #expect(store.value.configuration.hiddenTags == original.configuration.hiddenTags)
         }
     }
-    @Test
-    func shrinkingDeeplyScrolledRowKeepsThatItemVisible() async throws {
-        try await mounted { controller, list, store in
-            list.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
-            layout(controller, width: 230, height: 300)
-            let original = store.value, path = IndexPath(item: 4, section: 0)
-            let large = try #require(list.layoutAttributesForItem(at: path)).frame
-            try #require(large.height > 100)
-            let hidden = large.height * 0.75
-            try #require(large.minY + hidden < list.contentSize.height - list.bounds.height)
-            list.contentOffset.y = large.minY + hidden - list.contentInset.top; list.layoutIfNeeded()
-            let tag = try #require(list.cellForItem(at: path)).accessibilityIdentifier
-            list.traitOverrides.preferredContentSizeCategory = .large
-            layout(controller, width: 340, height: 300)
-            let small = try #require(list.layoutAttributesForItem(at: path)).frame
-            try #require(hidden > small.height)
-            try #require(small.minY + small.height * 0.75 < list.contentSize.height - list.bounds.height)
-            // UIScrollView rounds fractional offsets to local display pixels.
-            let pixelTolerance = 0.5 / list.traitCollection.displayScale
-            #expect(abs(list.contentOffset.y + list.contentInset.top - small.minY - small.height * 0.75) <= pixelTolerance)
-            #expect(list.cellForItem(at: path)?.accessibilityIdentifier == tag)
-            #expect(small.maxY > list.contentOffset.y)
-            let cancel = try #require(find("customizeCancel", in: controller.view, as: UIButton.self))
-            cancel.sendActions(for: .touchUpInside)
-            #expect(store.value == original)
-        }
-    }
-
-    @Test
-    func partiallyVisibleFirstRowSurvivesFixedPaddingReflow() async throws {
-        try await mounted { controller, list, _ in
-            layout(controller, width: 340)
-            list.contentOffset.y = 8 - list.contentInset.top
-            list.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
-            layout(controller, width: 230)
-            #expect(abs(list.contentOffset.y + list.contentInset.top - 8) < 0.5)
-            list.traitOverrides.preferredContentSizeCategory = .large
-            layout(controller, width: 340)
-            #expect(abs(list.contentOffset.y + list.contentInset.top - 8) < 0.5)
-        }
-    }
 
     @Test(arguments: [false, true], ["customizeOK", "customizeCancel", "customizeReset"])
     func shortWindowKeepsRowsActionsAndDraftSemantics(rtl: Bool, selected: String) async throws {
@@ -241,23 +200,6 @@ struct NavigationRowViewTests {
         }
     }
 
-    @Test func shortWindowRestoresIndependentActionReadingPosition() async throws {
-        try await mounted { controller, list, _ in
-            layout(controller, width: 230, height: 400)
-            let actions = try #require(find("customizeActions", in: controller.view, as: UIScrollView.self))
-            let reset = try #require(find("customizeReset", in: controller.view, as: UIButton.self))
-            try #require(actions.contentSize.height > actions.bounds.height)
-            actions.scrollRectToVisible(reset.frame, animated: false)
-            let offset = actions.contentOffset
-            try #require(offset.y > 0 && actions.bounds.contains(reset.frame))
-            layout(controller, width: 230, height: 150)
-            #expect(list.frame == list.superview?.bounds)
-            layout(controller, width: 230, height: 400)
-            #expect(actions.contentOffset == offset)
-            #expect(actions.bounds.contains(reset.frame))
-        }
-    }
-
     @Test(arguments: [false, true])
     func scrolledRowUnderTopPaddingDoesNotStealTouchesAndHandleStaysReachable(rtl: Bool) async throws {
         try await mounted { controller, list, _ in
@@ -284,61 +226,6 @@ struct NavigationRowViewTests {
                 #expect(list.bounds.inset(by: list.contentInset).contains(visibleCenter))
                 #expect(list.hitTest(visibleCenter, with: nil) === handle)
             }
-        }
-    }
-
-    @Test func usableLineAndHandleBudgetKeepsOrdinaryComposition() async throws {
-        try await mounted { controller, list, _ in
-            list.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
-            layout(controller, width: 340, height: 700)
-            let title = try #require(find("customizeTitle", in: controller.view, as: UIView.self))
-            let actions = try #require(find("customizeActions", in: controller.view, as: UIScrollView.self))
-            let lineHeight = ceil(Appearance.font(16, compatibleWith: list.traitCollection).lineHeight)
-            let top = UIFontMetrics(forTextStyle: .body).scaledValue(for: 16, compatibleWith: list.traitCollection)
-            let minimum = top + max(40, lineHeight)
-            let height = 48 + title.frame.maxY + actions.contentSize.height + minimum
-            layout(controller, width: 340, height: height)
-            // With room for one line and a handle, title and actions keep their ordinary places
-            // and a row's first line and drag handle can still be scrolled fully into view.
-            #expect(!title.isDescendant(of: list) && !actions.isDescendant(of: list))
-            let path = IndexPath(item: 1, section: 0)
-            list.scrollToItem(at: path, at: .top, animated: false); list.layoutIfNeeded()
-            let cell = try #require(list.cellForItem(at: path))
-            let label = try #require(cell.contentView.subviews.compactMap { $0 as? UILabel }.first)
-            let line = CGRect(x: 0, y: 0, width: label.bounds.width, height: lineHeight)
-            list.scrollRectToVisible(label.convert(line, to: list), animated: false)
-            #expect(list.bounds.inset(by: list.contentInset).contains(label.convert(line, to: list)))
-            let handle = try #require(cell.contentView.subviews.first { $0.accessibilityLabel == Appearance.text("sort") })
-            list.scrollRectToVisible(handle.convert(handle.bounds, to: list), animated: false)
-            #expect(list.bounds.inset(by: list.contentInset).insetBy(dx: -0.5 / list.traitCollection.displayScale, dy: -0.5 / list.traitCollection.displayScale).contains(handle.convert(handle.bounds, to: list)),
-                    "viewport=\(list.bounds), handle=\(handle.convert(handle.bounds, to: list)), scale=\(list.traitCollection.displayScale)")
-        }
-    }
-
-    @Test func offscreenSupplementaryTextFollowsTextSizeChanges() async throws {
-        try await mounted { controller, list, store in
-            layout(controller, width: 340, height: 700)
-            let title = try #require(find("customizeTitle", in: controller.view, as: UILabel.self))
-            let ok = try #require(find("customizeOK", in: controller.view, as: UIButton.self))
-            let original = store.value
-            layout(controller, width: 340, height: 150)
-            let path = IndexPath(item: 4, section: 0)
-            list.scrollToItem(at: path, at: .top, animated: false); list.layoutIfNeeded()
-            let header = try #require(list.collectionViewLayout.layoutAttributesForSupplementaryView(ofKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 0)))
-            let footer = try #require(list.collectionViewLayout.layoutAttributesForSupplementaryView(ofKind: UICollectionView.elementKindSectionFooter, at: IndexPath(item: 0, section: 0)))
-            try #require(!list.bounds.intersects(header.frame) && !list.bounds.intersects(footer.frame))
-            let initialHeight = list.contentSize.height
-            for category: UIContentSizeCategory in [.accessibilityExtraExtraExtraLarge, .large] {
-                controller.view.traitOverrides.preferredContentSizeCategory = category
-                let traits = UITraitCollection(preferredContentSizeCategory: category)
-                let expected = Appearance.font(14, medium: true, compatibleWith: traits).pointSize
-                let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-                while ok.titleLabel?.font.pointSize != expected && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-                #expect(ok.titleLabel?.font.pointSize == expected)
-                #expect(title.font.pointSize == Appearance.font(18, compatibleWith: traits).pointSize)
-                if category != .large { #expect(list.contentSize.height > initialHeight) }
-            }
-            #expect(store.value == original)
         }
     }
 

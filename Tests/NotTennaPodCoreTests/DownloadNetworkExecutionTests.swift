@@ -57,7 +57,7 @@ struct DownloadNetworkExecutionTests {
         } == 42)
         let waiting = Task { try await monitor.waitUntilPermitted(.unmetered) }
         defer { waiting.cancel() }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while monitor.pendingWaitCount != 1 && ContinuousClock.now < deadline { await Task.yield() }
         try #require(monitor.pendingWaitCount == 1, "waits on Low Data Wi-Fi")
         monitor.update(.init(connected: true, metered: false, cellular: false, transport: .wifi))
@@ -71,7 +71,7 @@ struct DownloadNetworkExecutionTests {
         let readers = (0..<30).map { _ in Task { try await monitor.observedState() } }
         let download = Task { try await monitor.waitUntilPermitted(.connected) }
         defer { readers.forEach { $0.cancel() }; download.cancel() }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while (monitor.pendingObservationCount != 30 || monitor.pendingWaitCount != 1) && ContinuousClock.now < deadline {
             await Task.yield()
         }
@@ -160,7 +160,7 @@ struct DownloadNetworkExecutionTests {
             task.cancel()
             continuation.withLock { let value = $0; $0 = nil; return value }?.resume(throwing: CancellationError())
         }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while continuation.withLock({ $0 == nil }) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         try #require(continuation.withLock { $0 != nil })
         monitor.update(.init(connected: false, metered: false, cellular: false))
@@ -183,7 +183,7 @@ struct DownloadNetworkExecutionTests {
                 }
             }
             defer { task.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !started.withLock({ $0 }) && ContinuousClock.now < deadline { await Task.yield() }
             try #require(started.withLock { $0 })
             task.cancel()

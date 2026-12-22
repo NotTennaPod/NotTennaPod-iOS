@@ -141,7 +141,7 @@ extension ServerSyncEngine {
             // next push carries half of this one, down to one operation, never the same request whole again. A server
             // that was busy at once was busy with something else: the size stays. Nothing more is pushed in this exchange,
             // and the pull goes on.
-            if error == .timedOut || started.duration(to: timer.now) >= Self.pushQuickAnswer {
+            if error == .timedOut || started.duration(to: timer.now) >= pushQuickAnswer {
                 pushCeiling = max(1, bytes / 2)
                 pushWindow = pushCeiling
                 if bytes > Self.pushProbeBytes { pushStall = min(pushStall ?? .max, bytes) }
@@ -163,7 +163,7 @@ extension ServerSyncEngine {
         // as much as a push that stalled.
         let filled = firstPushOfExchange && operations.count >= ServerProtocol2.smallRequestOperations
         firstPushOfExchange = false
-        if let current = pushWindow, bytes * 4 >= current * 3 || filled, started.duration(to: timer.now) < Self.pushQuickAnswer {
+        if let current = pushWindow, bytes * 4 >= current * 3 || filled, started.duration(to: timer.now) < pushQuickAnswer {
             var next = current * 2
             if let ceiling = pushCeiling { next = current >= ceiling ? current + max(4 << 10, current / 8) : min(next, ceiling) }
             if let stall = pushStall { next = max(current, min(next, stall - stall / 8)) }

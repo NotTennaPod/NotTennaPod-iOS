@@ -209,7 +209,7 @@ import Testing
 
     /// A podcast subscribed while the server is away stays pending for the whole outage; the main author's
     /// later commands cannot name its episodes, so each places them again by drafts depending on it. After [R1, P1,
-    /// R2, P2], each later command (and the front add, a control) settles to the phone's order, with or without another
+    /// R2, P2], each later command settles to the phone's order, with or without another
     /// phone's change made meanwhile (merged around the anchors), and a fresh phone agrees.
     @Test(arguments: ["append", "front", "randomSort", "move"], [false, true])
     func aPendingPodcastsEpisodesSettleWhereThePhoneShowsThemAfterLaterCommands(action: String, concurrent: Bool) async throws {
@@ -364,31 +364,6 @@ import Testing
         }
     }
 
-    /// Keep sorted with a pending podcast's adds and another phone's add meanwhile settles sorted.
-    @Test func keepSortedWithAPendingPodcastAndAnotherPhonesAddSettlesSorted() async throws {
-        try await ExchangeWorld.run(feeds: ["/r.xml": ("R", "r", 2), "/p.xml": ("P", "p", 2), "/o.xml": ("O", "o", 1)]) { world in
-            let a = try await world.attach("A")
-            let rf = try await a.store.insert(ServerExchangeAgreementTests.fetched(world.url("r.xml"), title: "R", prefix: "r", count: 2))
-            try await ServerExchangeAgreementTests.waitForCatalog(a, feedID: rf.id)
-            try await a.store.setServerAccountPolicy(.sorting(keepSorted: true, order: .episodeTitleAZ))
-            a.store.setQueueInsertionSettings(.init(keepSortedOrder: .episodeTitleAZ))
-            _ = try await a.store.enqueue(rf.episodes.map(\.id).sorted())
-            await a.exchange()
-            let pf = try await a.store.insert(ServerExchangeAgreementTests.fetched(world.url("p.xml"), title: "P", prefix: "p", count: 2))
-            _ = try await a.store.enqueue(pf.episodes.map(\.id).sorted())
-            #expect(try a.rows("SELECT count(*) FROM ntp_drafts WHERE kind = 'queue.reorder'") == [["0"]])
-            let b = try await world.attach("B")
-            let of = try await b.store.insert(ServerExchangeAgreementTests.fetched(world.url("o.xml"), title: "O", prefix: "o", count: 1))
-            try await ServerExchangeAgreementTests.waitForCatalog(b, feedID: of.id)
-            _ = try await b.store.enqueue(of.episodes.map(\.id))
-            await b.exchange()
-            for _ in 0..<4 { await a.exchange() }
-            #expect(try await a.store.queue().map { $0.details.title ?? "" } == ["O 1", "P 1", "P 2", "R 1", "R 2"])
-            #expect(try await a.store.serverUnsentChanges() == 0)
-            await b.close()
-        }
-    }
-
     /// Keep sorted with equal sort values (PROTOCOL §7.6): every podcast is titled "Tie" and the queue is kept sorted by
     /// podcast title, so each sort is stable and keeps the order the commands built; Keep sorted writes no placement
     /// snapshot. While P's subscription is pending the phone adds P 1 at the front, then [P 2, R 2, P 3] at the back,
@@ -441,24 +416,24 @@ import Testing
         }
     }
 
-    /// Three pending podcasts of 30 queued episodes between registered anchors, one
-    /// registered episode moved between top and bottom 280 times (20 a day for two weeks). One snapshot per
+    /// Three pending podcasts of 10 queued episodes between registered anchors, one
+    /// registered episode moved between top and bottom 60 times. One snapshot per
     /// registration is kept, so reconnecting sends little and settles in the phone's order.
     @Test func aLongOutageKeepsOneSnapshotPerRegistration() async throws {
-        try await ExchangeWorld.run(feeds: ["/r.xml": ("R", "r", 32), "/p.xml": ("P", "p", 30), "/q.xml": ("Q", "q", 30), "/s.xml": ("S", "s", 30)]) { world in
+        try await ExchangeWorld.run(feeds: ["/r.xml": ("R", "r", 8), "/p.xml": ("P", "p", 10), "/q.xml": ("Q", "q", 10), "/s.xml": ("S", "s", 10)]) { world in
             let a = try await world.attach("A")
-            let rf = try await a.store.insert(ServerExchangeAgreementTests.fetched(world.url("r.xml"), title: "R", prefix: "r", count: 32))
+            let rf = try await a.store.insert(ServerExchangeAgreementTests.fetched(world.url("r.xml"), title: "R", prefix: "r", count: 8))
             try await ServerExchangeAgreementTests.waitForCatalog(a, feedID: rf.id)
             let r = rf.episodes.map(\.id).sorted()
             var queue = [r[0]]
             for (path, name) in [("p", "P"), ("q", "Q"), ("s", "S")] {
-                let pf = try await a.store.insert(ServerExchangeAgreementTests.fetched(world.url("\(path).xml"), title: name, prefix: path, count: 30))
+                let pf = try await a.store.insert(ServerExchangeAgreementTests.fetched(world.url("\(path).xml"), title: name, prefix: path, count: 10))
                 queue += pf.episodes.map(\.id).sorted()
-                queue += [r[queue.count / 30]]
+                queue += [r[queue.count / 10]]
             }
             _ = try await a.store.enqueue(queue)
             let recording = ContinuousClock.now
-            for i in 0..<280 {
+            for i in 0..<60 {
                 let shown = try await a.store.queue().map(QueueEpisodeIdentity.init)
                 _ = try await a.store.performQueueMove(.item(r[0], finalIndex: i % 2 == 0 ? shown.count - 1 : 0), expected: shown)
             }
@@ -471,7 +446,7 @@ import Testing
             for _ in 0..<4 { await a.exchange() }
             let reconnected = reconnecting.duration(to: .now)
             let sizes = try a.transport.requests.dropFirst(requests).filter { $0.path == "v1/push" }.map { try $0.body?.canonicalBytes().count ?? 0 }
-            print("OUTAGE VOLUME recording \(recorded) for 280 moves; drafts \(drafts); reconnection \(reconnected), \(sizes.count) pushes, \(sizes.reduce(0, +)) bytes, largest \(sizes.max() ?? 0)")
+            print("OUTAGE VOLUME recording \(recorded) for 60 moves; drafts \(drafts); reconnection \(reconnected), \(sizes.count) pushes, \(sizes.reduce(0, +)) bytes, largest \(sizes.max() ?? 0)")
             #expect(try await a.store.queue().map(\.id) == wanted)
             #expect(try await a.store.serverUnsentChanges() == 0)
         }

@@ -184,7 +184,7 @@ import Testing
                 case "failed": throw HarnessError.server("the import failed: \(String(describing: state))")
                 default:
                     guard ContinuousClock.now < deadline else { throw HarnessError.server("the import is still \(String(describing: state))") }
-                    try await Task.sleep(for: .milliseconds(50))
+                    try await Task.sleep(for: .milliseconds(10))
                 }
             }
         }

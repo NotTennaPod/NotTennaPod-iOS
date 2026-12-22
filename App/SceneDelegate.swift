@@ -14,11 +14,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene,
               let app = UIApplication.shared.delegate as? AppDelegate else { return }
-#if DEBUG
-        let window = QueueGestureFixture.makeWindow(scene: scene)
-#else
         let window = UIWindow(windowScene: scene)
-#endif
         self.window = window
         // UIKit reconnects a session it reclaimed, or the app starts again after iOS ended it: the saved place opens
         // first, then any link, quick action or notification that came with the connection is applied over it.
@@ -44,12 +40,6 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                                                   category: response.notification.request.content.categoryIdentifier) {
             app.routeDownloadLog(in: window.rootViewController as? LibraryViewController)
         }
-#if DEBUG
-        // UI tests: a simulated tap on the recorded notification, delivered like a cold launch's response.
-        if NotificationRecorder.takeSimulatedTap(directory: app.libraryDirectory) == DownloadErrorDelivery.identifier {
-            app.routeDownloadLog(in: window.rootViewController as? LibraryViewController)
-        }
-#endif
         if let response = connectionOptions.notificationResponse,
            let destination = NativeEpisodeNotifications.destination(identifier: response.notification.request.identifier,
                 category: response.notification.request.content.categoryIdentifier,
@@ -74,23 +64,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let testArguments = ProcessInfo.processInfo.arguments
         if let id = testArguments.firstIndex(of: "-test-library-id"), id + 1 < testArguments.count,
            UUID(uuidString: testArguments[id + 1]) != nil {
-            let onlineSearch = testArguments.contains("-test-online-search"), discovery = testArguments.contains("-test-discovery")
             let live = podcastSearch
             podcastSearch = PodcastSearchClient(send: { request in
                 var components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
                 let path = components.percentEncodedPath
-                // UI tests never reach the live directories for the Add screen's top list; with
-                // -test-discovery every directory request goes to the discovery fixture (port 18820),
-                // under a path prefix per host. Only the destination changes; parsing stays real.
-                if discovery || path.contains("/rss/toppodcasts/") {
-                    let prefix = switch components.host { case "api.podcastindex.org": "/podcastindex"; case "api.fyyd.de": "/fyyd"; default: "/apple" }
-                    components.scheme = "http"; components.host = "127.0.0.1"; components.port = 18820
-                    components.percentEncodedPath = prefix + path
-                } else if onlineSearch {
-                    let provider = components.host == "itunes.apple.com" ? "apple" : "index"
-                    components.scheme = "http"; components.host = "127.0.0.1"; components.port = 18765
-                    components.path = request.url?.path == "/lookup" ? "/directory/lookup" : "/directory/" + provider
-                } else { return try await live.sendRequest(request) }
+                // UI tests never reach the live directory for the Add screen's top list: the discovery fixture answers.
+                guard path.contains("/rss/toppodcasts/") else { return try await live.sendRequest(request) }
+                components.scheme = "http"; components.host = "127.0.0.1"; components.port = 18820
+                components.percentEncodedPath = "/apple" + path
                 var local = URLRequest(url: components.url!, timeoutInterval: 10)
                 request.allHTTPHeaderFields?.forEach { local.setValue($0.value, forHTTPHeaderField: $0.key) }
                 let (data, response) = try await URLSession.shared.data(for: local)
@@ -103,34 +84,6 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             controller.showsFirstLaunchNotice = true
             controller.onFirstLaunchNoticeShown = { [weak app] in app?.recordFirstLaunchNoticeShown() }
         }
-#if DEBUG
-        let arguments = ProcessInfo.processInfo.arguments
-        if arguments.contains("-test-download-log-gestures"),
-           let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
-           UUID(uuidString: arguments[index + 1]) != nil, let library = app.library {
-            window.rootViewController = DownloadLogGestureFixture(library: library)
-        }
-        if arguments.contains("-test-notification-delivery"),
-           let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
-           UUID(uuidString: arguments[index + 1]) != nil {
-            window.rootViewController = NotificationDeliveryFixture(app: app)
-        }
-        if arguments.contains("-test-message-overflow"),
-           let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
-           UUID(uuidString: arguments[index + 1]) != nil {
-            window.rootViewController = MessageOverflowFixture()
-        }
-        if arguments.contains("-test-default-page-overflow"),
-           let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
-           UUID(uuidString: arguments[index + 1]) != nil, let preferences = app.navigationPreferences {
-            window.rootViewController = DefaultPageOverflowFixture(preferences: preferences)
-        }
-        if arguments.contains("-test-customization-overflow"),
-           let index = arguments.firstIndex(of: "-test-library-id"), index + 1 < arguments.count,
-           UUID(uuidString: arguments[index + 1]) != nil, let preferences = app.navigationPreferences {
-            window.rootViewController = CustomizationOverflowFixture(preferences: preferences)
-        }
-#endif
         (window.rootViewController as? LibraryViewController)?.nextcloudRestoration = NextcloudAuthenticationRestoration(
             sceneID: session.persistentIdentifier, namespace: app.nextcloudRestorationNamespace)
         // The saved theme is in place before the first screen is drawn.
@@ -252,12 +205,6 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         app.librarySwitch?.attemptSoon()
         // Routes and reports wait for a started library's screen, never the error screen of a failed start.
         guard app.libraryStartup.isStarted, let controller = window?.rootViewController as? LibraryViewController else { return }
-#if DEBUG
-        // UI tests: a simulated tap on the recorded notification while the app was in the background.
-        if NotificationRecorder.takeSimulatedTap(directory: app.libraryDirectory) == DownloadErrorDelivery.identifier {
-            app.pendingDownloadLog = true
-        }
-#endif
         controller.showMissingLibraryNoticeIfDue()
         app.automaticBackupBecameActive(in: controller)
         app.consumeNotification(in: controller)

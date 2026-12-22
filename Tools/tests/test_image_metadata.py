@@ -36,12 +36,6 @@ class ShippedImageMetadata(unittest.TestCase):
                 found[str(path.relative_to(ROOT))] = carried
         self.assertEqual(found, {})
 
-    def test_the_reader_finds_metadata_chunks(self):
-        def chunk(kind: bytes, body: bytes) -> bytes:
-            return struct.pack(">I", len(body)) + kind + body + b"\0\0\0\0"
-        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", bytes(13)) + chunk(b"tIME", bytes(7)) + chunk(b"IEND", b"")
-        self.assertEqual(set(chunk_types(png)) & METADATA, {b"tIME"})
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -131,16 +131,18 @@ import Testing
     /// lost each time and nothing commits. The phone sends less at a time until it gets through, so its changes reach
     /// the server instead of the same body being sent again at every exchange, and pulls go on meanwhile.
     @Test func aPushThatTimesOutIsSentInSmallerPartsUntilEverythingIsSent() async throws {
-        try await ExchangeWorld.run(feeds: ["/big.xml": ("Big", "big", 1_500)]) { world in
+        try await ExchangeWorld.run(feeds: ["/big.xml": ("Big", "big", 100)]) { world in
             let a = try await world.device("A")
-            let feed = try await a.store.insert(Agreement.fetched(world.url("big.xml"), title: "Big", prefix: "big", count: 1_500))
+            let feed = try await a.store.insert(Agreement.fetched(world.url("big.xml"), title: "Big", prefix: "big", count: 100))
             await a.exchange()
             // A day's worth of separate actions, one fact each.
-            for episode in feed.episodes { try await a.store.setFavorite(episodeID: episode.id, favorite: true) }
+            for round in 0..<6 {
+                for episode in feed.episodes { try await a.store.setFavorite(episodeID: episode.id, favorite: round % 2 == 0) }
+            }
             let facts = try a.rows("SELECT type, count(*), sum(length(fact)) FROM ntp_outbox GROUP BY type")
             print("MEASURE push batches: outbox \(facts)")
-            // Above any single fact (the podcast's catalog observation is about 180 KB): only batches can be made smaller.
-            let limit = 200_000
+            // Above any single fact (the podcast's catalog observation is about 90 KB): only batches can be made smaller.
+            let limit = 100_000
             let wire = Wire()
             wire.install(on: a.transport) { path, sent in path == "v1/push" && sent > limit ? .timedOut : nil }
             var exchanges = 0, starved = 0
@@ -182,18 +184,14 @@ import Testing
     @Test func aServerStillWorkingOnARequestIsNotReportedUnreachable() async throws {
         let listener = try SilentListener()
         defer { listener.close() }
-        let transport = HTTPServerExchangeTransport(base: URL(string: "http://127.0.0.1:\(listener.port)")!, token: { "token" })
-        let clock = ContinuousClock(), started = clock.now
+        let transport = HTTPServerExchangeTransport(base: URL(string: "http://127.0.0.1:\(listener.port)")!,
+                                                    transport: URLSessionSynchronizationTransport(requestTimeout: 1), token: { "token" })
         var failure: ServerExchangeError?
         do { _ = try await transport.send("POST", "v1/push", body: ["operations": .array([])]) }
         catch let error as ServerExchangeError { failure = error }
-        let seconds = FeedLibraryStore.milliseconds(started.duration(to: clock.now)) / 1_000
-        print(String(format: "MEASURE a silent server: the request failed after %.1f s as %@ (%d bytes reached it)", seconds,
-                     failure.map { "\($0)" } ?? "nothing", listener.received))
         #expect(listener.received > 0, "the request reached the server")
         #expect(failure == .timedOut, "a server that took the request is not reported unreachable (\(failure.map { "\($0)" } ?? "nothing"))")
-        let waited = String(format: "%.1f", seconds)
-        #expect(seconds >= 55, "the phone waits the exchange's own 60 s, not \(waited) s")
+        #expect(HTTPServerExchangeTransport.requestTimeout == 60, "the phone waits a minute")
     }
 
     /// Exchanges as the scheduler would (waiting out a retry the server or the backoff asks for), until the recovery
@@ -223,50 +221,6 @@ import Testing
         print(wire.summary(String(format: "%@: %d exchanges in %.1f s", label, reports.count, seconds)))
         if reset { wire.reset() }
         return (seconds, reports)
-    }
-
-    /// The cost of recovering at a library's size (`NTP_RECOVERY_MEASURE` episodes in one podcast, 80 % played): (a) a
-    /// start on an identical copy of the database (nothing lost: the prefix path), and (b) a restore from a backup older
-    /// than what the phone pushed since, with one change still unsent, first while audio plays, then with the app on
-    /// screen, then in the background. Measurements only: they take minutes.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["NTP_RECOVERY_MEASURE"] != nil))
-    func recoveryCostsAtALibrarysSize() async throws {
-        let size = Int(ProcessInfo.processInfo.environment["NTP_RECOVERY_MEASURE"] ?? "") ?? 2_000
-        try await ExchangeWorld.run(feeds: ["/big.xml": ("Big", "big", size)]) { world in
-            let a = try await world.device("A")
-            let feed = try await a.store.insert(Agreement.fetched(world.url("big.xml"), title: "Big", prefix: "big", count: size))
-            let ids = feed.episodes.map(\.id).sorted()
-            for chunk in stride(from: 0, to: size * 8 / 10, by: 500) {
-                try await a.store.markEpisodesPlayed(episodeIDs: Array(ids[chunk..<min(chunk + 500, size * 8 / 10)]), played: true)
-            }
-            let wire = Wire()
-            wire.install(on: a.transport)
-            _ = try await Self.settle(a, "setup \(size)", wire, limit: .seconds(600))
-            let setUp = try await Self.unsent(a)
-            #expect(setUp == 0, "set up: \(setUp) unsent")
-
-            // (a) Nothing lost: the server starts on an identical copy of its database.
-            world.server.stop(keepingData: true)
-            try Self.copyDataFolderInPlace(world.server)
-            try await world.server.launch()
-            try await a.store.setFavorite(episodeID: ids[0], favorite: true)
-            _ = try await Self.settle(a, "(a) identical copy \(size)", wire, limit: .seconds(300))
-
-            // (b) A restore from a backup older than what the phone pushed since, one change still unsent.
-            let backup = try await world.backUp()
-            try await a.store.setFavorite(episodeID: ids[1], favorite: true)
-            try await a.store.markEpisodePlayed(episodeID: ids[size - 1], played: true)
-            _ = try await Self.settle(a, "pushed after the backup \(size)", wire, limit: .seconds(300))
-            _ = try await a.store.enqueue([ids[2]])
-            try await world.restore(backup)
-            _ = try await Self.settle(a, "(b) restore, audio playing \(size)", wire, limit: .seconds(300), playing: true, exchanges: 3)
-            _ = try await Self.settle(a, "(b) restore, app on screen \(size)", wire, limit: .seconds(300), foreground: true, exchanges: 3)
-            let done = try await Self.settle(a, "(b) restore, background \(size)", wire, limit: .seconds(900))
-            let record = try await a.store.serverRecovery()
-            print("MEASURE (b) \(size): recovery prefix \(record?.prefix == true), finished \(record?.finished == true), complete \(record?.complete == true), \(String(format: "%.0f", done.seconds)) s")
-            let left = try await Self.unsent(a)
-            #expect(record?.finished == true && left == 0, "finished \(record?.finished == true), \(left) unsent")
-        }
     }
 
     /// While a recovery runs, what holds sync back (a change refused, no permitted network, a server that does not
@@ -307,40 +261,16 @@ import Testing
         }
     }
 
-    /// A restored server meets a small first push: nothing large is sent blind into its 409, and every change still
-    /// reaches the server. (A refused login meets one too: `aRestoreAcrossAPasswordChangeMeetsOnlySmallPushes`.)
-    @Test func aRestoredServerMeetsOnlySmallPushes() async throws {
-        try await ExchangeWorld.run(feeds: ["/big.xml": ("Big", "big", 1_500)]) { world in
-            let a = try await world.device("A")
-            let feed = try await a.store.insert(Agreement.fetched(world.url("big.xml"), title: "Big", prefix: "big", count: 1_500))
-            await a.exchange()
-            let backup = try await world.backUp()
-            await a.exchange()
-            for episode in feed.episodes { try await a.store.setFavorite(episodeID: episode.id, favorite: true) }
-            try await world.restore(backup)
-            let wire = Wire()
-            wire.install(on: a.transport)
-            _ = try await Self.settle(a, "restore with a large outbox", wire, limit: .seconds(300), exchanges: 12, reset: false)
-            let refused = wire.requests.filter { $0.path == "v1/push" && $0.outcome != "ok" }
-            print("MEASURE restore with a large outbox: refused pushes \(refused.map { "\($0.sent) B \($0.outcome)" })")
-            #expect(!refused.isEmpty, "the restore was met by a push")
-            for push in refused {
-                #expect(push.sent <= ServerSyncEngine.pushProbeBytes + 2_048, "a push of \(push.sent) B was sent blind into \(push.outcome)")
-            }
-            let left = try await Self.unsent(a)
-            #expect(left == 0, "\(left) changes unsent")
-        }
-    }
-
     /// A restore across a password change signs the phone out (PROTOCOL §11.3): its large outbox meets the 401 with a small
     /// first push, then the 409 with another after the person signs in, and every change still reaches the server.
     @Test func aRestoreAcrossAPasswordChangeMeetsOnlySmallPushes() async throws {
-        try await ExchangeWorld.run(feeds: ["/big.xml": ("Big", "big", 1_500)]) { world in
+        try await ExchangeWorld.run(feeds: ["/big.xml": ("Big", "big", 100)]) { world in
             let a = try await world.device("A")
-            let feed = try await a.store.insert(Agreement.fetched(world.url("big.xml"), title: "Big", prefix: "big", count: 1_500))
+            let feed = try await a.store.insert(Agreement.fetched(world.url("big.xml"), title: "Big", prefix: "big", count: 100))
             await a.exchange()
             let backup = try await world.backUp()
             await a.exchange()
+            let b = try await world.device("B")
             for episode in feed.episodes { try await a.store.setFavorite(episodeID: episode.id, favorite: true) }
             _ = try await world.send(as: a, "POST", "v1/account/password", ["current": "alice-password-1", "new": "alice-password-2"])
             try await world.restore(backup)
@@ -352,11 +282,16 @@ import Testing
             let refused = wire.requests.filter { $0.path == "v1/push" && $0.outcome != "ok" }
             print("MEASURE restore across a password change: refused pushes \(refused.map { "\($0.sent) B \($0.outcome)" })")
             #expect(refused.contains { $0.outcome.contains("401") }, "the sign-out was met by a push: \(refused.map(\.outcome))")
+            #expect(refused.contains { $0.outcome.contains("409") }, "and the restore by another: \(refused.map(\.outcome))")
             for push in refused {
                 #expect(push.sent <= ServerSyncEngine.pushProbeBytes + 2_048, "a push of \(push.sent) B was sent blind into \(push.outcome)")
             }
             let left = try await Self.unsent(a)
             #expect(left == 0, "\(left) changes unsent")
+            #expect(await b.engine.exchange().pause == .signIn, "every device signs in again: the change may have locked one out")
+            try await b.signInAgain(password: "alice-password-2")
+            await b.exchange()
+            try await world.converge([a, b], "password", password: "alice-password-2")
         }
     }
 

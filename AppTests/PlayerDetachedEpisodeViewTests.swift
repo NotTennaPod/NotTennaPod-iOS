@@ -19,7 +19,7 @@ struct PlayerDetachedEpisodeViewTests {
         return view.subviews.lazy.compactMap { find(id, in: $0) }.first
     }
     private func wait(_ details: @autoclosure () -> String = "", _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition(), "\(details())")
     }

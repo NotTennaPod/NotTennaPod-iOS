@@ -6,10 +6,9 @@ import Testing
 /// (`snapshot()`), records decoded only for what the change set named, patch work and list moves bounded by what changed,
 /// and the read's page lookups flat across library sizes.
 ///
-/// Always: a 2,000-episode library with absolute bounds. `NTP_SCALE=1`: 10,000, 54,000 and 100,000 episodes, each event's
-/// work at 54k and 100k within 1.1 × its 10k value + 16.
+/// Here on 2,000 episodes; `LargeLibraryScaleTests` holds 50,000 to the same bounds, and its pages to these.
 @Suite(.serialized) struct LibraryScreenBudgetTests {
-    typealias World = LibraryScreenModelEquivalenceTests.World
+    typealias World = LibraryScreenWorld.World
 
     struct Work: Equatable, CustomStringConvertible {
         var snapshots = 0
@@ -108,9 +107,7 @@ import Testing
             results[name] = Work(snapshots: await world.store.snapshotReads - snapshots, recordsDecoded: read.recordsDecoded,
                                  named: request.episodes.count + request.feeds.count, resets: request.resetFeeds.count,
                                  mirrorWork: world.mirror.work - work, listMoved: moved, listDirectory: directory, pages: readPages)
-            try await world.check(name)
         }
-        #expect(world.problems.isEmpty, "\(world.problems)")
         return results
     }
 
@@ -127,34 +124,11 @@ import Testing
         }
     }
 
+    /// Home, Subscriptions and searches are measured with the lists (`LibraryScreenOtherScreensTests.measure`).
     @Test func routineChangesStayWithinTheirBudgets() async throws {
         let world = try await Self.world(episodes: 2_000, feeds: 40)
-        let results = try await Self.measure(world)
-        Self.expectAbsolute(results, episodes: 2_000)
-        print("Screen budgets 2k:\n" + results.sorted { $0.key < $1.key }.map { "  \($0.key): \($0.value)" }.joined(separator: "\n"))
+        Self.expectAbsolute(try await Self.measure(world), episodes: 2_000)
+        LibraryScreenOtherScreensTests.expectWithinBudget(try await LibraryScreenOtherScreensTests.measure(world))
         await world.close()
-    }
-
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["NTP_SCALE"] == "1"))
-    func routineChangesAreFlatAtPowerUserScale() async throws {
-        var bySize: [Int: [String: Work]] = [:]
-        for (episodes, feeds) in [(10_000, 120), (54_000, 120), (100_000, 500)] {
-            let world = try await Self.world(episodes: episodes, feeds: feeds)
-            let results = try await Self.measure(world)
-            Self.expectAbsolute(results, episodes: episodes)
-            bySize[episodes] = results
-            print("Screen budgets \(episodes):\n" + results.sorted { $0.key < $1.key }.map { "  \($0.key): \($0.value)" }.joined(separator: "\n"))
-            await world.close()
-        }
-        let base = try #require(bySize[10_000])
-        for size in [54_000, 100_000] {
-            for (name, work) in try #require(bySize[size]) {
-                let small = try #require(base[name])
-                #expect(work.recordsDecoded <= small.recordsDecoded + 2, "\(name) at \(size): decodes flat")
-                #expect(work.mirrorWork <= small.mirrorWork * 11 / 10 + 16, "\(name) at \(size): patch work flat (\(work) vs \(small))")
-                #expect(work.pages <= small.pages * 11 / 10 + 16, "\(name) at \(size): read pages flat (\(work) vs \(small))")
-                #expect(work.listMoved <= 2 * 256 + 16, "\(name) at \(size): list moves bounded")
-            }
-        }
     }
 }

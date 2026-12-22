@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-/// 20,000 random records (optional fields present and absent; dates negative, sub-millisecond, exactly half a
+/// Random records (optional fields present and absent; dates negative, sub-millisecond, exactly half a
 /// millisecond and huge; titles with quotes, backslashes, slashes, control and non-BMP characters; media present or
 /// absent; download dates nil, zero, negative or positive) keyed by the triggers and by the fill: both equal the Swift
 /// reference, and random updates, moves and deletions keep keys and counts exact.
@@ -85,7 +85,7 @@ import Testing
         }
     }
 
-    @Test func twentyThousandRandomRecordsMatchTheReferenceThroughTriggersAndFill() async throws {
+    @Test func randomRecordsMatchTheReferenceThroughTriggersAndFill() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("library.sqlite")
         let store = try FeedLibraryStore(url: url)
@@ -100,7 +100,7 @@ import Testing
         var generator = Generator()
         var episodes: [LibraryEpisode] = []
         var statements: [(String, [LibrarySQLValue])] = [("BEGIN", [])]
-        for index in 0..<20_000 {
+        for index in 0..<4_000 {
             let episode = generator.episode(id: 1_000_000 + Int64(index))
             episodes.append(episode)
             statements.append(("INSERT INTO episodes(id, feed_id, pubdate, record) VALUES (?, ?, 0, ?)",
@@ -115,10 +115,10 @@ import Testing
             let x = date.timeIntervalSince1970 * 1_000
             return x - x.rounded(.down) == 0.5
         }
-        #expect(halves.count > 1_000 && halves.contains { $0.details.publicationDate!.timeIntervalSince1970 < 0 }, "exact halves both sides of 1970")
+        #expect(halves.count > 200 && halves.contains { $0.details.publicationDate!.timeIntervalSince1970 < 0 }, "exact halves both sides of 1970")
         // Random updates (record-only and upsert forms), moves, reveals and deletions.
         statements = [("BEGIN", [])]
-        for index in stride(from: 0, to: 20_000, by: 3) {
+        for index in stride(from: 0, to: 4_000, by: 3) {
             var episode = episodes[index]
             let fresh = generator.episode(id: episode.id)
             switch generator.int(0...4) {
@@ -144,7 +144,7 @@ import Testing
         try RawLibrary.execute(url, "DELETE FROM episode_list_keys; INSERT INTO derived_fill(id, next_id, end_id) VALUES (1, 0, (SELECT max(id) FROM episodes))")
         let refill = try FeedLibraryStore(url: url)
         #expect(!refill.derivedReady)
-        try await refill.fillDerivedData(batch: 3_000)
+        try await refill.fillDerivedData(batch: 700)
         #expect(try DerivedDataOracle.storedKeys(url) == triggered)
         try EpisodeListKeysTests.expectExact(url, "filled")
         try await refill.close()

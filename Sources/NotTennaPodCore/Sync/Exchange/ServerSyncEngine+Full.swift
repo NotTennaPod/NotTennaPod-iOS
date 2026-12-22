@@ -372,7 +372,7 @@ extension ServerSyncEngine {
             }
             let busy = await isPlaying() ? true : await isForeground()
             do {
-                let result = try await store.publishFullReprojection(build, head: kept.head, now: kept.now, crash: stepCrashPoint, ticket: ticket,
+                let result = try await store.publishFullReprojection(build, head: kept.head, now: kept.now, crash: crashPoint, ticket: ticket,
                                                                      workLimit: ticket == nil && busy ? publishWorkLimit : nil, history: history,
                                                                      resolutions: kept.resolutions, state: kept.state, budget: disk.budget(at: staging))
                 try await dropKeptFull()
@@ -508,7 +508,7 @@ extension ServerSyncEngine {
             return code == "view_expired" || (resumed && code == "invalid_request")
         })
         spool.clock = clock
-        let hook = stepCrashPoint
+        let hook = self.crashPoint
         spool.beforeRequest = { [self] in
             try hook?(crashPoint)
             if let wait = try await snapshotWait(in: folder, identity: identity, activation) { throw wait }

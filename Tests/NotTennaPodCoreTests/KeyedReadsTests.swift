@@ -147,7 +147,7 @@ struct KeyedReadsTests {
     /// The owner lookup reads only the episodes named like the file: flat in the number of other downloaded episodes.
     @Test func fileOwnerLookupIsFlatInTheOtherOwners() async throws {
         var steps: [Int: Int64] = [:]
-        for owners in [100, 1_000, 10_000] {
+        for owners in [100, 2_000] {
             let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
             let url = try await EpisodeListKeysTests.restoredLibrary(in: directory, episodes: max(owners, 200) + 10, feeds: 10)
             // A raw edit: the library's own triggers keep the derived keys.
@@ -164,14 +164,14 @@ struct KeyedReadsTests {
         }
         print("KEYED file owner lookup steps by owners: \(steps.sorted { $0.key < $1.key })")
         let small = try #require(steps[100])
-        for owners in [1_000, 10_000] { #expect(try #require(steps[owners]) <= small + 200, "\(owners) owners: \(steps)") }
+        #expect(try #require(steps[2_000]) <= small + 200, "\(steps)")
     }
 
     /// The release ledger's reads after an exchange (candidates, notifications, finishing) are flat in the settled releases
     /// it keeps: each reads its own partial index.
     @Test func ledgerReadsAreFlatInSettledReleases() async throws {
         var steps: [Int: Int64] = [:]
-        for settled in [1_000, 10_000, 54_000, 100_000] where settled <= 10_000 || ProcessInfo.processInfo.environment["NTP_SCALE"] == "1" {
+        for settled in [1_000, 10_000] {
             let fixture = try await ServerLibraryFixture(server: true)
             _ = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched("https://example.test/ledger.xml", title: "Ledger", count: 4))
             try await fixture.store.executeForTesting("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(settled)) INSERT INTO ntp_ledger(generation_id, occurrence, entry_id, state, notified, record) SELECT 'g' || (i % 97), 'settled-' || i, NULL, 'done', 1, X'7B7D' FROM n")

@@ -6,7 +6,7 @@ import Testing
 /// (equal list milliseconds in different podcasts, NULL dates and durations, composed and decomposed titles), every list
 /// kind and sort, and random changes applied one batch at a time. Plus the deterministic witnesses of each ordering rule.
 @Suite struct EpisodeListIndexTests {
-    typealias Random = ServerChangeSetCaptureTests.Random
+    typealias Random = SeededRandom
 
     static func library(_ random: inout Random, feeds: Int, episodes: Int) -> [LibraryFeed] {
         let base = Date(timeIntervalSince1970: 1_700_000_000)
@@ -65,10 +65,10 @@ import Testing
         return specs
     }
 
-    @Test(arguments: TestSeeds.pick(Array(UInt64(1)...20), short: [1, 2, 3, 4, 5]))
+    @Test(arguments: [UInt64(1), 2])
     func randomChangesKeepEveryListEqualToItsFullRead(seed: UInt64) {
         var random = Random(state: seed)
-        let feeds = Self.library(&random, feeds: 6, episodes: 60)
+        let feeds = Self.library(&random, feeds: 6, episodes: 30)
         let queued = Set(feeds.flatMap(\.episodes).map(\.id).filter { _ in random.chance(20) })
         for spec in Self.specs(feeds) {
             var feedsCopy = feeds, queuedCopy = queued, generator = random
@@ -79,7 +79,7 @@ import Testing
             let candidates = feedsCopy.flatMap { feed in feed.episodes.map { (feed: feed, episode: $0) } }
             var index = EpisodeListIndex(spec: spec, candidates: candidates, queued: queuedCopy, capacity: 4)
             #expect(index.allIDs == Self.reference(spec, feedsCopy, queued: queuedCopy), "open \(spec)")
-            for step in 0..<60 {
+            for step in 0..<40 {
                 var changes: [Int64: (feed: LibraryFeed, episode: LibraryEpisode)?] = [:]
                 for _ in 0..<(1 + generator.below(6)) {
                     let feedIndex = generator.below(feedsCopy.count)

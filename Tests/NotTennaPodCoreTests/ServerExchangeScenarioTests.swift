@@ -2,10 +2,8 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-/// PROTOCOL §16 scenarios 1–4 and 20–23, as far as the exchange's parts reach. Recovery after a restore,
-/// copy detection and a new lineage's first attachment are tested elsewhere (`ServerRecoveryTests`,
-/// `ServerCopiesTests`, `ServerStartOverTests`); these phones' engines have no Keychain items for installation
-/// transitions, so they stop at the pause or conflict that hands over to them, with nothing lost.
+/// PROTOCOL §16 scenarios 1–4, 21 and 23. Recovery after a restore, copies and a new lineage's first attachment are tested
+/// elsewhere (`ServerRecoveryTests`, `ServerCopiesTests`, `ServerStartOverTests`).
 @Suite(.serialized) struct ServerExchangeScenarioTests {
     typealias Agreement = ServerExchangeAgreementTests
     typealias Concurrency = ServerExchangeConcurrencyTests
@@ -138,33 +136,6 @@ import Testing
         }
     }
 
-    /// 20. The server is restored from an older backup: sync signs in again, finds the lineage changed and pauses for
-    /// recovery; the library, its rows and its acknowledged facts are kept.
-    @Test func scenario20ARestoredServerPausesForRecoveryKeepingEverything() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, _, _, ids, _) = try await Concurrency.twoPhones(world)
-            let keys = world.root.appendingPathComponent("keys.bundle"), backups = world.root.appendingPathComponent("backups")
-            let passphrase = world.root.appendingPathComponent("passphrase")
-            try Data("a test passphrase\n".utf8).write(to: passphrase)
-            world.server.stop(keepingData: true)
-            _ = try world.server.command(["keys", "export", "--data-dir", world.server.data.path, "--out", keys.path, "--passphrase-file", passphrase.path])
-            _ = try world.server.command(["backup", "--data-dir", world.server.data.path, "--out", backups.path])
-            try await world.server.launch()
-            try await a.store.setFavorite(episodeID: ids[0], favorite: true)
-            await a.exchange()
-            let before = try await a.view()
-            world.server.stop(keepingData: true)
-            let backup = try #require(try FileManager.default.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil).first)
-            _ = try world.server.command(["restore", "--data-dir", world.server.data.path, "--from", backup.path, "--keys", keys.path,
-                                          "--passphrase-file", passphrase.path])
-            try await world.server.launch()
-            // Nothing was signed out since the backup: the phone keeps its token (PROTOCOL §11.3).
-            #expect(await a.engine.exchange().pause == .lineageMismatch, "the history differs: recovery handles it")
-            #expect(try await a.view() == before, "nothing local changed")
-            #expect(try a.rows("SELECT pause_reason FROM ntp_library") == [["lineage_mismatch"]])
-        }
-    }
-
     /// 21. The server is replaced by an empty one without a backup: no phone is emptied and sync pauses with an
     /// explanation (`lineage_unknown`).
     @Test func scenario21AnEmptyServerPausesWithoutEmptyingThePhone() async throws {
@@ -182,34 +153,6 @@ import Testing
             #expect(await a.engine.exchange().pause == .lineageUnknown)
             #expect(try await a.view() == before, "the phone keeps its library")
             #expect(try await a.store.serverUnsentChanges() == 1, "and its unsent change")
-        }
-    }
-
-    /// 22. A copy of a library (a phone backup restored onto a new phone) runs beside the original: when both write the
-    /// same transport slots, the second is refused as a transport conflict and keeps its changes.
-    @Test func scenario22ACopyMeetsATransportConflictAndKeepsItsChanges() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, _, _, ids, _) = try await Concurrency.twoPhones(world)
-            await a.exchange()
-            await a.engine.close()
-            try await a.store.close()
-            let copy = LibraryLocation(root: world.root, reference: .server(ContractIdentity.randomUUID()))
-            try FileManager.default.copyItem(at: a.location.folder, to: copy.folder)
-            try await a.relaunch()
-            let copyStore = try FeedLibraryStore(url: copy.database)
-            let vault = MemoryCredentialVault()
-            let copyEngine = try ServerSyncEngine(store: copyStore, location: copy, transport: a.transport, vault: vault)
-            try await a.store.setFavorite(episodeID: ids[0], favorite: true)
-            try await copyStore.markEpisodePlayed(episodeID: ids[1], played: true)
-            await a.exchange()
-            let report = await copyEngine.exchange()
-            #expect(report.pause == .transportConflict)
-            #expect(try await copyEngine.logEntries().contains { $0.kind == "paused" && $0.detail.hasPrefix("transport_conflict") },
-                    "the cause is in the synchronization log")
-            #expect(try await copyStore.serverUnsentChanges() == 1, "the copy keeps its change")
-            #expect(try await copyStore.episode(id: ids[1])?.userState.playState == .played)
-            await copyEngine.close()
-            try await copyStore.close()
         }
     }
 

@@ -94,14 +94,14 @@ extension LibraryViewController {
         // Welcome and sections swap only as a whole screen.
         if HomeScreenModel.showsWelcome(mirror) != homeShowsWelcome { render(); return }
         guard !homeShowsWelcome else { return }
-        homeModel?.apply(delta, mirror: mirror, now: Self.homeNow())
+        homeModel?.apply(delta, mirror: mirror, now: Date())
         redrawChangedHomeSections(delta)
     }
 
     /// The shuffle button: new picks at the current time, and Get surprised drawn again.
     func reseedHome(_ seed: Int32) {
         guard homeModel != nil else { render(); return }
-        homeModel?.reseed(seed, mirror: mirror, now: Self.homeNow())
+        homeModel?.reseed(seed, mirror: mirror, now: Date())
         redrawChangedHomeSections()
     }
 
@@ -109,7 +109,7 @@ extension LibraryViewController {
     /// moves on and the picks are checked against it, and Classics loads, as Android's sections load on start.
     func homeAppearsAgain() {
         guard homeModel != nil, !homeShowsWelcome else { return }
-        homeModel?.appear(mirror: mirror, now: Self.homeNow())
+        homeModel?.appear(mirror: mirror, now: Date())
         redrawChangedHomeSections()
     }
 

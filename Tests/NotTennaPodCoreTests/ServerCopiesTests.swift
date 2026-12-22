@@ -23,7 +23,7 @@ import Testing
                 }
                 if !requested { _ = try? await phone.transport.server.send("POST", "v1/refresh", body: ["podcast_id": .string(podcast)]); requested = true }
             }
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(10))
         }
         Issue.record("\(phone.name): the catalog never arrived")
     }
@@ -214,26 +214,22 @@ import Testing
         }
     }
 
-    /// A crash (a failure after a commit, before the next step) at every handoff step of a copy's detection and its
+    /// A crash (a failure after a commit, before the next step) one after another, at every handoff step of a copy's detection and its
     /// installation transition, issued with a working token (PROTOCOL §6.10–3): after a relaunch the transition
     /// finishes once, the original keeps working, and nothing is lost or applied twice.
-    @Test(arguments: ["copy.detected", "transition.token", "transition.issued", "transition.committed"])
-    func aCrashAtEveryHandoffStepOfACopyResumes(point: String) async throws {
+    @Test func aCrashAtEveryHandoffStepOfACopyResumes() async throws {
         try await ExchangeWorld.run { world in
             let (a, ids) = try await Self.subscribed(world)
             try await a.store.setFavorite(episodeID: ids[0], favorite: true)
             let copy = try await a.copy("A-copy", root: world.root, keychain: .tokens)
             try await copy.store.markEpisodePlayed(episodeID: ids[1], played: true)
-            await copy.engine.setCrashPoint(PushPull.crashOnce(at: point))
-            let crashed = await copy.engine.exchange()
-            #expect(crashed.error == "InjectedCrash()", "\(point): \(crashed.error ?? "no crash")")
-            try await copy.relaunch()
+            try await copy.exchange(dyingAt: ["copy.detected", "transition.issued", "transition.committed"])
             await copy.exchange()
-            #expect(try await copy.installID() != (try await a.installID()), "\(point): a new installation")
-            #expect(try copy.rows("SELECT transition FROM ntp_library") == [[nil]], "\(point): the transition committed")
+            #expect(try await copy.installID() != (try await a.installID()), "a new installation")
+            #expect(try copy.rows("SELECT transition FROM ntp_library") == [[nil]], "the transition committed")
             #expect(try Self.facts(copy, type: "installation.fork") <= 1)
             try await a.store.setFavorite(episodeID: ids[2], favorite: true)
-            try await world.converge([a, copy], point)
+            try await world.converge([a, copy], "every step")
             await copy.close(); await a.close()
         }
     }

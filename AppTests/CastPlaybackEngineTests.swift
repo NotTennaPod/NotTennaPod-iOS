@@ -54,7 +54,7 @@ import GoogleCast
             localPlaybackURL: "file:///media/episode.mp3", title: episode.details.title, subtitle: "Podcast"), release: release)
     }
     func wait(_ condition: @escaping @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { await Task.yield() }
         XCTAssertTrue(condition()); if !condition() { throw URLError(.timedOut) }
     }

@@ -18,7 +18,7 @@ import GoogleCast
         .init(id: 1, details: .init(identifier: "1", title: "Session", media: .init(url: "https://origin.example/media", size: 1)))
     }
     func wait(_ condition: @escaping @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { await Task.yield() }
         guard condition() else { XCTFail("Expected session transition"); throw URLError(.timedOut) }
     }

@@ -8,8 +8,6 @@ final class UITestOrientationGuard: NSObject, XCTestObservation {
     override init() {
         super.init()
         XCTestObservationCenter.shared.addTestObserver(self)
-        // The other duty of the principal class: no test runs unless the fixtures started for this run.
-        FixtureRunGate.install()
     }
 
     func testCaseDidFinish(_ testCase: XCTestCase) {

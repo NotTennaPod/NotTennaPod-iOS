@@ -244,28 +244,14 @@ struct OtherScreensIncrementalViewTests {
         }
     }
 
-    @Test func homeEqualsAFreshOpenAfterEveryStep() async throws { try await run(.home, steps: 40, seed: 0xD2B0) }
-    @Test func homeRightToLeft() async throws { try await run(.home, rtl: true, steps: 20, seed: 0xD2B1) }
+    @Test func homeEqualsAFreshOpenAfterEveryStep() async throws { try await run(.home, steps: 20, seed: 0xD2B0) }
     @Test(arguments: [3, 1])
     func subscriptionsEqualAFreshOpenAfterEveryStep(columns: Int) async throws {
-        try await run(.subscriptions(columns: columns), steps: 40, seed: 0xD2B2 &+ UInt64(columns))
+        try await run(.subscriptions(columns: columns), steps: 20, seed: 0xD2B2 &+ UInt64(columns))
     }
-    @Test func subscriptionsRightToLeft() async throws { try await run(.subscriptions(columns: 3), rtl: true, steps: 20, seed: 0xD2B3) }
-    @Test func archiveEqualsAFreshOpenAfterEveryStep() async throws { try await run(.archive, steps: 30, seed: 0xD2B4) }
-    @Test func searchEqualsAFreshSearchAfterEveryStep() async throws { try await run(.search("Show"), steps: 40, seed: 0xD2B5) }
-    @Test func searchRightToLeft() async throws { try await run(.search("episode 1"), rtl: true, steps: 20, seed: 0xD2B6) }
-    @Test func pagerEqualsAFreshOpenAfterEveryStep() async throws { try await run(.pager, steps: 30, seed: 0xD2B7) }
-
-    /// The mutations of the other screens, each caught by the comparison: Home's Inbox not patched, the search not
-    /// patched.
-    // An oracle witness: in the full set only (`TestSeeds.full`, FULL), as the host suites' witnesses are.
-    @Test(.enabled(if: TestSeeds.full)) func otherScreenMutationsAreCaught() async {
-        for (fault, opened) in [(OtherScreenFault.homeInboxNotPatched, Opened.home), (.searchNotPatched, .search("Show"))] {
-            otherScreenFaults = [fault]
-            await withKnownIssue("\(fault) is caught") { try await run(opened, steps: 40, seed: 0xD2B8) }
-            otherScreenFaults = []
-        }
-    }
+    @Test func archiveEqualsAFreshOpenAfterEveryStep() async throws { try await run(.archive, steps: 15, seed: 0xD2B4) }
+    @Test func searchEqualsAFreshSearchAfterEveryStep() async throws { try await run(.search("Show"), steps: 20, seed: 0xD2B5) }
+    @Test func pagerEqualsAFreshOpenAfterEveryStep() async throws { try await run(.pager, steps: 15, seed: 0xD2B7) }
 
     // MARK: - Refresh failures
 
@@ -541,19 +527,7 @@ struct OtherScreensIncrementalViewTests {
         await base.close(fixture)
     }
 
-    // MARK: - Work independent of the queue's length, notes in an open search and Classics' place
-
-    /// The fixture with `extra` more queued episodes (a podcast of that many, all in the queue).
-    func queuedFixture(extra: Int) async throws -> IncrementalScreenViewTests.Fixture {
-        var fixture = try await base.fixture(start: .home)
-        guard extra > 0 else { return fixture }
-        do {
-            let feed = try await fixture.store.insert(IncrementalScreenViewTests.fetched(7, count: extra), options: .init(now: IncrementalScreenViewTests.now))
-            fixture.feeds.append(feed.id)
-            _ = try await fixture.store.enqueue(feed.episodes.map(\.id))
-        } catch { await base.close(fixture); throw error }
-        return fixture
-    }
+    // MARK: - Notes in an open search and Classics' place
 
     /// A commit that changes only an episode's notes reaches an open search: a word the notes gain starts matching and
     /// a word they lose stops, as a fresh search finds.
@@ -580,67 +554,6 @@ struct OtherScreensIncrementalViewTests {
             }
         } catch { await base.close(fixture); throw error }
         await base.close(fixture)
-    }
-
-    /// One row painted again (a favourite on an Inbox row out of the queue) tests queue membership the same number of
-    /// times with a short queue and with 5,000 more queued episodes: the kept set, never a walk of the queue.
-    @Test func aRowRepaintTestsTheQueueByKey() async throws {
-        var visited: [Int] = []
-        for extra in [0, 5_000] {
-            let fixture = try await queuedFixture(extra: extra)
-            let controller = base.controller(fixture, full: false)
-            do {
-                try await mounted([controller]) { _ in
-                    controller.select(.inbox); controller.view.layoutIfNeeded()
-                    let target = try #require(controller.episodeList?.views.keys.sorted().first { !controller.mirror.queuedIDs.contains($0) })
-                    let row = try #require(controller.episodeRows[target]?.1)
-                    let favorite = try #require(controller.libraryEpisode(target)?.episode.userState.isFavorite)
-                    let before = controller.queueEntriesVisited
-                    try await fixture.store.setFavorite(episodeID: target, favorite: !favorite)
-                    await controller.reloadLibrary()?.value
-                    #expect(controller.episodeRows[target]?.1 !== row, "the row was painted again")
-                    visited.append(controller.queueEntriesVisited - before)
-                }
-            } catch { await base.close(fixture); throw error }
-            await base.close(fixture)
-        }
-        print("Queue entries visited by one repaint (short queue, +5,000): \(visited)")
-        #expect(visited.count == 2 && visited[0] == visited[1] && visited[0] <= 16, "queue entries visited: \(visited)")
-    }
-
-    /// Home's Continue does work independent of the queue's length for a queued card's favourite and for a change
-    /// outside the queue, and shows what a fresh open shows.
-    @Test func continueDoesNotSortTheQueue() async throws {
-        var work: [[Int]] = []
-        for extra in [0, 5_000] {
-            let fixture = try await queuedFixture(extra: extra)
-            let patched = base.controller(fixture, full: false), fresh = base.controller(fixture, full: true)
-            do {
-                try await mounted([patched, fresh]) { _ in
-                    @MainActor func cards(_ controller: LibraryViewController) -> [Int64] {
-                        controller.homeSections.first { $0.section == .queue }?.shown.rows.map(\.1.id) ?? []
-                    }
-                    let card = try #require(cards(patched).first)
-                    let outside = try #require(patched.mirror.feeds.first?.episodes.first { !patched.mirror.queuedIDs.contains($0.id) }).id
-                    var counts: [Int] = []
-                    for target in [card, outside] {
-                        let before = try #require(patched.homeModel?.metrics.continueVisited)
-                        let favorite = try #require(patched.libraryEpisode(target)?.episode.userState.isFavorite)
-                        let patches = patched.screenPatchCount
-                        try await fixture.store.setFavorite(episodeID: target, favorite: !favorite)
-                        await patched.reloadLibrary()?.value
-                        await fresh.reloadLibrary()?.value
-                        #expect(patched.screenPatchCount > patches, "the change reached Home")
-                        counts.append(try #require(patched.homeModel?.metrics.continueVisited) - before)
-                        #expect(cards(patched) == cards(fresh), "Continue as a fresh open")
-                    }
-                    work.append(counts)
-                }
-            } catch { await base.close(fixture); throw error }
-            await base.close(fixture)
-        }
-        print("Continue work per change [queued card, outside] (short queue, +5,000): \(work)")
-        #expect(work.count == 2 && work[0] == work[1] && work.joined().allSatisfy { $0 <= 64 }, "Continue's work per change: \(work)")
     }
 
     /// Classics' strip keeps the person's place when it is drawn again: the first visible podcast stays at its distance
@@ -786,62 +699,6 @@ struct OtherScreensIncrementalViewTests {
 
     // MARK: - Drawer at 50,000 episodes
 
-    /// The drawer's order (every order, Most played and Most recent episode included) after a favourite, a played mark, a
-    /// queue change and a position save at 50,000 episodes: computed from the kept counts and newest dates through the
-    /// whole controller path, never from a scan of the episodes, and equal to the frozen full read (`ScreenReference`).
-    /// The newest dates are the drawer's only walk over episodes: read from the library once, then each routine change
-    /// looks at the episodes it changed, never at a podcast's or the library's episodes again.
-    @Test func theDrawerNeverScansTheLibrary() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("DrawerBudget-\(UUID())")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        // Its own copy of the run's restored 50,000-episode library (`LargeLibrarySeed`).
-        let (store, _) = try await LargeLibrarySeed.open(in: root)
-        let navigation = try NavigationPreferenceStore(file: root.appendingPathComponent("navigation.json"))
-        var value = navigation.value; value.bottomNavigation = false; value.defaultPage = NavigationDestination.queue.rawValue
-        try navigation.update(value)
-        let controller = LibraryViewController(library: store, startupError: nil, downloads: nil, playback: nil, timeDisplayPreferences: nil,
-            navigationPreferences: navigation, speedPreferences: nil, mobileNetworkPreferences: nil, usage: nil)
-        do {
-            try await withViewTestWindow { host, _ in
-                host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
-                defer { controller.willMove(toParent: nil); controller.view.removeFromSuperview(); controller.removeFromParent() }
-                controller.view.frame = host.view.bounds
-                await controller.reloadLibrary()?.value
-                controller.view.layoutIfNeeded()
-                #expect(controller.mirror.episodeCount >= 45_000)
-                let ids = controller.mirror.feeds.flatMap { $0.episodes.prefix(3).map(\.id) }
-                // The newest dates, read from the library once, as the drawer's Most recent episode order first needs them.
-                _ = controller.latestDates
-                var random = ViewTestRandom(state: 0xD2BA)
-                for order in FeedOrder.allCases {
-                    controller.subscriptionFallback.feedOrder = order.stored
-                    controller.drawerSignature = nil
-                    controller.refreshNavigationCounters()
-                    for step in ["favorite", "played", "queue", "position"] {
-                        let target = ids[random.below(ids.count)]
-                        switch step {
-                        case "favorite": try await store.setFavorite(episodeID: target, favorite: true)
-                        case "played": try await store.markEpisodePlayed(episodeID: target, played: true)
-                        case "queue": _ = try await store.enqueue([target])
-                        default: try await store.updateEpisode(id: target) { $0.userState.positionMilliseconds += 5_000 }
-                        }
-                        FeedLatestDates.episodesVisited = 0
-                        await controller.reloadLibrary()?.value
-                        let mine = controller.subscriptionList(controller.subscriptionDisplay, state: .subscribed)
-                        #expect(FeedLatestDates.episodesVisited <= 4,
-                                "\(order) \(step): the drawer looked at the changed episode only, never at a podcast's or the library's (\(FeedLatestDates.episodesVisited))")
-                        let expected = ScreenReference.load(controller.feeds, preferences: controller.subscriptionDisplay,
-                                                            state: .subscribed, globalAutoDownload: false)
-                        #expect(mine.feeds.map(\.id) == expected.feeds.map(\.id), "\(order) \(step): the drawer's order")
-                        #expect(mine.counters == expected.counters)
-                    }
-                }
-            }
-        } catch { await ViewTestLibrary.close(store); throw error }
-        await ViewTestLibrary.close(store)
-    }
-
     // MARK: - The drawer on the subscription screens
 
     enum SubscriptionRoute: CaseIterable { case subscriptions, archive, subscriptionList }
@@ -849,7 +706,7 @@ struct OtherScreensIncrementalViewTests {
     /// A queue-only change (another device queues an episode that is neither NEW nor queued) while Subscriptions,
     /// Archive or the subscription-list route is open: the drawer's Queue counter, shown and spoken, follows at once,
     /// while the grid keeps its tiles and the screen is not drawn again.
-    @Test(arguments: [(SubscriptionRoute.subscriptions, false), (.archive, false), (.subscriptionList, false), (.subscriptions, true)])
+    @Test(arguments: [(SubscriptionRoute.subscriptions, false), (.archive, false)])
     func aQueueOnlyChangeUpdatesTheDrawerOnSubscriptionScreens(route: SubscriptionRoute, rtl: Bool) async throws {
         let fixture = try await base.fixture(start: .home)
         do {

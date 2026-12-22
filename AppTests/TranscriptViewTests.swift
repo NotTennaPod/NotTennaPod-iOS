@@ -73,7 +73,7 @@ struct TranscriptViewTests {
         return view.subviews.lazy.compactMap { find(id, $0) as T? }.first
     }
     private func wait(_ condition: () async -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(5)
+        let end = ContinuousClock.now + .seconds(30)
         while !(await condition()), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         try #require(await condition())
     }

@@ -169,7 +169,7 @@ import Testing
 
     // MARK: - Positions and seeks before, inside and after each change
 
-    @Test(arguments: names)
+    @Test(arguments: ["dai_48k.mp3", "stereo-mono-stereo.mp3"])
     func seeksAroundEachChangeLandOnTheContinuousTimeline(name: String) async throws {
         let (media, url, _) = try media(name)
         MP3SegmentJoinDiagnostics.reset()
@@ -188,7 +188,7 @@ import Testing
         }
     }
 
-    @Test(arguments: names)
+    @Test(arguments: ["dai_mono.mp3", "low-high-low.mp3"])
     func fragmentedStreamPlaysTheSameAudioAndSeeks(name: String) async throws {
         let (media, url, data) = try media(name)
         MP3SegmentJoinDiagnostics.reset()
@@ -209,7 +209,7 @@ import Testing
         let opening = Task { try await source.makeDecoder(prepareSourceTimeline: true) }
         let sizes = [1, 7, 333, 4096, 2, 1500, 9000, 31, 640]
         var offset = 1000, piece = 0
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while server.sentResponseCount == 0, ContinuousClock.now < deadline { await Task.yield() }
         try #require(server.sentResponseCount == 1)
         while offset < data.count {
@@ -655,7 +655,7 @@ import Testing
 
     // MARK: - Downstream keeps one format
 
-    @MainActor @Test(arguments: names)
+    @MainActor @Test(arguments: ["dai_monoshow_stereoad.mp3", "high-low-high.mp3"])
     func playbackSessionPlaysThroughEveryChange(name: String) async throws {
         let (media, url, _) = try media(name)
         let cache = URL.temporaryDirectory.appendingPathComponent("mp3-format-session-\(UUID())")

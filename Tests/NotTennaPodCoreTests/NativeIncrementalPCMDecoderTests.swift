@@ -82,7 +82,7 @@ import Testing
         compare(first.samples, Array(expected.prefix(first.samples.count)), name: name, decoder)
         let task = Task { try await collect(decoder, startFrame: Int64(first.frameCount)) }
         defer { task.cancel() }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !input.state.withLock({ $0.waiting }), ContinuousClock.now < deadline { await Task.yield() }
         try #require(input.state.withLock { $0.waiting })
         await decoder.cancel()

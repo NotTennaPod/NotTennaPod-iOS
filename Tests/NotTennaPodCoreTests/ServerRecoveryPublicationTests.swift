@@ -161,11 +161,10 @@ import Testing
         }
     }
 
-    /// A crash around the kept switch's publication (inside its transaction, or right after it): the library is never
-    /// half switched; without a relaunch the kept switch is published at the next exchange as it was built, and the
+    /// Crashes around the kept switch's publication (twice inside its transaction, then right after it): the library is never
+    /// half switched, and without a relaunch the kept switch is published at the next exchange as it was built; the
     /// recovery finishes with every device the same.
-    @Test(arguments: [("full.base", false), ("full.written", false), ("full.published", false), ("full.written", true)])
-    func aCrashAroundTheKeptSwitchLeavesTheLibraryComplete(point: String, relaunch: Bool) async throws {
+    @Test func aCrashAroundTheKeptSwitchLeavesTheLibraryComplete() async throws {
         try await ExchangeWorld.run { world in
             let (a, b, _, wires) = try await Regression.heldChain(world, queue: false, recover: false)
             _ = try await Self.kept(b)
@@ -173,25 +172,26 @@ import Testing
             b.foreground.value = false
             b.playing.value = false
             b.eligibility.changed()
-            await b.engine.setCrashPoint(PushPull.crashOnce(at: point))
-            let crashed = await b.engine.exchange()
-            #expect(crashed.error == "InjectedCrash()", "\(point): \(crashed.error ?? "no crash")")
-            let inside = point != "full.published"
-            #expect(try await b.store.serverExchangeState().cursor == before || !inside, "rolled back whole")
-            var view = try await b.view()
-            #expect(view.episodes[wires[0]]?.favorite == true && view.episodes[wires[1]]?.favorite == true, "\(point): \(view)")
-            if relaunch { try await b.relaunch() }
-            let report = await b.exchange()
-            if inside && !relaunch { #expect(report.shadowsBuilt == 0, "\(point): published as it was built: \(report)") }
+            for point in ["full.base", "full.written", "full.published"] {
+                await b.engine.setCrashPoint(PushPull.crashOnce(at: point))
+                let crashed = await b.engine.exchange()
+                #expect(crashed.error == "InjectedCrash()", "\(point): \(crashed.error ?? "no crash")")
+                #expect(crashed.shadowsBuilt == 0, "\(point): published as it was built: \(crashed)")
+                #expect(try await (b.store.serverExchangeState().cursor == before) == (point != "full.published"), "\(point): switched whole or not at all")
+                let view = try await b.view()
+                #expect(view.episodes[wires[0]]?.favorite == true && view.episodes[wires[1]]?.favorite == true, "\(point): \(view)")
+            }
+            await b.engine.setCrashPoint(nil)
+            await b.exchange()
             #expect(try await Recovery.recovery(b)?.caughtUp == true)
             _ = try await Recovery.recover(a)
             _ = await b.engine.exchange()
             _ = await b.engine.exchange()
             let recovery = try #require(try await Recovery.recovery(b))
-            #expect(recovery.finished && recovery.complete == true, "\(point): \(recovery)")
-            try await world.converge([a, b], point)
-            view = try await b.view()
-            #expect(view.episodes[wires[0]]?.favorite == true && view.episodes[wires[1]]?.favorite == true, "\(point): \(view)")
+            #expect(recovery.finished && recovery.complete == true, "\(recovery)")
+            try await world.converge([a, b], "kept switch")
+            let view = try await b.view()
+            #expect(view.episodes[wires[0]]?.favorite == true && view.episodes[wires[1]]?.favorite == true, "\(view)")
             #expect(try Self.stagedSnapshots(b).isEmpty)
         }
     }

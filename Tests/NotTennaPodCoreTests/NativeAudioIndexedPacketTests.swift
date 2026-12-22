@@ -53,7 +53,7 @@ import Testing
     /// A seek lands within 0.25 s (12 000 frames at 48 kHz) of the requested frame.
     private func landed(_ frame: Int64, near target: Int64) -> Bool { abs(frame - target) <= 12_000 }
     private func wait(_ predicate: @Sendable () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while ContinuousClock.now < deadline {
             if predicate() { return }
             await Task.yield()

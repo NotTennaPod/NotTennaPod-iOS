@@ -4,8 +4,8 @@
 `/advance?run=<id>&stage=1` the same feed also lists three newer episodes (A 8 s, B 20 s,
 C 8 s, newest first), so a refresh delivers them to the Inbox as Android's FeedDatabaseWriter
 does for episodes newer than the prior most recent one. `/media/<name>.mp3?run=<id>` serves
-full files (no ranges). Each run id is isolated. Media: docs/TESTING.md.
-Run from the repository root (Tools/test-fixtures.sh does).
+full files (no ranges). Each run id is isolated. Media: docs/TEST-DATA.md.
+Run from the repository root (Tools/test-fixtures.py does).
 """
 from fixture_ports import PORTS
 from datetime import date

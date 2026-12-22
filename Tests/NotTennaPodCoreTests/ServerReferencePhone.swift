@@ -268,7 +268,7 @@ extension ServerChangeSetCaptureTests.Run {
     /// A named crash point (PROTOCOL §16 scenarios 2 and 29): with work for each step (a change here to push, one from the
     /// other phone to pull and apply), the exchange dies at the point; the phone is relaunched and goes on.
     func crash(on side: Side, episode: Int64) async throws {
-        let point = crashQueue.isEmpty ? random.pick(ServerExchangeCrashTests.points)! : crashQueue.removeFirst()
+        let point = crashQueue.isEmpty ? random.pick(ServerChangeSetCaptureTests.crashPoints)! : crashQueue.removeFirst()
         let other = side === a ? b : a
         // Each change toggles a favorite, so it is a change (a fact) whatever the episode showed.
         func toggled(_ side: Side, _ episode: Int64) async throws -> Bool { !(try await side.store.episode(id: episode)?.userState.isFavorite ?? false) }
@@ -278,7 +278,7 @@ extension ServerChangeSetCaptureTests.Run {
             try await observe(other)
         }
         try await favorite(side, episode, try await toggled(side, episode))
-        if ServerExchangeCrashTests.shadowed(point) { await side.phone.engine.setBudgets(direct: 1) }
+        if ServerChangeSetCaptureTests.shadowed(point) { await side.phone.engine.setBudgets(direct: 1) }
         await side.phone.engine.setCrashPoint(ServerExchangePushPullTests.crashOnce(at: point))
         let crashed = await side.phone.engine.exchange()
         await side.phone.engine.setCrashPoint(nil)
@@ -357,7 +357,7 @@ extension ServerReadOracle {
             case "failed": throw HarnessError.server("the import failed: \(state)")
             default:
                 guard ContinuousClock.now < deadline else { throw HarnessError.server("the import is still \(state)") }
-                try await Task.sleep(for: .milliseconds(50))
+                try await Task.sleep(for: .milliseconds(10))
             }
         }
     }
@@ -601,11 +601,11 @@ extension ServerChangeSetCaptureTests.Run {
     }
 
     /// Every check after a step or an exchange: the capture oracle and the engine's told sets, a clean full reprojection of
-    /// each phone, and the reference phones.
-    func verify(_ label: String) async throws {
+    /// each phone it can have changed (`only`), and the reference phones.
+    func verify(_ label: String, only changed: Side? = nil) async throws {
         for side in sides { try check(side, label) }
         for side in sides { await checkPublication(side, label) }
-        for side in sides {
+        for side in changed.map({ [$0] }) ?? sides {
             let differences = try await ServerChangeSetCaptureTests.rebuildDifferences(side.phone)
             note("rebuild")
             if !differences.isEmpty {
@@ -662,7 +662,7 @@ extension ServerChangeSetCaptureTests.Run {
         let deadline = ContinuousClock.now + .seconds(60)
         while ContinuousClock.now < deadline,
               try await reader.send("GET", "v1/read/podcasts/\(podcast)")["podcast"]?["title"]?.stringValue != feed.title {
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(10))
         }
         // B's shadow publications: the state before each staging batch and after each unit's publication, in order.
         let before = try image(b)

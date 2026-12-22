@@ -12,7 +12,7 @@ struct EpisodeListMenusViewTests {
         return view.subviews.lazy.compactMap { find(id, in: $0, as: type) }.first
     }
     private func wait(_ condition: @MainActor () async throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition(), sourceLocation: sourceLocation)
     }

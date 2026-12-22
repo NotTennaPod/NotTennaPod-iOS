@@ -16,7 +16,7 @@ struct FeedURLConfirmationCountdownTests {
         #expect(!FeedURLConfirmationCountdown.State.idle.canConfirm)
     }
     private func waitUntil(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !(await condition()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         try #require(await condition())
     }

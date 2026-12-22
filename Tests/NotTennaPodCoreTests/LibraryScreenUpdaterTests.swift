@@ -108,10 +108,6 @@ import Testing
     }
 
     let identity = LibraryChangeHub.Identity(library: "library", incarnation: UUID())
-#if DEBUG
-    /// The updater's mutations (`LibraryScreenMutationTests`).
-    var faults: Set<LibraryScreenUpdater.Fault> = []
-#endif
 
     func make(_ fake: Fake, active: @escaping () -> Bool = { true }, pacing: Duration = .milliseconds(300)) -> (LibraryChangeHub, LibraryScreenUpdater) {
         let hub = LibraryChangeHub(identity: identity, baseline: 0)
@@ -132,9 +128,6 @@ import Testing
         updater.isActive = active
         updater.sleep = { try await fake.sleeps.sleep($0) }
         updater.now = { fake.clock.now }
-#if DEBUG
-        updater.faults = faults
-#endif
         return (hub, updater)
     }
 
@@ -151,7 +144,7 @@ import Testing
     }
 
     func wait(_ label: String, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !condition(), ContinuousClock.now < deadline { await Task.yield(); try await Task.sleep(for: .milliseconds(2)) }
         #expect(condition(), "\(label)")
     }

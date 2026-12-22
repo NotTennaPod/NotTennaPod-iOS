@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 import Synchronization
 
-/// What a body of work costs in wall time and heap: the parser's memory bounds (`ParityLatencyTests`,
-/// `ParityParseRegressionTests`) assert the peak.
+/// What a body of work costs in wall time and heap: the parser's memory bound (`ParityParseRegressionTests`)
+/// asserts the peak.
 enum HeapMeasurement {
     /// The heap in use, all zones.
     static func heapInUse() -> Int {

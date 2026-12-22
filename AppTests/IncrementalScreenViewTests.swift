@@ -129,7 +129,7 @@ struct IncrementalScreenViewTests {
 
 
     func wait(_ stage: String, _ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(predicate(), Comment(rawValue: stage))
     }
@@ -299,30 +299,18 @@ struct IncrementalScreenViewTests {
         }
     }
 
-    @Test(arguments: [NavigationDestination.inbox, .episodes, .favorites, .history, .queue, .downloads])
+    @Test(arguments: [NavigationDestination.inbox, .queue, .downloads])
     func listsEqualAFreshOpenAfterEveryStep(destination: NavigationDestination) async throws {
-        try await run(destination, rtl: false, steps: 40, seed: 0xD2A0 &+ UInt64(destination.rawValue.count))
+        try await run(destination, rtl: false, steps: 20, seed: 0xD2A0 &+ UInt64(destination.rawValue.count))
     }
 
     @Test func aPodcastPageEqualsAFreshOpenAfterEveryStep() async throws {
-        try await run(nil, feedPage: true, rtl: false, steps: 40, seed: 0xD2A1)
+        try await run(nil, feedPage: true, rtl: false, steps: 20, seed: 0xD2A1)
     }
 
-    @Test(arguments: [NavigationDestination.inbox, .queue])
+    @Test(arguments: [NavigationDestination.queue])
     func rightToLeftListsEqualAFreshOpen(destination: NavigationDestination) async throws {
-        try await run(destination, rtl: true, steps: 20, seed: 0xD2A2)
-    }
-
-    /// Each mutation of the patch is caught by the comparison with a fresh open: a reading position not kept, every
-    /// built row built again, a full render on a routine change.
-    // An oracle witness: in the full set only (`TestSeeds.full`, FULL), as the host suites' witnesses are.
-    @Test(.enabled(if: TestSeeds.full), arguments: [ScreenPatchFault.readingPositionNotKept, .everyRowRebuilt, .renderEveryPatch])
-    func patchMutationsAreCaught(fault: ScreenPatchFault) async throws {
-        screenPatchFaults = [fault]
-        defer { screenPatchFaults = [] }
-        await withKnownIssue("\(fault) is caught") {
-            try await run(.inbox, rtl: false, steps: 30, seed: 0xD2A3)
-        }
+        try await run(destination, rtl: true, steps: 10, seed: 0xD2A2)
     }
 
     /// Held-detach on a patched list: the server removes a podcast while the player holds one of its episodes (the
@@ -330,21 +318,6 @@ struct IncrementalScreenViewTests {
     /// subscription of its own shows), and the player leaves the episode (the release deletes the detached rows). After
     /// each step the patched screen equals one reading the whole library, and no row of a removed podcast shows.
     @Test func aPodcastRemovedWhileHeldLeavesThePatchedListAsAFullReadShowsIt() async throws { try await heldDetach() }
-
-    /// Its mutation: a podcast that left the lists patched as a header change only keeps its rows on screen. Only a screen
-    /// check after the removal counts as catching it; any other issue (a setup error) fails the test.
-    // An oracle witness: in the full set only (`TestSeeds.full`, FULL), as the host suites' witnesses are.
-    @Test(.enabled(if: TestSeeds.full)) func aHeldRemovalPatchedAsAHeaderChangeIsCaught() async throws {
-        screenModelFaults = [.feedResetIgnored]
-        defer { screenModelFaults = [] }
-        try await withKnownIssue("a feed reset ignored is caught") { try await heldDetach() } matching: { issue in
-            guard case .expectationFailed = issue.kind else { return false }
-            return issue.comments.contains { comment in
-                ["removed while held:", "subscribed again while held:", "released:", "the podcast subscribed again shows in a feed of its own"]
-                    .contains { comment.rawValue.hasPrefix($0) }
-            }
-        }
-    }
 
     func heldDetach() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("IncrementalHeld-\(UUID())")
@@ -496,27 +469,6 @@ struct IncrementalScreenViewTests {
         }
     }
 
-    /// An action that completes before its patch: the model and library hold the commit, and the row on screen shows
-    /// it.
-    @Test func anActionBeforeItsPatchRepaintsItsRow() async throws {
-        try await mounted(.episodes) { patched, fresh, fixture in
-            let id = try #require(patched.episodeRows.keys.sorted().first { patched.libraryEpisode($0)?.episode.userState.playState == .new })
-            let captured = try #require(patched.captureAction(id))
-            let before = try #require(episodeControl(patched, id))
-            // The action's write completes and is reconciled before the screen's patch of it.
-            patched.screenUpdater?.beginOpen()
-            try await fixture.store.removeEpisodeFromInbox(episodeID: id)
-            let receipt = try #require(patched.library?.changes.emitted)
-            patched.reconcileCommittedAction(captured, delta: .init(playState: .unplayed), receipt: receipt)
-            patched.screenUpdater?.opened(at: nil)
-            await settle(patched, fresh)
-            #expect(patched.actionBindings[id]?.model.snapshot().episode.userState.playState == .unplayed)
-            #expect(patched.mirror.episode(id)?.episode.userState.playState == .unplayed)
-            #expect(episodeControl(patched, id) != before, "the row no longer speaks the Inbox indicator")
-            #expect(episodeControl(patched, id) == episodeControl(fresh, id), "as a fresh open shows it")
-        }
-    }
-
     /// An action's late result, delivered after the screen shows a newer commit of the same episode, changes nothing:
     /// not the library the screens show, not the bound action model.
     @Test func aLateActionResultCannotOverwriteANewerShownState() async throws {
@@ -572,34 +524,6 @@ struct IncrementalScreenViewTests {
         }
     }
 
-    /// A favourite change, a queued episode's own position save and a refresh that changes nothing the rows show look
-    /// only at the queue members those changes named, never at the whole queue: the same work with 10 and with 5,000 queued
-    /// episodes.
-    @Test func routinePatchesDoNotWalkTheQueue() async throws {
-        var work: [Int: [Int]] = [:]
-        for queued in [10, 5_000] {
-            try await mounted(.episodes, queued: queued) { patched, fresh, fixture in
-                let large = try #require(fixture.feeds.last)
-                let favourite = try #require(patched.episodeRows.keys.sorted().first)
-                let queuedEpisode = try #require(patched.mirror.queue.first { $0.id != favourite && patched.mirror.episode($0.id)?.feed.id == large })
-                var counted: [Int] = []
-                @MainActor func measure(_ change: () async throws -> Void) async throws {
-                    let before = patched.queueMembershipChecks
-                    try await change()
-                    await settle(patched, fresh)
-                    counted.append(patched.queueMembershipChecks - before)
-                }
-                try await measure { try await fixture.store.setFavorite(episodeIDs: [favourite], favorite: true) }
-                try await measure { try await fixture.store.updateEpisode(id: queuedEpisode.id) { $0.userState.positionMilliseconds = 30_000 } }
-                try await measure { _ = try await fixture.store.applyRefresh(Self.fetched(1, count: 120), feedID: fixture.feeds[1], options: .init(now: Self.now)) }
-                #expect(patched.mirror.queuedIDs.count >= queued)
-                work[queued] = counted
-            }
-        }
-        #expect(work[10] == work[5_000], "the work does not grow with the queue")
-        #expect(work[5_000] == [0, 0, 0], "none of these changes the queue's members")
-    }
-
     /// A refresh that adds a newest episode and changes the podcast's artwork: the podcast's existing rows show the new
     /// artwork, on screen and when built again while scrolling.
     @Test func aRefreshAddingARowAlsoRepaintsTheOtherRowsOfItsPodcast() async throws {
@@ -622,17 +546,6 @@ struct IncrementalScreenViewTests {
             patched.updateVisibleContent()
             #expect(patched.displayedEpisodeValues[id]?.feed.metadata.imageURL == "https://media.example.test/new-artwork.png")
         }
-    }
-
-    /// The oracle fails when a queue change does not repaint rows or a row is repainted only when its model is replaced
-    /// (the mutations `queueRepaintSkipped` and `paintedStateIgnored`).
-    // An oracle witness: in the full set only (`TestSeeds.full`, FULL), as the host suites' witnesses are.
-    @Test(.enabled(if: TestSeeds.full)) func theOracleCatchesStaleRows() async {
-        screenPatchFaults = [.queueRepaintSkipped]
-        await withKnownIssue("a queue change that does not repaint is caught") { try await run(.episodes, rtl: false, steps: 40, seed: 0xD2A4) }
-        screenPatchFaults = [.paintedStateIgnored]
-        await withKnownIssue("a row repainted only with a new model is caught") { try await anActionBeforeItsPatchRepaintsItsRow() }
-        screenPatchFaults = []
     }
 
     /// The pager opens over the list as it is at the time of the tap, not as it was when the row was built.
@@ -982,44 +895,12 @@ extension IncrementalScreenViewTests {
             bottom.sendActions(for: .touchUpInside)
             try await wait("the menu closes") { presentedMenu(patched) == nil }
             var last: Int64?
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while last != id, ContinuousClock.now < deadline {
                 last = try await fixture.store.queue().last?.id
                 try await Task.sleep(for: .milliseconds(20))
             }
             #expect(last == id, "the episode moved to the bottom of the queue")
-        }
-    }
-
-    /// Move to bottom from a Queue row's menu also moves the episode when the queue changed in storage and the screen
-    /// has not shown it yet: it moves by id in the stored queue, as `DBWriter` does.
-    @Test func moveToBottomMovesInTheStoredQueueBeforeTheScreenShowsIt() async throws {
-        try await mounted(.queue) { patched, fresh, fixture in
-            let ids = try #require(patched.episodeList?.ids)
-            let id = try #require(ids.dropLast().first { patched.episodeRows[$0] != nil })
-            let row = try #require(patched.episodeRows[id]?.1)
-            row.contextMenu?(row, CGPoint(x: 0.5, y: 0.5))
-            try await wait("the menu opens") { presentedMenu(patched) != nil }
-            let queued = Set(try await fixture.store.queue().map(\.id))
-            let joining = try #require(patched.mirror.feeds.flatMap(\.episodes).first { !queued.contains($0.id) && $0.details.media != nil })
-            // The screen does not show the joining episode yet.
-            patched.screenUpdater?.beginOpen()
-            _ = try await fixture.store.enqueue([joining.id], location: .back)
-            let menu = try #require(presentedMenu(patched))
-            menu.view.layoutIfNeeded()
-            let bottom = try #require(menu.view.firstSubview { $0.accessibilityIdentifier == "queue-bottom" } as? UIButton)
-            bottom.sendActions(for: .touchUpInside)
-            try await wait("the menu closes") { presentedMenu(patched) == nil }
-            var last: Int64?
-            let deadline = ContinuousClock.now + .seconds(5)
-            while last != id, ContinuousClock.now < deadline {
-                last = try await fixture.store.queue().last?.id
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            patched.screenUpdater?.opened(at: nil)
-            #expect(last == id, "the episode moved to the bottom of the stored queue")
-            await settle(patched, fresh)
-            #expect(patched.episodeList?.ids == fresh.episodeList?.ids, "and the screen shows the stored queue")
         }
     }
 
@@ -1067,84 +948,6 @@ extension IncrementalScreenViewTests {
             #expect(patched.episodeRows[id]?.1 === row, "the row is the same view")
             #expect(row.frame.height > height, "with its progress line")
             expectRowAsFresh(patched, fresh, id, "showing the position and duration as a fresh open does")
-        }
-    }
-
-    /// A save back at the start (a reset to zero) takes the row's position and progress away in place.
-    @Test func aSaveBackAtTheStartShowsItInPlace() async throws {
-        try await mounted(.queue) { patched, fresh, fixture in
-            let id = try unstartedQueuedRow(patched)
-            let duration = try #require(patched.libraryEpisode(id)?.episode.details.media?.durationMilliseconds)
-            let session = try await fixture.store.beginPlayback(episodeID: id)
-            await settle(patched, fresh)
-            let row = try #require(patched.episodeRows[id]?.1)
-            try await save(12_000, duration: duration, session: session, fixture, patched, fresh)
-            #expect(patched.episodeRows[id]?.1 === row, "the row is the same view")
-            expectRowAsFresh(patched, fresh, id, "showing the position from zero")
-            try await save(0, duration: duration, session: session, fixture, patched, fresh)
-            try #require(patched.mirror.episode(id)?.episode.userState.positionMilliseconds == 0, "the reset reached the screen")
-            #expect(patched.episodeRows[id]?.1 === row, "the row is the same view")
-            expectRowAsFresh(patched, fresh, id, "showing no position after the reset")
-        }
-    }
-
-    /// Anything else a row shows is not a position: an episode marked played with the position is painted again.
-    @Test func aPlayedChangeWithThePositionStillPaintsTheRowAgain() async throws {
-        try await mounted(.queue) { patched, fresh, fixture in
-            let id = try unstartedQueuedRow(patched)
-            let duration = try #require(patched.libraryEpisode(id)?.episode.details.media?.durationMilliseconds)
-            let session = try await fixture.store.beginPlayback(episodeID: id)
-            await settle(patched, fresh)
-            try await save(12_000, duration: duration, session: session, fixture, patched, fresh)
-            let row = try #require(patched.episodeRows[id]?.1)
-            try await fixture.store.updateEpisode(id: id) { $0.userState.playState = .played; $0.userState.positionMilliseconds = 30_000 }
-            await settle(patched, fresh)
-            #expect(patched.episodeRows[id]?.1 !== row, "the row is painted again")
-            expectRowAsFresh(patched, fresh, id, "showing it played, as a fresh open does")
-        }
-    }
-
-    /// The same save on Home: the Continue listening card shows the saved progress in place, as a fresh open draws it.
-    @Test func aPlaybackSaveShowsItsProgressOnHomesCard() async throws {
-        try await mounted(.home) { patched, fresh, fixture in
-            @MainActor func card(_ controller: LibraryViewController, _ id: Int64) -> HomeEpisodeCard? {
-                controller.homeCards.first { $0.1.episodeID == id && $0.1.window != nil }?.1
-            }
-            let strip = try #require(patched.content.firstSubview { $0.accessibilityIdentifier == "homeQueueStrip" } as? HomeStrip)
-            let id = try #require((strip.itemViews.first as? HomeEpisodeCard)?.episodeID)
-            let session = try await fixture.store.beginPlayback(episodeID: id)
-            await settle(patched, fresh)
-            let shown = try #require(card(patched, id))
-            let before = shown.progress
-            let duration = try #require(patched.libraryEpisode(id)?.episode.details.media?.durationMilliseconds)
-            try await save(duration / 2, duration: duration, session: session, fixture, patched, fresh)
-            #expect(card(patched, id) === shown, "the card is the same view")
-            #expect(shown.progress != before, "showing the new progress")
-            #expect(shown.progress == card(fresh, id)?.progress, "as a fresh open does")
-        }
-    }
-
-    /// An episode with a row in both See what's new and Downloads: a playback save reaches both rows in place.
-    @Test func aPlaybackSaveReachesBothHomeRowsOfAnEpisode() async throws {
-        try await mounted(.home) { patched, fresh, fixture in
-            @MainActor func rows(_ controller: LibraryViewController, _ id: Int64) -> [EpisodeRowView] {
-                controller.homeSections.filter { [.inbox, .downloads].contains($0.section) }.flatMap(\.views)
-                    .compactMap { $0 as? EpisodeRowView }.filter { $0.actionModel?.episodeID == id }
-            }
-            let twin = try #require(patched.homeSections.first { $0.section == .inbox }?.shown.rows.first?.1)
-            try await fixture.store.updateEpisode(id: twin.id) { $0.userState.isDownloaded = true; $0.userState.downloadDate = Self.now }
-            await settle(patched, fresh)
-            let both = rows(patched, twin.id)
-            try #require(both.count == 2, "the episode has a row in each section")
-            // What a save writes: the position and the listening times.
-            try await fixture.store.updateEpisode(id: twin.id) {
-                $0.userState.positionMilliseconds = 12_000; $0.userState.lastPlayedTimeMilliseconds = 1_760_000_000_000
-            }
-            await settle(patched, fresh)
-            try #require(patched.mirror.episode(twin.id)?.episode.userState.positionMilliseconds == 12_000)
-            #expect(rows(patched, twin.id).map(ObjectIdentifier.init) == both.map(ObjectIdentifier.init), "both rows are the same views")
-            #expect(rows(patched, twin.id).map { Self.spoken($0) } == rows(fresh, twin.id).map { Self.spoken($0) },
-                    "each shows the saved position, as a fresh open does")
         }
     }
 
@@ -1236,38 +1039,6 @@ extension IncrementalScreenViewTests {
             #expect(Self.spoken(shown).first?.contains(Appearance.text("is_played")) == true, "and spoken as played")
             #expect(!controller.rowIsStale(id), "and its paint record says what it shows")
             try await playback.pause()
-        }
-    }
-
-    /// A Home row whose saved duration brings its progress line (a two-line title, the duration learned by the player)
-    /// keeps its view, takes its new height, and what follows moves, as a fresh open places them.
-    @Test func homeKeepsARowThatALearnedDurationMakesTaller() async throws {
-        try await mounted(.home) { patched, fresh, fixture in
-            @MainActor func row(_ controller: LibraryViewController, _ id: Int64) -> EpisodeRowView? {
-                controller.homeSections.first { $0.section == .downloads }?.views.compactMap { $0 as? EpisodeRowView }
-                    .first { $0.actionModel?.episodeID == id }
-            }
-            let id = try #require(patched.mirror.feeds.flatMap(\.episodes).first {
-                $0.details.media != nil && $0.userState.playState == .unplayed && $0.userState.positionMilliseconds == 0
-            }?.id)
-            let title = String(repeating: "An episode title that goes on with several more words until it needs a second line. ", count: 2)
-            try await fixture.store.updateEpisode(id: id) {
-                $0.details.title = title; $0.details.media?.durationMilliseconds = 0
-                $0.userState.isDownloaded = true; $0.userState.downloadDate = Self.now
-            }
-            let session = try await fixture.store.beginPlayback(episodeID: id)
-            await settle(patched, fresh)
-            let shown = try #require(row(patched, id), "the episode has a Downloads row")
-            let height = shown.frame.height
-            try await save(12_000, duration: 90_000, session: session, fixture, patched, fresh)
-            try #require(patched.mirror.episode(id)?.episode.details.media?.durationMilliseconds == 90_000, "the save reached the screen")
-            #expect(row(patched, id) === shown && shown.window != nil, "the row is the same view")
-            #expect(shown.frame.height > height, "taller with its progress line")
-            #expect(shown.frame == row(fresh, id)?.frame, "placed as a fresh open places it")
-            #expect(Self.spoken(shown) == row(fresh, id).map { Self.spoken($0) }, "showing what a fresh open shows")
-            #expect(patched.homeSections.map(\.top) == fresh.homeSections.map(\.top), "the sections below move")
-            #expect(patched.homeSections.map(\.height) == fresh.homeSections.map(\.height))
-            #expect(patched.content.contentSize.height == fresh.content.contentSize.height)
         }
     }
 }

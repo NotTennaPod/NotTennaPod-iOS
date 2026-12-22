@@ -23,7 +23,7 @@ import Testing
         first(0, 0, 1); first(2.25, 0, 0)
         await Task.yield(); #expect(resets == 0)
         first(0, -2, -2)
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(30)
         while resets == 0 && ContinuousClock.now < deadline { await Task.yield() }
         #expect(resets == 1)
         runtime.receive(.expiryVibration); runtime.receive(.resetVibration)

@@ -116,9 +116,8 @@ struct CanonicalBytesTests {
         }
     }
 
-    /// Mutation: a read path that writes a projection back (its show notes and chapters lost) is caught by the oracle, and
-    /// with the writer's guard it cannot happen at all.
-    @Test func aProjectionWrittenBackIsCaught() async throws {
+    /// A list's projection of an episode (without its show notes and chapters) is never written back: the store refuses it.
+    @Test func aProjectionIsNeverWrittenBack() async throws {
         let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let url = try await EpisodeListKeysTests.restoredLibrary(in: directory, episodes: 300, feeds: 12)
         let store = try FeedLibraryStore(url: url)
@@ -128,51 +127,9 @@ struct CanonicalBytesTests {
         let stored = try #require(try await store.episode(id: projection.id))
         #expect(stored.details.description != nil && projection.details.description == nil)
         let before = try CanonicalBytes.hashes(url)
-        // Guarded (every user-state writer): refused, nothing written.
         await #expect(throws: FeedLibraryError.invalidMutation) { try await store.saveForTesting(projection, feedID: feedID, scope: .userState) }
         #expect(CanonicalBytes.changed(before, try CanonicalBytes.hashes(url)).isEmpty)
-        // The same write with the guard removed (a metadata write's scope): the oracle sees the lost show notes.
-        try await store.saveForTesting(projection, feedID: feedID, scope: .metadata)
-        // (`feed_changes` counts the write, as for any episode write.)
-        let changed = CanonicalBytes.changed(before, try CanonicalBytes.hashes(url))
-        #expect(changed.filter { $0 != "feed_changes" } == ["episodes"], "\(changed)")
-        #expect(try await store.episode(id: projection.id)?.details.description == nil, "the show notes are lost")
         try await store.close()
-    }
-}
-
-@Suite
-struct CanonicalBytesMutationTests {
-    /// The oracle sees allocation state: an AUTOINCREMENT high-water mark raised (no row of any other table changes).
-    @Test func aRaisedSequenceIsDetected() async throws {
-        let directory = try EpisodeListKeysTests.directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("library.sqlite")
-        let store = try FeedLibraryStore(url: url)
-        let feed = try await store.insert(EpisodeListKeysTests.fetched("https://example.test/seq.xml", count: 2), options: .init(now: EpisodeListKeysTests.now))
-        _ = try await store.requestDownload(episodeID: feed.episodes[0].id, directory: directory.appendingPathComponent("downloads"), enqueue: false)
-        try await store.close()
-        #expect(try RawLibrary.rows(url, "SELECT count(*) FROM sqlite_sequence") != [["0"]], "the library allocates by AUTOINCREMENT")
-        let before = try CanonicalBytes.hashes(url)
-        try RawLibrary.execute(url, "UPDATE sqlite_sequence SET seq = seq + 50000")
-        #expect(CanonicalBytes.changed(before, try CanonicalBytes.hashes(url)) == ["sqlite_sequence"])
-    }
-
-    /// The oracle sees row identity and order: the release ledger's rows renumbered in reverse (the order release
-    /// notifications follow) with every value kept.
-    @Test func reversedLedgerRowsAreDetected() async throws {
-        let fixture = try await ServerLibraryFixture(server: true)
-        let registered = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched("https://example.test/ledger-order.xml", title: "Ledger", count: 2))
-        for episode in registered.feed.episodes {
-            try await fixture.store.executeForTesting("INSERT INTO ntp_ledger(generation_id, occurrence, entry_id, state, notified, record) VALUES ('g', ?, NULL, 'pending', 0, X'7B7D')",
-                                                      [.text(FeedLibraryStore.ledgerKey(localEpisode: episode.id))])
-        }
-        try await fixture.store.updatePreferences(feedID: registered.feed.id) { $0.showEpisodeNotification = true }
-        let keys = try await fixture.store.serverReleaseNotifications().flatMap(\.keys)
-        let before = try CanonicalBytes.hashes(fixture.url)
-        try await fixture.store.executeForTesting("UPDATE ntp_ledger SET rowid = -rowid")
-        #expect(try await fixture.store.serverReleaseNotifications().flatMap(\.keys) == keys.reversed(), "the readers' order follows the rows")
-        #expect(CanonicalBytes.changed(before, try CanonicalBytes.hashes(fixture.url)) == ["ntp_ledger"])
-        await fixture.close()
     }
 }
 

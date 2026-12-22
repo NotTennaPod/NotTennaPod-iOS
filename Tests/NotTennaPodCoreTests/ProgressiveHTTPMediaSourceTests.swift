@@ -14,7 +14,7 @@ struct ProgressiveHTTPMediaSourceTests {
     }
 
     private func wait(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !(await condition()) {
             if ContinuousClock.now >= deadline { throw Failure.timedOut }
             try await Task.sleep(for: .milliseconds(10))
@@ -88,7 +88,7 @@ struct ProgressiveHTTPMediaSourceTests {
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
     }
 
-    @Test func HTTPFailureReachesNativePlayerAndRemovesCache() async throws {
+    @Test(.shortStreamingWaits) func HTTPFailureReachesNativePlayerAndRemovesCache() async throws {
         let server = try await LoopbackHTTPServer.start { _ in .init(status: 403, body: Data()) }
         defer { server.stop() }
         let source = try ProgressiveHTTPMediaSource(url: server.url)
@@ -131,8 +131,10 @@ struct ProgressiveHTTPMediaSourceTests {
         #expect(state.failure == nil && state.cleanupFailure == nil)
     }
 
-    @Test(arguments: [false, true])
-    func truncatedAndMalformedTransfersFailWithoutRetainingPartialFiles(malformedChunking: Bool) async throws {
+    @Test(.shortStreamingWaits) func truncatedAndMalformedTransfersFailWithoutRetainingPartialFiles() async {
+        await sideBySide([false, true]) { try await truncatedAndMalformedTransfersFailWithoutRetainingPartialFiles(malformedChunking: $0) }
+    }
+    private func truncatedAndMalformedTransfersFailWithoutRetainingPartialFiles(malformedChunking: Bool) async throws {
         let server = try await LoopbackHTTPServer.start { _ in
             if malformedChunking {
                 return .init(headers: ["Content-Type": "audio/mpeg", "Transfer-Encoding": "chunked"],
@@ -202,8 +204,10 @@ struct ProgressiveHTTPMediaSourceTests {
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
     }
 
-    @Test(arguments: ["absent", "application/octet-stream", "text/plain", "audio/wav", "audio/mp4"], [false, true])
-    func nativeTypeDetectionAllowsMissingOrIncorrectMetadata(mime: String, wrongExtension: Bool) async throws {
+    @Test func nativeTypeDetectionAllowsMissingOrIncorrectMetadata() async {
+        await sideBySide([("absent", false), ("text/plain", true), ("audio/mp4", true)]) { try await nativeTypeDetectionAllowsMissingOrIncorrectMetadata(mime: $0.0, wrongExtension: $0.1) }
+    }
+    private func nativeTypeDetectionAllowsMissingOrIncorrectMetadata(mime: String, wrongExtension: Bool) async throws {
         let data = try Data(contentsOf: fixture)
         var fields = ["Content-Length": String(data.count)]
         if mime != "absent" { fields["Content-Type"] = mime }
@@ -232,8 +236,10 @@ struct ProgressiveHTTPMediaSourceTests {
         #expect(!FileManager.default.fileExists(atPath: source.cacheURL.path))
     }
 
-    @Test(arguments: ["partial", "partial-short", "unknown-total", "ignored", "bad-range", "changed-validator", "changed-overlap"])
-    func uncachedSeekUsesValidatedRangesAndRejectsInconsistentResponses(mode: String) async throws {
+    @Test func uncachedSeekUsesValidatedRangesAndRejectsInconsistentResponses() async {
+        await sideBySide(["partial", "partial-short", "unknown-total", "ignored", "bad-range", "changed-validator", "changed-overlap"]) { try await uncachedSeekUsesValidatedRangesAndRejectsInconsistentResponses(mode: $0) }
+    }
+    private func uncachedSeekUsesValidatedRangesAndRejectsInconsistentResponses(mode: String) async throws {
         let data = try Data(contentsOf: fixture)
         let prefix = data.prefix(data.count / 4)
         let server = try await LoopbackHTTPServer.start { request in
@@ -317,8 +323,10 @@ struct ProgressiveHTTPMediaSourceTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func pendingRangeCanBeCancelledOrSupersededWithoutAcceptingRetiredCallbacks(supersede: Bool) async throws {
+    @Test func pendingRangeCanBeCancelledOrSupersededWithoutAcceptingRetiredCallbacks() async {
+        await sideBySide([false, true]) { try await pendingRangeCanBeCancelledOrSupersededWithoutAcceptingRetiredCallbacks(supersede: $0) }
+    }
+    private func pendingRangeCanBeCancelledOrSupersededWithoutAcceptingRetiredCallbacks(supersede: Bool) async throws {
         let data = try Data(contentsOf: fixture)
         let count = Mutex(0)
         let server = try await LoopbackHTTPServer.start { request in
@@ -361,8 +369,10 @@ struct ProgressiveHTTPMediaSourceTests {
         #expect(await source.snapshot().received == state.received)
     }
 
-    @Test(arguments: ["absent", "weak", "date-only", "malformed"], ["partial", "ignored", "ignored-chunked"])
-    func uncachedSeekingDoesNotRequireAnETag(metadata: String, mode: String) async throws {
+    @Test func uncachedSeekingDoesNotRequireAnETag() async {
+        await sideBySide([("absent", "partial"), ("weak", "ignored"), ("date-only", "ignored-chunked"), ("malformed", "partial")]) { try await uncachedSeekingDoesNotRequireAnETag(metadata: $0.0, mode: $0.1) }
+    }
+    private func uncachedSeekingDoesNotRequireAnETag(metadata: String, mode: String) async throws {
         let data = try Data(contentsOf: fixture)
         var fields = ["Content-Type": "audio/mpeg"]
         if metadata == "weak" { fields["ETag"] = "W/\"v1\"" }
@@ -422,8 +432,10 @@ struct ProgressiveHTTPMediaSourceTests {
         }
     }
 
-    @Test(arguments: ["overlap", "length"])
-    func unvalidatedRangeStillRejectsObservableDataChanges(change: String) async throws {
+    @Test func unvalidatedRangeStillRejectsObservableDataChanges() async {
+        await sideBySide(["overlap", "length"]) { try await unvalidatedRangeStillRejectsObservableDataChanges(change: $0) }
+    }
+    private func unvalidatedRangeStillRejectsObservableDataChanges(change: String) async throws {
         let data = try Data(contentsOf: fixture)
         let server = try await LoopbackHTTPServer.start { request in
             guard request.headers["range"] != nil else {

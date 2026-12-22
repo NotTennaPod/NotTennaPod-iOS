@@ -48,10 +48,10 @@ import Testing
     }
 
     @Test func aFactOverTheUnframedBoundIsFramedAndSurvivesARestartMidway() async throws {
-        let long = String(repeating: "A long title for a framed fact. ", count: 40)
-        try await ExchangeWorld.run(feeds: ["/big.xml": (long, "big", 500)]) { world in
+        let long = String(repeating: "A long title for a framed fact. ", count: 160)
+        try await ExchangeWorld.run(feeds: ["/big.xml": (long, "big", 58)]) { world in
             let a = try await world.attach("A")
-            let big = try await Self.subscribed(world, a, "big.xml", title: long, prefix: "big", count: 500)
+            let big = try await Self.subscribed(world, a, "big.xml", title: long, prefix: "big", count: 58)
             let ids = big.episodes.map(\.id).sorted()
             _ = try await a.store.enqueue(ids)
             let entry = try #require(try a.rows("SELECT install_seq, length(fact) FROM ntp_outbox WHERE type = 'queue.add'").first)
@@ -84,7 +84,7 @@ import Testing
             #expect(try a.rows("SELECT count(*) FROM ntp_outbox") == [["0"]])
             let b = try await world.attach("B")
             let expected = try await a.view().queue
-            #expect(expected.count == 500)
+            #expect(expected.count == 58)
             #expect(try await b.view().queue == expected)
         }
     }
@@ -269,6 +269,32 @@ import Testing
             #expect(try a.rows("SELECT kind FROM ntp_attention") == [["rejected"]])
             let log = try await a.engine.logEntries()
             #expect(log.contains { $0.kind == "outcome" && $0.detail.hasPrefix("favorite.set rejected") })
+        }
+    }
+
+    /// The process dies right after the unit that removed most of the queue committed, before its
+    /// safeguard reached the archive. After the relaunch the copy is there, once.
+    @Test func aCrashAfterAQueueRemovingUnitKeepsItsSafeguard() async throws {
+        try await ExchangeWorld.run { world in
+            let (a, c, _, ids, _) = try await ServerExchangeConcurrencyTests.twoPhones(world)
+            _ = try await a.store.enqueue(Array(ids.prefix(4)))
+            await a.exchange()
+            await c.exchange()
+            _ = try await c.store.clearQueue()
+            await c.exchange()
+            await a.run([.pull])
+            await a.engine.setCrashPoint(Self.crashOnce(at: "apply.after"))
+            #expect(await a.engine.run([.apply]).error == "InjectedCrash()")
+            #expect(try await a.store.queue().isEmpty, "the unit committed")
+            try await a.relaunch()
+            await a.exchange()
+            let archive = try ServerArchive(url: try #require(a.location.syncDatabase))
+            let copies = try archive.queueSafeguards()
+            try archive.close()
+            #expect(copies.count == 1, "\(copies.count) copies")
+            let members = copies.first?["episodes"]?.arrayValue ?? []
+            #expect(members.count == 4 && members.allSatisfy { $0["title"]?.stringValue != nil })
+            #expect(try a.rows("SELECT count(*) FROM ntp_pending_safeguards") == [["0"]], "moved into the archive")
         }
     }
 }

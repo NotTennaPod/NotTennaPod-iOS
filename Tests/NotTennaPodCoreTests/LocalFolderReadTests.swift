@@ -102,7 +102,7 @@ struct LocalFolderReadTests {
                 }
             }
             defer { task.cancel(); release.signal() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !entered.withLock({ $0 }) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
             try #require(entered.withLock { $0 })
             task.cancel(); release.signal()
@@ -147,7 +147,7 @@ struct LocalFolderReadTests {
             let invoked = Mutex(false)
             let task = Task { try await documents.read(fileNamed: "a.mp3") { _, _ in invoked.withLock { $0 = true }; return 1 } }
             defer { task.cancel() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !presenter.waiting && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
             try #require(presenter.waiting)
             task.cancel()

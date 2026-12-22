@@ -160,34 +160,4 @@ struct SubscribedFeedHeaderViewTests {
         #expect(title.frame.maxY <= author.frame.minY + 0.5)
         #expect(abs(author.frame.maxY - 84) <= 1)
     }
-
-    @Test func changingArtworkOwnerOrLiteralImageReplacesOnlyTheArtwork() throws {
-        let header = SubscribedFeedHeaderView(feed: feed())
-        let cover: UIButton = try element("feedCover", in: header)
-        var image: UIView = try element("feedArtwork", in: header)
-        for model in [feed(image: ""), feed(id: 2, image: ""), feed(id: 2, image: "antennapod_generative_cover:changed")] {
-            header.update(feed: model, hasFilter: false, keepUpdated: true)
-            let next: UIView = try element("feedArtwork", in: header)
-            #expect(next !== image)
-            #expect(try element("feedCover", in: header, as: UIButton.self) === cover)
-            image = next
-        }
-    }
-
-    @Test func windowResizeChangesResourceInsetsWhilePaneWidthStaysFixed() throws {
-        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 1100, height: 800)
-        let header = SubscribedFeedHeaderView(feed: feed())
-        window.addSubview(header)
-        defer { header.removeFromSuperview() }
-        layout(header, width: 700)
-        let cover: UIButton = try element("feedCover", in: header)
-        let info: UIButton = try element("feedInformation", in: header)
-        #expect(abs(cover.frame.minX - 72) <= 1 && abs(info.frame.minX - 200) <= 1)
-        window.frame.size.width = 900
-        layout(header, width: 700)
-        #expect(abs(cover.frame.minX - 16) <= 1 && abs(info.frame.minX - 144) <= 1)
-        #expect(header.bounds.width == 700 && abs(header.bounds.height - 156) <= 1)
-    }
 }

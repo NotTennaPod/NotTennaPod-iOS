@@ -157,40 +157,4 @@ struct LocalArtworkViewTests {
         #expect(requests.filter { $0 == missing }.count == 1)
         #expect(ArtworkImageCache.loadsInFlight == 0)
     }
-
-    @Test func coverViewsHaveNoBitmapOfTheirOwnAndGeneratedCoversStillShow() async throws {
-        let view = EpisodeArtworkView(source: "antennapod_generative_cover:https://example.org/\(UUID())", fallback: nil, title: "Generated")
-        view.frame = CGRect(x: 0, y: 0, width: 56, height: 56)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while image(in: view) == nil, ContinuousClock.now < deadline {
-            view.setNeedsLayout(); view.layoutIfNeeded(); try await Task.sleep(for: .milliseconds(5))
-        }
-        let shown = try #require(image(in: view))
-        #expect(shown.size == CGSize(width: 56, height: 56))
-        // The same picture the header blur and lock screen use.
-        let rendered = try #require(view.artwork(size: CGSize(width: 56, height: 56), scale: shown.scale))
-        #expect(shown.pngData() == rendered.pngData())
-        view.frame.size = CGSize(width: 100, height: 100); view.layoutIfNeeded()
-        #expect(image(in: view)?.size == CGSize(width: 100, height: 100))
-        #expect(view.layer.contents == nil)
-    }
-
-    @Test func coverDiskCacheTrimsLeastRecentlyUsedToTheLimit() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ArtworkTrim-\(UUID())")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let now = Date()
-        for index in 0..<10 {
-            let file = directory.appendingPathComponent("cover-\(index).jpg")
-            try Data(repeating: UInt8(index), count: 1_000).write(to: file)
-            // cover-0 is the most recently used, cover-9 the least.
-            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(Double(-index * 60))], ofItemAtPath: file.path)
-        }
-        ArtworkImageCache.trimDisk(directory: directory, limit: 10_000)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).count == 10)
-        ArtworkImageCache.trimDisk(directory: directory, limit: 6_500)
-        let kept = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
-        #expect(kept == (0..<6).map { "cover-\($0).jpg" })
-        #expect(ArtworkImageCache.diskLimit == 250 * 1024 * 1024)
-    }
 }

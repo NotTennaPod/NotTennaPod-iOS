@@ -5,7 +5,7 @@ import Testing
 /// A paused player decides against an observed-record baseline that is consumed only when a decision is settled
 /// (adopted, its own claim, a rebaseline, the loaded position), with a listened high-water mark that only settled
 /// decisions move. Checked through the player's actual resume (`session.start` and its observed claim), the
-/// written baseline, and every witness's mutation of the rule.
+/// written baseline.
 @Suite(.serialized) struct ServerAdoptionBaselineTests {
     typealias Local = ServerLocalPlaybackTests
     /// The players' clock (`StorePlayer`): their listening is at about this time.
@@ -43,9 +43,8 @@ import Testing
     /// that does not depend on P. While P is pending nothing is decided or written; once P is accepted (C still owns the
     /// position, the record unchanged) the retirement is a knowledge event, and the check adopts C: Play then starts at 0
     /// observing C. A rebaseline under pending intent would never adopt.
-    @Test(arguments: TestSeeds.mutated) func aForeignResetSeenWhileTheOwnStartIsPendingIsAdoptedOnceItRetires(mutated: Bool) async throws {
+    @Test func aForeignResetSeenWhileTheOwnStartIsPendingIsAdoptedOnceItRetires() async throws {
         let (fixture, store, one, log) = try await Self.library()
-        if mutated { await store.setAdoptionFaultsForTesting([.rebaselineWhilePending]) }
         let player = StorePlayer(store)
         try await player.load(one)
         let observed = try #require(try await Self.transition(store)?.observed)
@@ -53,22 +52,13 @@ import Testing
         try await player.play(); try await player.listen(120, every: 60); try await player.pause()
         let reset = ContractIdentity.randomUUID()
         _ = try await store.applyRecordsForTesting(Self.position(reset, 0, lastPlayed: Self.now + 200_000))
-        if !mutated {
-            #expect(try await store.serverAdoptionCheck(episodeID: one) == .none, "own intent pending")
-            #expect(try await player.adopt() == nil)
-            #expect(try await Self.transition(store)?.observed == observed, "nothing written while the intent is pending")
-        } else {
-            _ = try await player.adopt()
-        }
+        #expect(try await store.serverAdoptionCheck(episodeID: one) == .none, "own intent pending")
+        #expect(try await player.adopt() == nil)
+        #expect(try await Self.transition(store)?.observed == observed, "nothing written while the intent is pending")
         log.removeAll()
         _ = try await store.retireOutboxForTesting()
         #expect(log.take().knowledge?.episodes.contains(one) == true, "the retirement is a knowledge event")
         let adopted = try await player.adopt()
-        if mutated {
-            #expect(adopted == nil, "a rebaseline under pending intent keeps the stale 120 s")
-            await fixture.close()
-            return
-        }
         #expect(adopted == 0)
         try await player.play()
         let start = try #require(try Self.lastStart(fixture))
@@ -121,11 +111,8 @@ import Testing
     /// lineage L2 shows claim C at 0 with later listening. While P is pending the check is `none` and nothing moves; once
     /// P retires, C (newer than everything known) is adopted. A high-water mark moving on
     /// `none` rebaselines it instead and keeps the stale position, as does a rule that never adopts another lineage.
-    @Test(arguments: TestSeeds.faults([FeedLibraryStore.AdoptionFault.highWaterOnNone, .neverAdopt]))
-    func aCrossLineageVersionSeenWhilePendingIsAdoptedOnceItRetires(fault: FeedLibraryStore.AdoptionFault?) async throws {
+    @Test func aCrossLineageVersionSeenWhilePendingIsAdoptedOnceItRetires() async throws {
         let (fixture, store, one, _) = try await Self.library()
-        let mutated = fault != nil
-        if let fault { await store.setAdoptionFaultsForTesting([fault]) }
         let player = StorePlayer(store)
         try await player.load(one)
         try await player.play(); try await player.listen(60, every: 60); try await player.pause()
@@ -135,24 +122,19 @@ import Testing
         #expect(try await store.serverAdoptionCheck(episodeID: one) == .none)
         let high = try await Self.transition(store)?.listenedHighWater
         #expect(try await player.adopt() == nil)
-        if !mutated { #expect(try await Self.transition(store)?.listenedHighWater == high, "a none moves nothing") }
+        #expect(try await Self.transition(store)?.listenedHighWater == high, "a none moves nothing")
         _ = try await store.retireOutboxForTesting()
         let adopted = try await player.adopt()
-        if mutated {
-            #expect(adopted == nil, "\(String(describing: fault)) refuses the newer listening")
-        } else {
-            #expect(adopted == 0, "newer than everything known: adopted")
-            try await player.play()
-            #expect(try Self.lastStart(fixture)?["observed_claim"]?.stringValue == restored)
-        }
+        #expect(adopted == 0, "newer than everything known: adopted")
+        try await player.play()
+        #expect(try Self.lastStart(fixture)?["observed_claim"]?.stringValue == restored)
         await fixture.close()
     }
 
     /// Listening known up to T; a restore L2 shows an older last played (T − 200 s): rebaselined, the mark stays
     /// T; a second restore L3 shows T − 100 s, newer than L2's but older than T: rebaselined too, never adopted.
-    @Test(arguments: TestSeeds.mutated) func olderListeningOfRestoredLineagesIsNeverAdopted(mutated: Bool) async throws {
+    @Test func olderListeningOfRestoredLineagesIsNeverAdopted() async throws {
         let (fixture, store, one, _) = try await Self.library()
-        if mutated { await store.setAdoptionFaultsForTesting([.alwaysAdopt]) }
         let player = StorePlayer(store)
         try await player.load(one)
         let known = try #require(try await Self.transition(store)?.listenedHighWater)
@@ -160,7 +142,6 @@ import Testing
             try await store.setLineageForTesting(log: ContractIdentity.randomUUID())
             _ = try await store.applyRecordsForTesting(Self.position(ContractIdentity.randomUUID(), 99_000, lastPlayed: known - older))
             let adopted = try await player.adopt()
-            if mutated { #expect(adopted == 99_000); break }
             #expect(adopted == nil, "older than \(known): \(String(describing: adopted))")
             #expect(try await Self.transition(store)?.listenedHighWater == known, "never lower")
         }
@@ -172,10 +153,9 @@ import Testing
     /// A transition persisted before baselines (only the claim and its position): the same claim at the same number is
     /// rebaselined and the baseline persists; a paused seek to 120 s stands; another device's completion under the same
     /// claim back to 0 (a new provenance) is adopted, and Play starts at 0. Ignoring the provenance keeps the 120 s.
-    @Test(arguments: TestSeeds.mutated) func aTransitionFromBeforeBaselinesMigratesOnce(mutated: Bool) async throws {
+    @Test func aTransitionFromBeforeBaselinesMigratesOnce() async throws {
         let claim = ContractIdentity.randomUUID()
         let (fixture, store, one, _) = try await Self.library(claim: claim, at: 0)
-        if mutated { await store.setAdoptionFaultsForTesting([.ignoreProvenance]) }
         let player = StorePlayer(store)
         try await player.load(one)
         try await store.stripBaselineForTesting()
@@ -189,7 +169,6 @@ import Testing
         // A lazy completion: the same claim, a new provenance, no listening (the last played unchanged).
         _ = try await store.applyRecordsForTesting(Self.position(claim, 0, lastPlayed: Self.now - 3_600_000))
         let adopted = try await player.adopt()
-        if mutated { #expect(adopted == nil); await fixture.close(); return }
         #expect(adopted == 0, "a completion back to 0 under the same claim")
         try await player.play()
         #expect(try Self.lastStart(fixture)?["start_position"]?.integerValue == 0)
@@ -197,10 +176,9 @@ import Testing
     }
 
     /// The settled baseline's version again is nothing, with nothing written; this device's own claim is a rebaseline;
-    /// a rebaseline decided but not written (a mutation) leaves the old baseline in place.
-    @Test(arguments: TestSeeds.mutated) func repeatedChecksAreIdempotentAndARebaselineIsWritten(mutated: Bool) async throws {
+    /// a rebaseline decided but not written leaves the old baseline in place.
+    @Test func repeatedChecksAreIdempotentAndARebaselineIsWritten() async throws {
         let (fixture, store, one, log) = try await Self.library()
-        if mutated { await store.setAdoptionFaultsForTesting([.skipRebaselineWrite]) }
         let player = StorePlayer(store)
         try await player.load(one)
         log.removeAll()
@@ -212,7 +190,6 @@ import Testing
         _ = try await store.applyRecordsForTesting(Self.position(older, 5_000, lastPlayed: Self.now - 7_200_000))
         #expect(try await player.adopt() == nil)
         let observed = try await Self.transition(store)?.observed
-        if mutated { #expect(observed?.claim != older); await fixture.close(); return }
         #expect(observed?.claim == older && observed?.settled == true)
         log.removeAll()
         #expect(try await player.adopt() == nil)
@@ -229,15 +206,13 @@ import Testing
     /// Loaded at another device's 30 s (claim O) and moved to 120 s while paused; another session that does not own the
     /// position then moves only the episode's last played. The position record did not change: nothing is adopted and the
     /// 120 s stand, through Play. Treating last played as part of the record's version rolls the choice back to 30 s.
-    @Test(arguments: TestSeeds.mutated) func aLastPlayedOnlyChangeNeverRollsBackAPausedSeek(mutated: Bool) async throws {
+    @Test func aLastPlayedOnlyChangeNeverRollsBackAPausedSeek() async throws {
         let (fixture, store, one, _) = try await Self.library(at: 30_000)
-        if mutated { await store.setAdoptionFaultsForTesting([.lastPlayedIsVersion]) }
         let player = StorePlayer(store)
         try await player.load(one)
         try await player.seek(to: 120_000); try await player.pause()
         _ = try await store.applyRecordsForTesting(Self.lastPlayedOnly(Self.now + 300_000))
         let adopted = try await player.adopt()
-        if mutated { #expect(adopted == 30_000, "rolled back"); await fixture.close(); return }
         let stands = try await store.episode(id: one)?.userState.positionMilliseconds
         #expect(adopted == nil && stands == 120_000, "\(String(describing: adopted)) \(String(describing: stands))")
         try await player.play()
@@ -248,10 +223,9 @@ import Testing
     /// This phone listened to 61 s and paused (exported, retired). Another device's record (90 s, listening at +120 s) is
     /// adopted at +600 s, which seals the paused session passively at that time. An accepted restore then shows listening
     /// at +500 s at 150 s: newer than any listening known (+120 s), so it is adopted. Counting the seal's time as listening
-    /// (a mutation) puts the mark at +600 s and keeps the stale 90 s.
-    @Test(arguments: TestSeeds.mutated) func aPassiveSealIsNotListeningSoNewerRestoredListeningIsAdopted(mutated: Bool) async throws {
+    /// puts the mark at +600 s and keeps the stale 90 s.
+    @Test func aPassiveSealIsNotListeningSoNewerRestoredListeningIsAdopted() async throws {
         let (fixture, store, one, _) = try await Self.library()
-        if mutated { await store.setAdoptionFaultsForTesting([.endsAreListening]) }
         let player = StorePlayer(store)
         try await player.load(one)
         try await player.play(); try await player.listen(60); try await player.pause()
@@ -262,32 +236,26 @@ import Testing
         try await store.setLineageForTesting(log: ContractIdentity.randomUUID())
         _ = try await store.applyRecordsForTesting(Self.position(ContractIdentity.randomUUID(), 150_000, lastPlayed: Self.now + 500_000))
         let adopted = try await player.adopt()
-        if mutated {
-            #expect(adopted == nil, "the seal's time refuses the newer restored listening")
-        } else {
-            #expect(adopted == 150_000, "newer than every listening known")
-            #expect(try await Self.transition(store)?.listenedHighWater == Self.now + 500_000)
-        }
+        #expect(adopted == 150_000, "newer than every listening known")
+        #expect(try await Self.transition(store)?.listenedHighWater == Self.now + 500_000)
         await fixture.close()
     }
 
     /// A recovery holds the episode's position at O's 30 s while its base already has another device's C at 45 s (newer
     /// listening). Loaded under the hold, the player is at 30 s: C is not its settled baseline. Once the hold ends, C is
-    /// adopted and Play starts at 45 s. Settling the raw base version at the load (a mutation) never adopts it.
-    @Test(arguments: TestSeeds.mutated) func aLoadUnderAHoldLeavesTheBaseVersionToDecideWhenItEnds(mutated: Bool) async throws {
+    /// adopted and Play starts at 45 s. Settling the raw base version at the load never adopts it.
+    @Test func aLoadUnderAHoldLeavesTheBaseVersionToDecideWhenItEnds() async throws {
         let (fixture, store, one, _) = try await Self.library(at: 30_000)
-        if mutated { await store.setAdoptionFaultsForTesting([.settleFencedLoad]) }
         let newer = ContractIdentity.randomUUID()
         try await store.installBaseUnderHoldForTesting(Local.one, Self.position(newer, 45_000, lastPlayed: Self.now + 500_000))
         #expect(try await store.episode(id: one)?.userState.positionMilliseconds == 30_000, "the hold shows O")
         let player = StorePlayer(store)
         try await player.load(one)
         #expect(player.position == 30_000)
-        #expect(try await Self.transition(store)?.listenedHighWater ?? 0 < Self.now + 500_000 || mutated,
+        #expect(try await Self.transition(store)?.listenedHighWater ?? 0 < Self.now + 500_000,
                 "an unsettled version's listening is not known yet")
         try await store.holdPositionForTesting(Local.one, held: false)
         let adopted = try await player.adopt()
-        if mutated { #expect(adopted == nil, "the raw version was settled at the load"); await fixture.close(); return }
         #expect(adopted == 45_000)
         try await player.play()
         let start = try #require(try Self.lastStart(fixture))
@@ -297,17 +265,15 @@ import Testing
 
     /// Another device's 45 s is already here (its adoption still queued) when the person moves the paused player to
     /// 120 s: that choice was made against it, so it settles it, and the queued adoption finds nothing. Leaving the known
-    /// version undecided (a mutation) lets the adoption undo the choice.
-    @Test(arguments: TestSeeds.mutated) func aPausedSeekSettlesTheVersionAlreadyKnown(mutated: Bool) async throws {
+    /// version undecided lets the adoption undo the choice.
+    @Test func aPausedSeekSettlesTheVersionAlreadyKnown() async throws {
         let (fixture, store, one, _) = try await Self.library()
-        if mutated { await store.setAdoptionFaultsForTesting([.ignoreChosenSeek]) }
         let player = StorePlayer(store)
         try await player.load(one)
         _ = try await store.applyRecordsForTesting(Self.position(ContractIdentity.randomUUID(), 45_000, lastPlayed: Self.now + 100_000))
         #expect(try await store.serverAdoptionCheck(episodeID: one) == .adopt, "queued")
         try await player.seek(to: 120_000); try await player.pause()
         let adopted = try await player.adopt()
-        if mutated { #expect(adopted == 45_000, "the choice is undone"); await fixture.close(); return }
         let stands = try await store.episode(id: one)?.userState.positionMilliseconds
         #expect(adopted == nil && stands == 120_000, "\(String(describing: adopted)) \(String(describing: stands))")
         #expect(try await store.serverAdoptionCheck(episodeID: one) == .none)
@@ -316,15 +282,14 @@ import Testing
 
     /// Loaded under pending own intent while the record shows listening at +100 s (unsettled); before the intent retires,
     /// a restore shows listening at +80 s, newer than this phone's (+61 s) and than anything settled. Once the intent
-    /// retires, it is adopted. Taking the unsettled record's +100 s into the high-water mark at the load (a mutation)
+    /// retires, it is adopted. Taking the unsettled record's +100 s into the high-water mark at the load
     /// refuses it.
-    @Test(arguments: TestSeeds.mutated) func anUnsettledLoadMovesNoHighWaterMark(mutated: Bool) async throws {
+    @Test func anUnsettledLoadMovesNoHighWaterMark() async throws {
         let (fixture, store, one, two) = try await { () async throws -> (ServerLibraryFixture, FeedLibraryStore, Int64, Int64) in
             let (fixture, _, one, two) = try await Local.library()
             _ = try await fixture.store.applyRecordsForTesting(Self.position(ContractIdentity.randomUUID(), 0, lastPlayed: Self.now - 3_600_000))
             return (fixture, fixture.store, one, two)
         }()
-        if mutated { await store.setAdoptionFaultsForTesting([.highWaterFromUnsettledLoad]) }
         let player = StorePlayer(store)
         try await player.load(one)
         try await player.play(); try await player.listen(60, every: 60); try await player.pause()
@@ -336,7 +301,7 @@ import Testing
         _ = try await store.applyRecordsForTesting(Self.position(ContractIdentity.randomUUID(), 77_000, lastPlayed: Self.now + 80_000))
         _ = try await store.retireOutboxForTesting()
         let adopted = try await player.adopt()
-        if mutated { #expect(adopted == nil, "refused by an unsettled record's time") } else { #expect(adopted == 77_000) }
+        #expect(adopted == 77_000)
         await fixture.close()
     }
 

@@ -39,39 +39,6 @@ import Testing
         var sizes: [Int] { lock.withLock { sentSizes } }
     }
 
-    /// A server whose body limit is lower than this library's whole inventory (as the deployed 64 KiB limit is lower
-    /// than a power user's 2,000-entry pages): the recovery finishes in one exchange, every request fits, a refused one
-    /// is followed at once by a smaller one, and every entry is inventoried exactly once.
-    @Test func theInventoryIsSentInRequestsThatFitTheServer() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, ids) = try await Copies.subscribed(world)
-            let b = try await world.device("B")
-            let onB = try await ids.asyncMap { try await Recovery.same($0, from: a, on: b) }
-            let backup = try await world.backUp()
-            for round in 0..<12 {
-                for id in onB { try await b.store.setFavorite(episodeID: id, favorite: round % 2 == 0) }
-            }
-            await b.exchange()
-            await a.close()
-            try await world.restore(backup)
-            let log = InventoryLog(limit: 6 << 10)
-            b.transport.handler = log.handler()
-            let report = await b.exchange()
-            #expect(report.retryAfter == nil && report.recovery == nil, "finished in one exchange: \(report)")
-            #expect(!log.refused.isEmpty, "this library's inventory did not fit one request at first")
-            #expect(log.accepted.count >= 2)
-            #expect(try log.accepted.allSatisfy { try $0.canonicalData().count <= log.limit })
-            let keys = log.accepted.flatMap { body in
-                (body["entries"]?.arrayValue ?? []).map { "\($0["kind"]?.stringValue ?? "")/\($0["op_id"]?.stringValue ?? $0["decision_id"]?.stringValue ?? "")" }
-            }
-            #expect(keys.count == Set(keys).count, "every entry inventoried exactly once")
-            // Protocol 2 inventories what follows the fork (PROTOCOL §17.14): the 60 changes after the backup.
-            #expect(keys.count >= 60)
-            let recovery = try await Recovery.recovery(b)
-            #expect(recovery?.finished == true && recovery?.complete == true)
-        }
-    }
-
     /// The recovery upload requests B sent: their sizes, whether they carried secrets, and those refused (413) above `limit`.
     final class UploadLog: @unchecked Sendable {
         private let lock = NSLock()
@@ -96,11 +63,11 @@ import Testing
     }
 
     /// B's lost changes include a podcast login with a long password, uploaded with its secret beside it (PROTOCOL §6.11).
-    /// With the server's bound at 8 KiB, no upload request is larger, the secret counted (`bounded`); with a proxy refusing
+    /// The inventory goes first, each entry exactly once. With the server's bound at 8 KiB, no upload request is larger, the secret counted (`bounded`); with a proxy refusing
     /// less than the bound says, a `payload_too_large` is followed at once by smaller requests. Either way the recovery
     /// finishes in one exchange, complete, and the login and every change are kept.
     @Test(arguments: [(bounded: true, limit: 8 << 10), (bounded: false, limit: 6 << 10)])
-    func theUploadIsSentInRequestsThatFitTheServerWithItsSecrets(bounded: Bool, limit: Int) async throws {
+    func aRecoveryIsSentInRequestsThatFitTheServer(bounded: Bool, limit: Int) async throws {
         try await ExchangeWorld.run { world in
             let (a, ids) = try await Copies.subscribed(world)
             let b = try await world.device("B")
@@ -109,19 +76,28 @@ import Testing
             let feed = try await b.store.feedID(forEpisode: onB[0])
             let password = String(repeating: "p", count: 3_000)
             try await FeedAuthentication(store: b.store, vault: b.vault).save(.init(username: "user", password: password), feedID: feed)
-            for round in 0..<8 {
+            for round in 0..<12 {
                 for id in onB { try await b.store.setFavorite(episodeID: id, favorite: round % 2 == 0) }
             }
             await b.exchange()
             await a.close()
             try await world.restore(backup)
             if bounded { try await b.store.setServerBounds(["max_request_bytes": .integer(Int64(limit))]) }
-            let log = UploadLog(limit: limit)
-            b.transport.handler = log.handler()
+            let log = UploadLog(limit: limit), inventory = InventoryLog(limit: limit)
+            let uploads = log.handler(), inventories = inventory.handler()
+            b.transport.handler = { method, path, body, server in
+                try await (path == "v1/sync/recovery/inventory" ? inventories : uploads)(method, path, body, server)
+            }
             let report = await b.exchange()
-            #expect(report.error == nil && report.recovery == nil, "finished in one exchange: \(report)")
+            #expect(report.error == nil && report.retryAfter == nil && report.recovery == nil, "finished in one exchange: \(report)")
             #expect(log.requests.count >= 2, "more than one request: \(log.requests)")
             #expect(log.requests.contains { $0.secrets > 0 }, "the login went with its secret")
+            #expect(inventory.accepted.count >= 2 && !inventory.refused.isEmpty, "the inventory did not fit one request at first: \(inventory.refused)")
+            let keys = inventory.accepted.flatMap { body in
+                (body["entries"]?.arrayValue ?? []).map { "\($0["kind"]?.stringValue ?? "")/\($0["op_id"]?.stringValue ?? $0["decision_id"]?.stringValue ?? "")" }
+            }
+            // Protocol 2 inventories what follows the fork (PROTOCOL §17.14): the login and the 60 changes after the backup.
+            #expect(keys.count == Set(keys).count && keys.count >= 61, "every entry inventoried exactly once: \(keys.count)")
             if bounded { #expect(log.refused.isEmpty, "every request fits the server's bound with its secrets: \(log.requests)") }
             else { #expect(!log.refused.isEmpty, "the proxy refused one at first") }
             let recovery = try #require(try await Recovery.recovery(b))

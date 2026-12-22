@@ -348,7 +348,7 @@ import Testing
                 defer { finished.withLock { $0 = true } }
                 return try await access.loadDeferring(episode: episode)
             }
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while server.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
             try #require(server.requests.count == 1)
             load.cancel()
@@ -373,7 +373,7 @@ import Testing
             await loader.setRetireDelay(.zero)
             let access = EpisodeChapterAccess(store: store, loader: loader, proxy: { .init() })
             let leaving = Task { try await access.loadDeferring(episode: episode) }
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while server.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
             let staying = Task { try await access.loadDeferring(episode: episode) }
             while await loader.mediaConsumerCount < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
@@ -449,7 +449,7 @@ import Testing
             let network = try await Network(allowed: [], state: Network.wifi)
             let access = EpisodeChapterAccess(store: store, loader: admittedLoader(network), proxy: { .init() })
             let load = Task { try await access.loadDeferring(episode: episode) }
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while server.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
             try #require(server.requests.count == 1)
             network.monitor.update(Network.cellular); network.monitor.update(Network.wifi)

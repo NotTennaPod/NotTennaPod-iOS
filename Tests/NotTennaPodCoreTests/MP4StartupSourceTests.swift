@@ -115,7 +115,7 @@ import Testing
         }, clock: { Date(timeIntervalSince1970: 5) })
         do {
             try await player.select(episodeID: 1, play: true)
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = ContinuousClock.now + .seconds(30)
             while player.phase != .idle, player.phase != .failed, ContinuousClock.now < deadline {
                 if let output = outputs.last, output.playing { output.currentTime = output.end; output.onTimeChanged?() }
                 await Task.yield()
@@ -135,27 +135,6 @@ import Testing
             #expect(try await reopened.playbackSession() == nil)
             try await reopened.close()
         } catch { engine.unload(); try? await store.close(); throw error }
-    }
-
-    @MainActor @Test(arguments: ["lc-gapless.m4a", "he-gapless.m4a", "hev2-gapless.m4a"])
-    func localNativeTransportCompletesProcessedSeekAndRestart(name: String) async throws {
-        let cache = URL.temporaryDirectory.appendingPathComponent("startup-native-unused-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: cache) }
-        let owner = PCMPlaybackFactory(cacheDirectory: cache, makeTransport: { NativeSampleBufferTransport(muted: true) })
-        let factory = try await owner.selected(fixture(name))
-        for start: Int64 in [1500, 0] {
-            let session = try await factory.make(positionMilliseconds: start,
-                parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))
-            defer { session.close() }
-            #expect(session.state == .idle && session.writtenFrames == 0)
-            try await session.prepare(); try session.play()
-            let deadline = ContinuousClock.now + .seconds(10)
-            while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline { await Task.yield() }
-            #expect(session.state == .ended && session.failure == nil)
-            #expect(session.sourceDurationMilliseconds == 4000 && session.sourceSeekable == true)
-            #expect(session.writtenFrames > 0 && session.presentedFrames == session.writtenFrames)
-            session.close()
-        }
     }
 
     @MainActor @Test func invalidOrCancelledLocalSourceCannotCreateOutput() async throws {

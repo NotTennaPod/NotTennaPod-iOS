@@ -3,8 +3,8 @@ import Testing
 @testable import NotTennaPodCore
 
 /// Concurrent remote changes against pending, rejected and `not_applied` local facts (PROTOCOL §6.8),
-/// with A's displayed state checked after each prefix of the exchange, and PROTOCOL §16 multi-device scenarios 5–13 as
-/// far as the exchange's parts reach (listening facts are written directly).
+/// with A's displayed state checked after each prefix of the exchange, and PROTOCOL §16 multi-device scenarios 8–13
+/// (the listening ones are `ServerPlaybackScenarioTests`').
 @Suite(.serialized) struct ServerExchangeConcurrencyTests {
     typealias Agreement = ServerExchangeAgreementTests
 
@@ -158,72 +158,6 @@ import Testing
 
     // MARK: - Scenarios 5–13 (PROTOCOL §16)
 
-    /// 5. Two phones offline for a day each listen to the same episode: the position is the session that started
-    /// last, and statistics count both.
-    @Test func scenario5TwoOfflinePhonesListenToTheSameEpisode() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, c, _, ids, _) = try await Self.twoPhones(world)
-            // A's session starts first (its clock says two hours ago; causality clamps it to A's last action), C's
-            // later; neither sees the other's.
-            let now = Date()
-            var onA = RemoteSession(store: a.store, episode: ids[0])
-            try await onA.start(at: 0, now: now.addingTimeInterval(-7_200))
-            try await onA.checkpoint(position: 600_000, contribution: 600_000, now: now.addingTimeInterval(-6_600))
-            var onC = RemoteSession(store: c.store, episode: try await Self.same(ids[0], from: a, on: c))
-            try await onC.start(at: 0, now: now.addingTimeInterval(1))
-            try await onC.checkpoint(position: 300_000, contribution: 300_000, now: now.addingTimeInterval(2))
-            await c.exchange()
-            await a.exchange()
-            try await Self.converge(world, [a, c], "scenario 5")
-            let episode = try #require(try await a.store.episode(id: ids[0]))
-            #expect(episode.userState.positionMilliseconds == 300_000, "the session that started last")
-            #expect(episode.userState.playedDurationMilliseconds == 900_000, "both count")
-        }
-    }
-
-    /// 6. An old session keeps sending checkpoints; the newer listening is never rewound.
-    @Test func scenario6AnOldSessionNeverRewindsNewerListening() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, c, _, ids, _) = try await Self.twoPhones(world)
-            var old = RemoteSession(store: c.store, episode: try await Self.same(ids[0], from: a, on: c))
-            try await old.start(at: 0)
-            try await old.checkpoint(position: 60_000, contribution: 60_000)
-            await c.exchange()
-            await a.exchange()
-            var newer = RemoteSession(store: a.store, episode: ids[0])
-            try await newer.start(at: 60_000)
-            try await newer.checkpoint(position: 900_000, contribution: 840_000)
-            await a.exchange()
-            try await old.checkpoint(position: 120_000, contribution: 120_000)
-            await c.exchange()
-            try await Self.converge(world, [a, c], "scenario 6")
-            #expect(try await a.store.episode(id: ids[0])?.userState.positionMilliseconds == 900_000)
-        }
-    }
-
-    /// 7. Paused 10 s from the end on A, replayed from the start on C; later A starts another episode: the episode is
-    /// not marked played (A's lazy finalization lost its claim).
-    @Test func scenario7AStaleFinalizationDoesNotMarkPlayed() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, c, _, ids, _) = try await Self.twoPhones(world)
-            var onA = RemoteSession(store: a.store, episode: ids[0])
-            try await onA.start(at: 0)
-            try await onA.checkpoint(position: 590_000, contribution: 590_000)
-            await a.exchange()
-            await c.exchange()
-            var onC = RemoteSession(store: c.store, episode: try await Self.same(ids[0], from: a, on: c))
-            try await onC.start(at: 0)
-            try await onC.checkpoint(position: 30_000, contribution: 30_000)
-            await c.exchange()
-            try await onA.finalize(completed: true)
-            await a.exchange()
-            try await Self.converge(world, [a, c], "scenario 7")
-            let episode = try #require(try await a.store.episode(id: ids[0]))
-            #expect(episode.userState.playState != .played)
-            #expect(episode.userState.positionMilliseconds == 30_000)
-        }
-    }
-
     /// 8. A removes an episode from the queue while offline C moves it: it is not in the queue, in either order.
     @Test(arguments: [true, false]) func scenario8ARemovalWinsOverAConcurrentMove(removalFirst: Bool) async throws {
         try await ExchangeWorld.run { world in
@@ -283,40 +217,6 @@ import Testing
         }
     }
 
-    /// 10. A unsubscribes while offline C listens to one of its episodes: the podcast is gone everywhere, C's later
-    /// listening is recorded but not applied, and C's player keeps its episode until it leaves it (PROTOCOL §6.8).
-    @Test func scenario10AnUnsubscribeWhileAnotherPhoneListens() async throws {
-        try await ExchangeWorld.run { world in
-            let (a, c, feed, ids, podcast) = try await Self.twoPhones(world)
-            let three = try await a.store.insert(Agreement.fetched(world.url("three.xml"), title: "Three", prefix: "three", count: 3))
-            try await Agreement.waitForCatalog(a, feedID: three.id)
-            await c.exchange()
-            let playing = try await Self.same(ids[0], from: a, on: c)
-            _ = try await c.store.beginPlayback(episodeID: playing)
-            try await c.store.setFavorite(episodeID: playing, favorite: true)
-            await c.exchange()
-            #expect(try await a.store.requestFeedDeletion(feedID: feed.id))
-            await a.exchange()
-            var listening = RemoteSession(store: c.store, episode: playing)
-            try await listening.start(at: 0)
-            try await listening.checkpoint(position: 30_000, contribution: 30_000)
-            await c.exchange()
-            // C's podcast leaves every library-wide read at once; only the player still reads its episode.
-            #expect(try await !c.store.feeds().contains { $0.title == "One" })
-            #expect(try await !c.store.snapshot().feeds.contains { $0.title == "One" })
-            let kept = try #require(try await c.store.episode(id: playing))
-            #expect(!kept.userState.isFavorite && kept.userState.lastPlayedHistoryMilliseconds == nil)
-            let log = try await c.engine.logEntries()
-            #expect(log.contains { $0.kind == "outcome" && $0.detail.contains("not_applied") }, "C's later listening is not applied")
-            // The player leaves the episode: the removal finishes.
-            _ = try await c.store.beginPlayback(episodeID: try await Self.same(three.episodes.map(\.id).min()!, from: a, on: c))
-            await c.exchange()
-            #expect(try await c.store.episode(id: playing) == nil)
-            #expect(try c.rows("SELECT pinned_removal FROM ntp_podcasts WHERE podcast_id = '\(podcast)'") == [["0"]])
-            try await Self.converge(world, [a, c], "scenario 10")
-        }
-    }
-
     /// 11. "Remove all from Inbox" on A does not dismiss an episode filed into the Inbox concurrently.
     @Test func scenario11RemoveAllFromInboxKeepsAConcurrentFiling() async throws {
         try await ExchangeWorld.run { world in
@@ -341,9 +241,31 @@ import Testing
         while clock.now < end {
             await phone.exchange()
             if try await phone.store.feeds().flatMap(\.episodes).filter({ $0.userState.playState == .new }).count >= count { return }
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(10))
         }
         throw HarnessError.server("the server's filing never arrived")
+    }
+
+    /// Remove from Inbox is a dismissal, never an unplayed mark: on an episode that is not new it records nothing, and unsent on a new one
+    /// it does not hide another phone's played mark.
+    @Test func aDismissalNeverUndoesAnotherPhonesPlayedMark() async throws {
+        try await ExchangeWorld.run { world in
+            let (a, c, _, ids, podcast) = try await Self.twoPhones(world)
+            let unsent = try a.rows("SELECT count(*) FROM ntp_outbox")
+            try await a.store.removeEpisodeFromInbox(episodeID: ids[0])
+            #expect(try a.rows("SELECT count(*) FROM ntp_outbox") == unsent, "no fact for an unplayed episode")
+            world.setFeed("/one.xml", ("One", "one", 6))
+            _ = try await a.transport.server.send("POST", "v1/refresh", body: ["podcast_id": .string(podcast)])
+            for phone in [a, c] { try await Self.waitForInbox(phone, count: 1) }
+            let new = try #require(try await a.store.feeds().flatMap(\.episodes).first { $0.userState.playState == .new }?.id)
+            try await a.store.removeEpisodeFromInbox(episodeID: new)
+            try await c.store.markEpisodePlayed(episodeID: try await Self.same(new, from: a, on: c), played: true)
+            await c.exchange()
+            await a.run([.pull, .apply])
+            #expect(try await a.store.episode(id: new)?.userState.playState == .played, "the pending dismissal does not undo it")
+            try await Self.converge(world, [a, c], "dismissed and played")
+            #expect(try await a.store.episode(id: new)?.userState.playState == .played)
+        }
     }
 
     /// 12. A favorite added on A and removed on offline C converge to the later action, in either push order.

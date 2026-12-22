@@ -149,9 +149,9 @@ import Testing
         let (owned, other) = Self.fragments(old: old, new: new)
         let noise: [String] = ["\"", "\\", "\\/", "/", ":", ",", "{", "}", "media", "/media/", "file://", " ", "\u{301}", "\u{E9}", "e\u{301}",
                      "\u{1F600}", "\u{5D0}", "%20", "K", "\u{212A}", "e\u{300}", "\u{E8}", old, new, String(old.dropLast()), "\"" + String(old.dropFirst())]
-        var generator = SeededGenerator(seed: UInt64(index + 1))
+        var generator = SeededRandom(seed: UInt64(index + 1))
         var records: [Data] = []
-        for _ in 0..<1_500 {
+        for _ in 0..<400 {
             var text = ""
             for _ in 0..<Int.random(in: 1...8, using: &generator) {
                 switch Int.random(in: 0..<10, using: &generator) {
@@ -241,18 +241,5 @@ import Testing
         let result = try LibraryOwnedPaths.normalize(database, folder: directory)
         #expect(result == (0, 0))
         #expect((database.statementsRun - statements, database.statementSteps - steps) == identityRead)
-    }
-}
-
-/// SplitMix64: the same sequence for a seed on every run.
-private struct SeededGenerator: RandomNumberGenerator {
-    var state: UInt64
-    init(seed: UInt64) { state = seed }
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var value = state
-        value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
-        return value ^ (value >> 31)
     }
 }

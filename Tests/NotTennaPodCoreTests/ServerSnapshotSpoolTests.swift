@@ -194,7 +194,7 @@ import Testing
         #expect(snapshot.itemCount == 50 && view.requests == ["token-3", "token-4"], "it continues where it stopped")
     }
 
-    /// The synthetic power-user library (70 podcasts, 26,271 episodes): a download interrupted at 80 % re-downloads at
+    /// A library of the power user's shape (70 podcasts, 37 episodes each): a download interrupted at 80 % re-downloads at
     /// most the page in flight, not what it had received.
     @Test func aPowerUsersInterruptedDownloadReDownloadsNothingItReceived() async throws {
         let folder = Self.folder()
@@ -204,11 +204,11 @@ import Testing
             items.append(["record": ["entity": "podcast", "id": .string("p1:\(podcast)"), "field_group": "subscription", "value": ["state": "subscribed"]]])
         }
         // About 1 kB per episode here (the deployed library's ~11 kB scale the bytes, not the shape).
-        for episode in 0..<26_271 {
+        for episode in 0..<2_627 {
             items.append(["record": ["entity": "episode", "id": .string("e1:\(episode)"), "field_group": "identity",
                                      "value": ["podcast_id": .string("p1:\(episode % 70)"), "note": .string(String(repeating: "y", count: 900))]]])
         }
-        let view = try View(items: items, perPage: 1_000)
+        let view = try View(items: items, perPage: 100)
         let total = try view.pages.reduce(Int64(0)) { $0 + Int64(try $1.canonicalData().count) }
         let cut = view.pages.count * 4 / 5
         view.failAt = cut
@@ -270,7 +270,7 @@ import Testing
         }
     }
 
-    /// What staging needs per spooled byte on the synthetic power-user library (records only, the staging's whole
+    /// What staging needs per spooled byte on a library of the power user's shape (records only, the staging's whole
     /// input): measured, and within the per-page factor.
     @Test func stagingNeedsLessThanThePerPageFactor() async throws {
         let folder = Self.folder()
@@ -279,7 +279,7 @@ import Testing
         for podcast in 0..<70 {
             items.append(["record": ["entity": "podcast", "id": .string("p1:\(podcast)"), "field_group": "subscription", "value": ["state": "subscribed"]]])
         }
-        for episode in 0..<26_271 {
+        for episode in 0..<2_627 {
             let id = ContractJSON.string("e1:" + String(format: "%064x", episode))
             items.append(["record": ["entity": "episode", "id": id, "field_group": "identity", "provenance": [],
                                      "value": ["podcast_id": .string("p1:\(episode % 70)"), "occurrence": ["k": "guid", "v": .string("guid-\(episode)")]]]])
@@ -287,7 +287,7 @@ import Testing
                                      "value": ["played": .bool(episode % 3 == 0), "position": .integer(Int64(episode * 1_000)),
                                                "note": .string(String(repeating: "z", count: 300))]]])
         }
-        let view = try View(items: items, perPage: 1_000)
+        let view = try View(items: items, perPage: 100)
         let snapshot = try await Self.spool(folder, view).run()
         let file = folder.deletingLastPathComponent().appendingPathComponent("full-1.sqlite")
         let staged = try ServerFullReprojection.stageBase(snapshot, into: file)

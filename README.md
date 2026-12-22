@@ -86,39 +86,35 @@ If signing reports the App Group as missing, enable `com.apple.ApplicationGroups
 
 ## Testing
 
-Tests find all their inputs in the repository; the server-backed host tests and every UI journey run also need the sibling server and web checkouts and their toolchains ([Test prerequisites](#test-prerequisites)). The UI tests' local fixture servers start and stop automatically through the scheme's test pre- and post-actions (`Tools/test-fixtures.sh`); the view tests' scheme makes the show-notes tests' loopback TLS certificates in its pre-action (`Tools/shownotes-tls-fixture.sh`).
+Two checks, each inside a hard time limit ([TESTING](docs/TESTING.md)):
+
+```sh
+Tools/test-host.sh --changed <base-ref>   # what a change can break, in at most 5 minutes
+Tools/acceptance.sh release               # everything, with the server and the browser client, in at most 60
+```
 
 | Tests | Command | What they cover |
 | --- | --- | --- |
-| Host | `Tools/test-host.sh` | Logic and data on the Mac: feeds, playback processing, storage, Android backup, OPML and HTML interchange |
-| View | `xcodebuild test -project NotTennaPod.xcodeproj -scheme NotTennaPodViewTests -destination 'platform=iOS Simulator,name=<simulator>' -parallel-testing-enabled NO` | Screens, menus and layout, including iPad, Duo and right-to-left |
-| UI journeys | the same command with `-scheme NotTennaPod`, started as `TEST_RUNNER_NTP_FIXTURE_RUN=$(uuidgen) xcodebuild test …` (each invocation names its own run; journeys do not run from Xcode's Test action, [TESTING: UI journey fixtures](docs/TESTING.md#ui-journey-fixtures)) | Flows across screens and relaunches on the iPhone |
+| Host | `Tools/test-host.sh --shards 8` | Logic and data on the Mac: feeds, playback processing, storage, synchronization, Android backup, OPML and HTML interchange |
+| View | `Tools/test-simulators.sh views` | Screens, menus and layout, including iPad, Duo and right-to-left |
+| UI journeys | `Tools/test-simulators.sh journeys` | What needs the running app: relaunches, system sheets, background work, the widget, signing in |
 
-Run `Tools/test-host.sh --changed <base-ref>` for the fast core and affected host suites with short seeds. Add `--list` to preview the selection, including the iPhone views and journeys to check separately. Check iPad and Duo when layout changed. Resolve conflicts and test overlapping changes together. A clean merge needs no separate run. [Test tiers](docs/TESTING.md#test-tiers) covers cross-repository checks and the optional `medium` and `full` runs, which run only on request.
-
-`Tools/test-host.sh` enforces `--no-parallel` inside each process. Add `--shards N` to build once and run whole suites in up to N processes, at most half the cores. The script compiles the product's test seams (`-DNTP_TEST_SEAMS`; a plain `swift test` does not, and the suites that use them do not compile without it), uses the Xcode that `DEVELOPER_DIR` or `xcode-select` selects and restores the exact original `Package.resolved` once every process that could write it has exited, failed and cancelled runs included; when it cannot confirm that, it keeps the original aside and fails instead (see [restoration pending](docs/TESTING.md#the-hub-lifecycle-and-evidence)). It shares a blocking file lock with fixture start/stop/seeding and `Tools/sync-contract-vectors.sh`; active fixture test registrations must finish before a quiet host run or resync. Idle processes without a test registration are recorded and left alone. Run one set of UI journeys at a time on the Mac.
-
-Before shipping, run `Tools/acceptance.sh release --since <last-shipped-ref>` from a normal shell. The pinned server with embedded web, Release build, clean launch, downloaded playback, hub smoke and stopped-server witness always run. The diff selects deeper checks. Use `--only Suite/method --seed <n>` to repeat a failure. `--keep` preserves the [hub data](docs/TESTING.md#the-hub-lifecycle-and-evidence).
-
-The host pass checks sync transactions against the change-set oracle outside work measurements. Scale runs keep CPU and heap checks optimized. Audio changes still need the real-time PCM tests and a [listening check on a real iPhone](docs/TESTING.md#audio-changes). [Overrides](docs/TESTING.md#opt-in-runs-and-overrides) covers manual experiments.
+Tests find all their inputs in the repository. `Tools/simulators.sh` makes the test Simulators once.
 
 ### Test prerequisites
 
-Besides the setup above, the server-backed tests run the NotTennaPod server and web client pinned in `TestSupport/Server/server-version.txt` and `web-version.txt`. `Tools/ntp-server.sh` builds them from archived copies of their checkouts (no checkout is changed), so these apply to the ordinary host and UI tests as well as to the acceptance runs:
+Besides the setup above, the server-backed tests run the NotTennaPod server and web client pinned in `TestSupport/Server/server-version.txt` and `web-version.txt`. `Tools/ntp-server.sh` builds them from archived copies of their checkouts (no checkout is changed), so these apply to the host tests and the UI journeys:
 
 - **Sibling checkouts** of [NotTennaPod-Server](https://github.com/NotTennaPod/NotTennaPod-Server) and [NotTennaPod-Web](https://github.com/NotTennaPod/NotTennaPod-Web) beside this one (`../NotTennaPod-Server`, `../NotTennaPod-Web`), each holding its pinned commit (fetch there if it doesn't). `NTP_SERVER_CHECKOUT` and `NTP_WEB_CHECKOUT` name other locations.
 - **Go 1.26 or later** (the server's `go.mod`). The scripts run `NTP_GO`, by default `<server checkout>/.work/toolchains/go/bin/go`; with Go installed elsewhere (`brew install go`), set `NTP_GO=$(command -v go)`. Go on `PATH` alone is not used.
 - **Node 24 or later** (`brew install node`), and `npm ci` in the web checkout at the pinned commit: the build uses that checkout's `node_modules` only when its `package-lock.json` is the pinned commit's.
-- **Playwright browsers** for the hub's own tests and the acceptance runs: `npx playwright install chromium` in the web checkout for the web actor, or `npx playwright install` for the web client's suites (Chromium, Firefox and WebKit).
-- **The Simulator's Files app opened once**, so its "On My iPhone" storage exists; the UI tests' pre-action seeds it and stops with "open the Files app once" otherwise.
-- **For the separate server and web checks** `ffmpeg` and `ffprobe` 6 or later on `PATH`, with the `aac` and `libopus` encoders (`brew install ffmpeg`), for the server's media acceptance and the web client's player suite, and an `openssl` whose `req` takes `-addext` (1.1.1 or later) for the player suite's HTTPS publisher. The server's [Development](https://github.com/NotTennaPod/NotTennaPod-Server#development) section and the web client's [Testing](https://github.com/NotTennaPod/NotTennaPod-Web#testing) section give the details. The ordinary host and UI tests don't need them.
+- **The Simulator's Files app opened once**, so its "On My iPhone" storage exists; the journeys stop with "open the Files app there once" otherwise.
+- **For the release check**, what the server's and the browser client's own release checks need: `ffmpeg` and `ffprobe` 6 or later with the `aac` and `libopus` encoders, an `openssl` whose `req` takes `-addext`, and `npx playwright install` in the web checkout. Their pages give the details.
 
 | Tests | Need |
 | --- | --- |
 | Host suites that run the pinned server (`Server*`, agreement, recovery, exchange) | The server checkout and Go: plain `Tools/ntp-server.sh` builds the server alone into `.work/ntp-server/<server commit>/` |
-| `HubProxySmokeTests` and every UI journey run (the scheme's pre-action starts the hub) | Both checkouts, Go, Node and `npm ci`: `Tools/ntp-server.sh --with-web` builds the candidate into `.work/ntp-server/<server>+web-<web>/`, and the built web copy goes to `.work/ntp-web/<web commit>/` (`--web-copy` prints it) |
-| The hub's own tests | Both checkouts, Go, Node, `npm ci` and the Playwright browsers |
-| `Tools/acceptance.sh A` | The hub's prerequisites and a [kept journey hub](docs/TESTING.md#acceptance-runs) for the witness |
+| The UI journeys | Both checkouts, Go, Node and `npm ci`: `Tools/ntp-server.sh --with-web` builds the server with the web client into `.work/ntp-server/<server>+web-<web>/` |
 
 A build is cached under those paths and reused while the pins stay the same.
 
@@ -131,12 +127,12 @@ A build is cached under those paths and reused while the pins stay the same.
 | `App/` | The UIKit app |
 | `Widget/`, `WidgetShared/`, `ShareExtension/` | Home Screen widget and Control Center control, share extension |
 | `Tests/` | Host tests and their fixtures |
-| `AppTests/`, `AppUITests/`, `UITestFixtures/`, `ProbeTests/` | View tests, UI journeys and their in-app fixtures, network probes |
+| `AppTests/`, `AppUITests/`, `UITestFixtures/` | View tests, UI journeys and their in-app fixtures |
 | `TestSupport/` | Fixture servers, Android-format test libraries and media used by the tests |
-| `Tools/` | Codec and Cast setup scripts, the fixture-server launcher, the host-test, server-build and acceptance runners |
+| `Tools/` | Codec and Cast setup scripts, the two checks and what they run |
 | `Vendor/` | The codec and Cast SDK, created by the setup in [DEPENDENCIES](docs/DEPENDENCIES.md); not committed |
 
-[ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the main components and data contracts, and [TESTING.md](docs/TESTING.md) the probe tests, the hub and where the test data comes from. [AGENTS.md](AGENTS.md) holds the project guidelines for contributors and coding tools.
+[ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the main components and data contracts, [TESTING.md](docs/TESTING.md) the tests, and [TEST-DATA.md](docs/TEST-DATA.md) where their data comes from. [AGENTS.md](AGENTS.md) holds the project guidelines for contributors and coding tools.
 
 ## Licence
 

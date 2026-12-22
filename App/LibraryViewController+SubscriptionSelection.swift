@@ -115,8 +115,7 @@ extension LibraryViewController {
                 // Enabling asks for notification permission, like the per-feed setting; Android saves without asking.
                 guard on else { self?.saveBulk(.notifications(false), ids: ids); return }
                 Task { [weak self] in
-                    let authorization = NativeNotificationAuthorization()
-                    if await !authorization.isAuthorized() { _ = try? await authorization.request() }
+                    await self?.askToNotify()
                     self?.saveBulk(.notifications(true), ids: ids)
                 }
             }

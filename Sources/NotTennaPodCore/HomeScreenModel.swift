@@ -1,17 +1,5 @@
 import Foundation
 
-#if DEBUG
-/// Test-only mutations of Home, Subscriptions and search kept from patches (`LibraryScreenOtherScreensTests`): Home's
-/// Inbox not patched, a Surprise pick that left not picked again, Classics loaded on every patch, the search matches
-/// not patched, the newest dates not patched, the clock kept on explicit events (return, Shuffle), and the search's
-/// previous result keeping the matches.
-enum OtherScreenFault: Hashable, Sendable {
-    case homeInboxNotPatched, surpriseNotRepicked, classicsOnEveryPatch, searchNotPatched, latestNotPatched, clockKeptOnEvents
-    case searchPreviousKeepsMatches
-}
-nonisolated(unsafe) var otherScreenFaults: Set<OtherScreenFault> = []
-#endif
-
 /// Home's sections (`HomeFragment`) kept from the screens' library patch by patch, so a routine change costs what it
 /// changed, never a scan of the library:
 /// - **Inbox:** the NEW episodes of subscribed podcasts in the Inbox order, an `EpisodeListIndex` (its first two and its
@@ -135,14 +123,8 @@ public struct HomeScreenModel {
     public mutating func apply(_ delta: LibraryMirrorDelta, mirror: LibraryScreenMirror, now date: Date) -> Change {
         var change = Change()
         now = max(now, Self.milliseconds(date))
-        var patchesInbox = true
-#if DEBUG
-        if otherScreenFaults.contains(.homeInboxNotPatched) { patchesInbox = false }
-#endif
-        if patchesInbox {
-            let inboxChange = inbox.apply(delta, mirror: mirror)
-            change.inbox = !inboxChange.isEmpty || !delta.episodes.isEmpty
-        }
+        let inboxChange = inbox.apply(delta, mirror: mirror)
+        change.inbox = !inboxChange.isEmpty || !delta.episodes.isEmpty
         patchContinue(delta, mirror: mirror)
         let before = picks
         var repick: Set<Int64> = []
@@ -179,19 +161,12 @@ public struct HomeScreenModel {
         for (feed, id) in picks where !repick.contains(feed) {
             if !(mirror.episode(id).map { $0.feed.id == feed && candidate($0.episode) } ?? false) { repick.insert(feed) }
         }
-#if DEBUG
-        if otherScreenFaults.contains(.surpriseNotRepicked) { repick = repick.intersection(delta.feedStates) }
-#endif
         for feed in repick.sorted() {
             metrics.candidateRescans += 1
             picks[feed] = pick(feed, mirror: mirror)
         }
         change.surprise = picks != before || !delta.episodes.isEmpty
-        var reloadsClassics = classicsInputsChanged(delta, mirror: mirror)
-#if DEBUG
-        if otherScreenFaults.contains(.classicsOnEveryPatch) { reloadsClassics = true }
-#endif
-        if reloadsClassics {
+        if classicsInputsChanged(delta, mirror: mirror) {
             loadClassics(mirror, now: date)
             change.classics = true
         }
@@ -201,22 +176,14 @@ public struct HomeScreenModel {
     /// The shuffle button: new picks for every podcast at the current time (explicit; Android queries with the time now).
     public mutating func reseed(_ seed: Int32, mirror: LibraryScreenMirror, now date: Date) {
         self.seed = seed
-#if DEBUG
-        if !otherScreenFaults.contains(.clockKeptOnEvents) { now = max(now, Self.milliseconds(date)) }
-#else
         now = max(now, Self.milliseconds(date))
-#endif
         for feed in populations.keys { picks[feed] = pick(feed, mirror: mirror) }
     }
 
     /// Home appears again (`onStart`): its clock moves on, every pick is checked against it (and picked again where it
     /// left), and Classics loads.
     public mutating func appear(mirror: LibraryScreenMirror, now date: Date) {
-#if DEBUG
-        if !otherScreenFaults.contains(.clockKeptOnEvents) { apply(LibraryMirrorDelta(), mirror: mirror, now: date) }
-#else
         apply(LibraryMirrorDelta(), mirror: mirror, now: date)
-#endif
         loadClassics(mirror, now: date)
     }
 

@@ -12,7 +12,7 @@ struct OPMLImportViewTests {
         return view.subviews.lazy.compactMap { find(id, in: $0, as: type) }.first
     }
     private func wait(_ stage: String = "view ready", _ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(predicate(), Comment(rawValue: stage))
     }

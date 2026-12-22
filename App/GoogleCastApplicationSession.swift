@@ -19,9 +19,6 @@ import GoogleCast
     private var groupDevices: [String: GCKMultizoneDevice] = [:]
     private var groupStatusRequest: (any CastRequestCancellation)?
     private lazy var discoveryActivity = CastDiscoveryActivity(manager: context.discoveryManager)
-    #if DEBUG
-    var testingEmptyDiscovery = false
-    #endif
     /// Google's Default Media Receiver (`kGCKDefaultMediaReceiverApplicationID`). Android uses AntennaPod's own registered
     /// receiver `BEBC1DB1`; NotTennaPod does not use AntennaPod's receiver.
     static let applicationID = "CC1AD845"
@@ -74,9 +71,6 @@ import GoogleCast
         return status.mediaInformation != nil || (status.playerState != .idle && status.playerState != .unknown)
     }
     func makeDiscovery() -> any CastDeviceDiscovery {
-        #if DEBUG
-        if testingEmptyDiscovery { return EmptyCastTestDiscovery() }
-        #endif
         return GoogleCastDeviceDiscovery(manager: context.discoveryManager, sessions: context.sessionManager, activity: discoveryActivity)
     }
     func end(stopReceiver: Bool) -> Bool { context.sessionManager.endSessionAndStopCasting(stopReceiver) }

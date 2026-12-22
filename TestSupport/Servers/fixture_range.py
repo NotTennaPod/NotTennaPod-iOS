@@ -1,9 +1,4 @@
-"""What the fixture servers' byte-range parsing has in common (the list-inbox, gpodder.net and Nextcloud fixtures and
-the hub's publisher): a single `bytes=` range, and the span its two parts ask of the media. How each server splits the
-range into those parts is its own and stays with it: the publisher reads `bytes=N` as `bytes=N-`, the list-inbox
-fixture and the publisher trim spaces around the range, the gpodder.net and Nextcloud fixtures do not (a space is then
-part of a number, and refused). `hub/tests/test_fixture_ranges.py` checks the spans and each server's answer to a range
-it serves, one it cannot and a ranged HEAD."""
+"""A single `bytes=` range, and the span its two parts ask of the media (the gpodder.net and Nextcloud fixtures)."""
 
 from __future__ import annotations
 

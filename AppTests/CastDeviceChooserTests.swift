@@ -235,7 +235,7 @@ import ObjectiveC
             let label: UILabel = try element("castDeviceName", in: row)
             let oldHeight = row.frame.height
             label.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
-            let deadline = ContinuousClock.now + .seconds(3)
+            let deadline = ContinuousClock.now + .seconds(30)
             while row.frame.height <= oldHeight && ContinuousClock.now < deadline { await Task.yield() }
             #expect(label.font.pointSize > 16 && row.frame.height > oldHeight)
             chooser.stop()

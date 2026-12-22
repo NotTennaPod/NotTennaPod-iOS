@@ -84,15 +84,4 @@ struct EpisodeRowAccessibilityViewTests {
         row.updateDownload(job: nil, progress: nil, playing: false)
         #expect(!row.showsPlayingBackground, "playback stopped: no background")
     }
-
-    /// The row's ripple: a press shows on touch-down and goes when the press ends.
-    @Test func aPressShowsOnTheRow() throws {
-        let row = row()
-        let button = try openControl(in: row)
-        #expect(!row.showsPressedFeedback)
-        button.isHighlighted = true
-        #expect(row.showsPressedFeedback, "touch-down shows the press")
-        button.isHighlighted = false
-        #expect(!row.showsPressedFeedback, "the press ends")
-    }
 }

@@ -138,9 +138,6 @@ public struct LibrarySearchMatches: @unchecked Sendable {
     @discardableResult
     public mutating func apply(episodes: Set<Int64>, resetFeeds: Set<Int64>, feeds changedFeeds: Set<Int64>,
                                mirror: LibraryScreenMirror, text: ((Set<Int64>, [String]) throws -> Set<Int64>?)? = nil) -> Bool {
-#if DEBUG
-        if otherScreenFaults.contains(.searchNotPatched) { return false }
-#endif
         var changed = false
         var ids = episodes
         for feed in resetFeeds { for episode in mirror.feed(feed)?.episodes ?? [] { ids.insert(episode.id) } }

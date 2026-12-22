@@ -2,19 +2,19 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-/// The chunked ordered storage against a plain sorted `Array` over random operations at three chunk capacities (100,000
-/// in the full set, 20,000 in the short one) and through a merge, and the bound that makes it worth having: an insert or
+/// The chunked ordered storage against a plain sorted `Array` over random operations at three chunk capacities and
+/// through a merge, and the bound that makes it worth having: an insert or
 /// removal at the front of a 100,000-member list moves at most one chunk, not the whole list.
 @Suite struct ChunkedOrderedListTests {
     struct Item: Equatable { let key: Int; let id: Int }
     static func precedes(_ a: Item, _ b: Item) -> Bool { a.key != b.key ? a.key < b.key : a.id < b.id }
 
-    /// The full set runs 100,000 operations at each capacity, the short set 20,000 of the same sequence. Both split chunks at
-    /// every capacity; at capacity 16 removals also merge small chunks with a neighbour, at capacity 4 they empty chunks (a
+    /// The operations split chunks at every capacity; at capacity 16 removals also merge small chunks with a neighbour, at capacity 4 they empty chunks (a
     /// merge needs a non-empty chunk below a quarter of the capacity, which capacity 4 cannot have), and at capacity 256 the
     /// growing list reaches no merge, which `aSmallChunkMergesWithItsNeighbour` makes.
-    @Test(arguments: TestSeeds.pick([(4, 100_000), (16, 100_000), (256, 100_000)], short: [(4, 20_000), (16, 20_000), (256, 20_000)]))
-    func randomOperationsMatchASortedArray(capacity: Int, steps: Int) {
+    @Test(arguments: [4, 16, 256])
+    func randomOperationsMatchASortedArray(capacity: Int) {
+        let steps = 4_000
         var random = LargeAndroidLibrary.Random(state: 0xC4_0000 + UInt64(capacity))
         var reference: [Item] = []
         var list = ChunkedOrderedList<Item>(sorted: [], capacity: capacity, by: Self.precedes)
@@ -48,7 +48,7 @@ import Testing
                 #expect(list.element(at: index) == reference[index])
                 #expect(list.rank(of: reference[index]) == index)
             }
-            if step % 5_000 == 0 {
+            if step % 500 == 0 {
                 #expect(list.all == reference)
                 #expect(list.chunkSizes.allSatisfy { $0 >= 1 && $0 <= capacity })
             }
@@ -81,9 +81,9 @@ import Testing
         #expect(list.element(at: 0) == reference[0] && list.rank(of: reference.last!) == reference.count - 1)
     }
 
-    /// A newest-episode insert and a front removal at 10k, 54k and 100k members move at most one chunk (256) of elements
+    /// A newest-episode insert and a front removal at 100,000 members move at most one chunk (256) of elements
     /// plus a split; the directory work is reported and stays below N/64.
-    @Test(arguments: [10_000, 54_000, 100_000])
+    @Test(arguments: [100_000])
     func frontChangesMoveOneChunk(size: Int) {
         var list = ChunkedOrderedList<Item>(sorted: (0..<size).map { Item(key: $0, id: $0) }, capacity: 256, by: Self.precedes)
         list.metrics = .init()

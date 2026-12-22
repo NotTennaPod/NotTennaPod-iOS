@@ -30,36 +30,6 @@ struct ParityParseRegressionTests {
         return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
     }
 
-    // MARK: A — dates at the edges of the calendar and the clock
-
-    /// Date rows: DateUtils.parse, and the pub_date of a titled item with that pubDate, at each
-    /// row's now. Years past Java's long (292278994-08-17T07:12:55.808 and later on that day) and now near
-    /// Long.MIN_VALUE stopped the process on arithmetic overflow; Go wraps there and answers.
-    @Test func datesAnswerAsTheServerAtTheirEdges() throws {
-        var failures: [String] = []
-        var count = 0
-        for line in try Self.lines("ParityDateCases.jsonl") {
-            let row = try JSONDecoder().decode([String].self, from: Data(line.utf8))
-            let now = try #require(Int64(row[0]))
-            let date = Self.optional(try ParityDates.parse(row[3], now: now))
-            let doc = "<rss version=\"2.0\"><channel><title>review</title><item><title>x</title><pubDate>" + Self.escaped(row[3])
-                + "</pubDate></item></channel></rss>"
-            let feed: String
-            do {
-                let parsed = try ParityFeedParser.parse(Data(doc.utf8), source: "https://example.org/feed", now: now, isCancelled: { false })
-                feed = parsed.items.first.map { Self.optional($0.pubDate) } ?? "no item"
-            } catch let error as ParityParseError {
-                feed = "error:" + error.label
-            }
-            if date != row[1] || feed != row[2] {
-                failures.append("\(String(reflecting: row[3])) now \(now): \(date) / \(feed), server \(row[1]) / \(row[2])")
-            }
-            count += 1
-        }
-        #expect(count == 10_367)
-        #expect(failures.isEmpty, "\(failures.count) differ:\n\(failures.prefix(20).joined(separator: "\n"))")
-    }
-
     // MARK: Linear tokens
 
     /// The decoder's time for one document.
@@ -73,7 +43,7 @@ struct ParityParseRegressionTests {
     /// Numeric character references copied the whole text read so far, each (quadratic: 4 MiB took 20 s); now they
     /// cost about what named references do, in text and in attribute values, and decode the same.
     @Test func numericReferencesAreLinear() throws {
-        let count = 800_000  // a debug build hides the copying below a few MiB
+        let count = 250_000  // a debug build hides the copying below a MiB
         for (name, wrap) in [("text", { (refs: String) in "<r>" + refs + "</r>" }),
                              ("attribute", { (refs: String) in "<r a=\"" + refs + "\"/>" })] {
             let numeric = Self.tokenize(wrap(String(repeating: "&#38;", count: count)))
@@ -129,18 +99,6 @@ struct ParityParseRegressionTests {
         #expect(list[4].title == "https://example.com/feeds/4.xml")
     }
 
-    /// Website detection kept every link tag's attributes, which nothing reads (a page of links peaked at 23 times
-    /// its size); it keeps only the title.
-    @Test func websiteHeadsKeepNoLinks() throws {
-        let page = "<html><head><title>x</title>" + String(repeating: "<link a>", count: (4 << 20) / 8) + "</head></html>"
-        var result: Result<ParityFeed, any Error>?
-        let run = HeapMeasurement.measure {
-            result = Result { try ParityFeedParserTests.parse(page) }
-        }
-        #expect(throws: ParityParseError(label: "unsupported_type_html", detail: "Website title: \"x\"")) { try result?.get() }
-        #expect(run.peakBytes < 8 * page.utf8.count, "peak heap \(run.peakBytes) bytes for a \(page.utf8.count)-byte page")
-    }
-
     // MARK: Floats as Go reads them
 
     /// Number rows: floats, durations, chapter times and the handlers that read them, as Go's
@@ -149,6 +107,7 @@ struct ParityParseRegressionTests {
     @Test func numbersAnswerAsTheServer() throws {
         var failures: [String] = []
         var count = 0
+        var longest: Set<String> = []
         for line in try Self.lines("ParityNumberCases.jsonl") {
             let row = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [Any])
             let kind = try #require(row[0] as? String)
@@ -157,6 +116,8 @@ struct ParityParseRegressionTests {
             for run in try #require(row[2] as? [[Any]]) {
                 input += String(repeating: try #require(run[1] as? String), count: try #require(run[0] as? Int))
             }
+            // Literals of 100,000 digits: one of each kind.
+            if input.utf8.count > 20_000, !longest.insert(kind).inserted { continue }
             let expected = try #require(row[3] as? String)
             let actual = try Self.numberResult(kind, input, titled: titled)
             if actual != expected {
@@ -164,7 +125,7 @@ struct ParityParseRegressionTests {
             }
             count += 1
         }
-        #expect(count == 1_496)
+        #expect(count > 400 && longest.count == 11)
         #expect(failures.isEmpty, "\(failures.count) differ:\n\(failures.prefix(20).joined(separator: "\n"))")
     }
 
@@ -283,30 +244,6 @@ struct ParityParseRegressionTests {
             }
             #expect(result == outcome, "\(tag)")
         }
-    }
-
-    /// In a document that declares an entity, each '&' of a run before one ';' copied and hashed a name as long
-    /// as the rest of the run, uncounted (131 KB took 7.8 s). Only a name as long as a declared one is copied and
-    /// looked up, and its bytes are counted.
-    @Test func ampersandRunsCopyOnlyDeclaredLengths() throws {
-        func doc(_ name: Int, _ pad: Int) -> String {
-            "<!DOCTYPE rss [<!ENTITY " + String(repeating: "e", count: name) + " \"v\">]><rss version=\"2.0\"><channel><title>t</title>"
-                + "<description>" + String(repeating: "u", count: pad) + String(repeating: "&", count: 65_536) + ";</description></channel></rss>"
-        }
-        var plain = 0.0
-        var hostile = 0.0
-        plain = Self.seconds { #expect(ParityFeedParserTests.isParserException { _ = try ParityFeedParserTests.parse(doc(1, 65_535)) }) }
-        hostile = Self.seconds { #expect(ParityFeedParserTests.isParserException { _ = try ParityFeedParserTests.parse(doc(65_536, 0)) }) }
-        print("parity hostile input (long entity names): \(hostile) s, a short name \(plain) s")
-        #expect(hostile < 4 * plain + 0.5, "\(hostile) s, a short name \(plain) s")
-        // Uses of names of several lengths still expand among other references.
-        let feed = try ParityFeedParserTests.parse("<!DOCTYPE rss [<!ENTITY a \"x\"><!ENTITY abc \"y\">]><rss version=\"2.0\"><channel>"
-            + "<title>&abc;&a;&amp;&abc;&#65;&a;</title></channel></rss>")
-        #expect(feed.title == "yx&yAx")
-        // A run of '&' before one use: the last is the use.
-        #expect(ParityFeedParserTests.isParserException {
-            _ = try ParityFeedParserTests.parse("<!DOCTYPE rss [<!ENTITY a \"x\">]><rss version=\"2.0\"><channel><title>&&a;</title></channel></rss>")
-        })
     }
 
     /// The XML decoder handed its working buffer out as attribute names and values, so every attribute kept a

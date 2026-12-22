@@ -665,7 +665,7 @@ struct PlayerWidgetPlaybackTests {
                 if duration == 0 {
                     #expect(ticks == 8 && positions == 0, "\(ticks) \(positions)")
                 } else {
-                    let deadline = ContinuousClock.now + .seconds(5)
+                    let deadline = ContinuousClock.now + .seconds(30)
                     while positions < 8, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
                     #expect(ticks == 0 && positions == 8, "\(ticks) \(positions)")
                 }

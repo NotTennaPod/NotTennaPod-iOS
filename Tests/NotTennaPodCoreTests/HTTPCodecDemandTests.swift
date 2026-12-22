@@ -6,7 +6,7 @@ import Testing
 @MainActor @Suite(.serialized)
 struct HTTPCodecDemandTests {
     private func wait(_ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try !(await condition()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         try #require(try await condition())
     }

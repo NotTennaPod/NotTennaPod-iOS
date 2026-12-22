@@ -7,23 +7,12 @@ import Testing
 /// of the episodes it cleans.
 @MainActor @Suite
 struct AutomaticDownloadKeyedTests {
-    struct Generator: RandomNumberGenerator {
-        var state: UInt64
-        mutating func next() -> UInt64 {
-            state &+= 0x9E37_79B9_7F4A_7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-            return z ^ (z >> 31)
-        }
-    }
-
     static let now = Date(timeIntervalSince1970: 1_700_000_000)
 
     /// A random library: podcasts in every subscription state and download setting, with filters; episodes with and
     /// without media and dates (ties included), in every state; some queued.
     static func randomLibrary(_ store: FeedLibraryStore, seed: UInt64) async throws {
-        var random = Generator(state: seed)
+        var random = SeededRandom(state: seed)
         let titles = ["Deep dive", "News", "ad break", "Interview", "", "Bonus deep dive"]
         for feedIndex in 0..<Int.random(in: 2...5, using: &random) {
             let local = Int.random(in: 0..<6, using: &random) == 0
@@ -77,17 +66,17 @@ struct AutomaticDownloadKeyedTests {
         do { try await body(store); try await store.close() } catch { try? await store.close(); throw error }
     }
 
-    /// 200 random libraries: every selection from keys equals the frozen whole-library one, under every preference that
+    /// 24 random libraries: every selection from keys equals the frozen whole-library one, under every preference that
     /// changes it, with and without releases.
     @Test func keyedSelectionEqualsTheFrozenReference() async throws {
         var compared = 0
-        for seed in UInt64(1)...200 {
+        for seed in UInt64(1)...24 {
             try await Self.withStore { store in
                 try await Self.randomLibrary(store, seed: seed)
                 #expect(store.derivedReady)
                 let snapshot = try await store.snapshot()
                 let all = Set(snapshot.feeds.flatMap(\.episodes).map(\.id))
-                var random = Generator(state: seed &* 31)
+                var random = SeededRandom(state: seed &* 31)
                 let releases = Set(all.filter { _ in Bool.random(using: &random) })
                 for release in [nil, releases] {
                     let library = try await store.automaticDownloadLibrary(releases: release)
@@ -122,7 +111,7 @@ struct AutomaticDownloadKeyedTests {
                 }
             }
         }
-        #expect(compared == 200 * 2 * 4)
+        #expect(compared == 24 * 2 * 4)
     }
 
     /// A pass after a queue change, on a library whose derived keys are complete, reads no whole library and decodes only

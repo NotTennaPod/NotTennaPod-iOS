@@ -25,7 +25,7 @@ final class ShownotesFixtureServer: @unchecked Sendable {
             let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent(".work/test-fixtures/shownotes-tls")
             guard let data = try? Data(contentsOf: folder.appendingPathComponent("\(name).p12")) else {
-                throw FixtureMissing(description: "Run the view tests through their scheme (its pre-action runs Tools/shownotes-tls-fixture.sh)")
+                throw FixtureMissing(description: "Run the view tests with Tools/test-simulators.sh, which runs Tools/shownotes-tls-fixture.sh")
             }
             var items: CFArray?
             let status = SecPKCS12Import(data as CFData, [kSecImportExportPassphrase as String: "fixture"] as CFDictionary, &items)
@@ -48,7 +48,7 @@ final class ShownotesFixtureServer: @unchecked Sendable {
         fileprivate let body: Data
         private let state = Mutex(State())
         private struct State {
-            var accepted = 0, acceptedAtMark: Int?, disconnected = false, writeFailed = false, complete = false
+            var accepted = 0, disconnected = false, writeFailed = false, complete = false
         }
         fileprivate init(path: String, connection: NWConnection, body: Data) {
             self.path = path; self.connection = connection; self.body = body
@@ -58,9 +58,6 @@ final class ShownotesFixtureServer: @unchecked Sendable {
         var disconnected: Bool { state.withLock { $0.disconnected } }
         var writeFailed: Bool { state.withLock { $0.writeFailed } }
         var complete: Bool { state.withLock { $0.complete } }
-        /// Bytes accepted since `mark()`.
-        var acceptedSinceMark: Int { state.withLock { $0.accepted - ($0.acceptedAtMark ?? $0.accepted) } }
-        func mark() { state.withLock { $0.acceptedAtMark = $0.accepted } }
         fileprivate func accept(_ count: Int) { state.withLock { $0.accepted += count } }
         fileprivate func disconnect() { state.withLock { $0.disconnected = true } }
 

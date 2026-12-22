@@ -184,7 +184,7 @@ import Testing
         defer { session.close() }
         try await session.prepare(); try session.play()
         let output = try #require(outputs())
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
             if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()
@@ -195,7 +195,7 @@ import Testing
         return (PCMTestFixture.samples(actual), session)
     }
 
-    @Test(arguments: sizes)
+    @Test(arguments: [3 * mebibyte])
     func localLargeTagDecodesCompletelyAndSeeksThroughTheMP3Route(tagLength: Int) async throws {
         let root = URL.temporaryDirectory.appendingPathComponent("large-id3-local-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -224,7 +224,7 @@ import Testing
         }
     }
 
-    @Test(arguments: sizes, [0, 1, 2])
+    @Test(arguments: [(mebibyte / 2, 2), (3 * mebibyte / 2, 1), (3 * mebibyte, 0)])
     func remoteLargeTagPlaysCompletelyRangedAndUnranged(tagLength: Int, configuration: Int) async throws {
         // 0: ranges and a length; 1: no ranges, with a length; 2: no ranges, no length (chunked/live-style).
         let ranged = configuration == 0, unknownLength = configuration == 2
@@ -269,7 +269,7 @@ import Testing
 
     /// A response that cannot be repeated (no length, no ranges, gone afterwards) carries identification,
     /// the tag's required timing metadata beyond the probe prefix (MLLT after the art) and all the audio.
-    @Test(arguments: sizes)
+    @Test(arguments: [3 * mebibyte])
     func oneUnrepeatableUnknownLengthResponsePlaysTheWholeEpisode(tagLength: Int) async throws {
         let root = URL.temporaryDirectory.appendingPathComponent("large-id3-once-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

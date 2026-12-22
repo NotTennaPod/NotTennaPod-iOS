@@ -27,7 +27,7 @@ struct EpisodePagerViewTests {
     }
     private func wait(_ message: String = "", sourceLocation: SourceLocation = #_sourceLocation,
                       _ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try await !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try await condition(), "\(message)", sourceLocation: sourceLocation)
     }

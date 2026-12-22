@@ -9,7 +9,7 @@ import Testing
 /// stream restarts at zero with the same speed and skip-silence choice, and the listening time of the first period is
 /// counted exactly once (saved, and in the new session's baseline). The buffered (FFmpeg) route reaches its
 /// source's restart once its producer ends the period and its reader forwards the retry change.
-@MainActor @Suite(.serialized) struct PCMBufferedDeferredRetryTests {
+@MainActor @Suite(.serialized, .shortStreamingWaits) struct PCMBufferedDeferredRetryTests {
     @MainActor private final class Output: PCMVolumePresentationTransport {
         var currentTime = CMTime.zero
         var onTimeChanged: (@MainActor () -> Void)?
@@ -31,7 +31,7 @@ import Testing
             currentTime = CMTime(value: endFrame, timescale: 48000); onTimeChanged?()
         }
     }
-    private func wait(_ seconds: Int = 20, _ condition: () async throws -> Bool) async throws -> Bool {
+    private func wait(_ seconds: Int = 30, _ condition: () async throws -> Bool) async throws -> Bool {
         let end = ContinuousClock.now + .seconds(seconds)
         repeat {
             if try await condition() { return true }
@@ -40,8 +40,10 @@ import Testing
         return try await condition()
     }
 
-    @Test(.timeLimit(.minutes(2)), arguments: [false, true])
-    func liveOpusDropWhilePausedPlaysBufferedAudioThenRestarts(skipSilence: Bool) async throws {
+    @Test(.timeLimit(.minutes(2))) func liveOpusDropWhilePausedPlaysBufferedAudioThenRestarts() async {
+        await sideBySide([false, true]) { try await liveOpusDropWhilePausedPlaysBufferedAudioThenRestarts(skipSilence: $0) }
+    }
+    private func liveOpusDropWhilePausedPlaysBufferedAudioThenRestarts(skipSilence: Bool) async throws {
         do {
             let bytes = try Data(contentsOf: #require(Bundle.module.url(forResource: "tone-opus.ogg", withExtension: nil, subdirectory: "Fixtures/StreamingFormats")))
             let count = Mutex(0), disconnected = Mutex(0)

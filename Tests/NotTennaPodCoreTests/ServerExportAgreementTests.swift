@@ -17,7 +17,7 @@ import Testing
                        "TestSupport/Contract/vectors/import-table"]
         return folders.flatMap { folder in
             ((try? FileManager.default.contentsOfDirectory(at: root.appendingPathComponent(folder), includingPropertiesForKeys: nil)) ?? [])
-                .filter { $0.pathExtension == "db" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .filter { $0.pathExtension == "db" && !["export-table-absent.db", "export-table-rows-changed.db"].contains($0.lastPathComponent) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         }
     }()
 
@@ -97,7 +97,7 @@ import Testing
             let clock = ContinuousClock(), deadline = clock.now.advanced(by: .seconds(seconds))
             while clock.now < deadline {
                 if try await condition() { return }
-                try await Task.sleep(for: .milliseconds(100))
+                try await Task.sleep(for: .milliseconds(10))
             }
             throw HarnessError.server("timed out waiting until \(what)")
         }

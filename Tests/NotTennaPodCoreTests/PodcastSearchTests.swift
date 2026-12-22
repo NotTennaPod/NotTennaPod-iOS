@@ -62,7 +62,7 @@ private actor DirectoryRequests {
         let gate = DirectoryResponseGate()
         let client = PodcastSearchClient(send: { request in await gate.send(request) })
         let operation = Task { try await client.search("cancel") }
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while await gate.count < 2, ContinuousClock.now < deadline { await Task.yield() }
         #expect(await gate.count == 2)
         operation.cancel()
@@ -140,7 +140,7 @@ private actor OnlineSearchGate {
 }
 @MainActor @Suite struct OnlineSearchSessionTests {
     private func wait(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(await predicate()), ContinuousClock.now < deadline { await Task.yield() }
         #expect(await predicate())
     }

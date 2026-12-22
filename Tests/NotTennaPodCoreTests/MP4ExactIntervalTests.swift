@@ -43,7 +43,7 @@ import Testing
                 return (decoder, packet.frameCount)
             } catch { await decoder.cancel(); throw error }
         }
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !first.withLock({ $0 }), ContinuousClock.now < deadline { await Task.yield() }
         // The final byte is deliberately withheld. Known total size does not
         // establish materialized input or authorize waiting for whole-file EOF.

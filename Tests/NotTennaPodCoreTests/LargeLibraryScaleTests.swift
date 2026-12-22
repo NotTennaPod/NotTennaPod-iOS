@@ -8,35 +8,32 @@ import Testing
 ///
 /// The library is generated deterministically in Android's own schema (`LargeAndroidLibrary`); expected
 /// orders and counts come from the generated rows. Budgets are human-scale for this debug host build;
-/// the mounted lists' budgets on the Simulator are in `LargeLibraryViewTests`. The full set only (FULL): the small
-/// interchange oracles run per change.
-@Suite(.serialized, .enabled(if: TestSeeds.full, "a 50,000-episode library: the full set"))
+/// the mounted lists' budgets on the Simulator are in `LargeLibraryViewTests`.
 struct LargeLibraryScaleTests {
     private func temp() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GapRobustScale-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
+    /// The processor time `body` takes: what it would keep a person waiting, however busy the Mac is with other tests.
     private func timed<T>(_ body: () async throws -> T) async rethrows -> (T, Duration) {
-        let start = ContinuousClock.now
+        let start = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
         let value = try await body()
-        return (value, ContinuousClock.now - start)
+        return (value, .nanoseconds(Int64(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - start)))
     }
-    /// Generates and restores the library as the Database import does (validated private copy, then one install).
-    private func restored(in directory: URL) async throws -> (LargeAndroidLibrary.Summary, FeedLibraryStore, Duration) {
-        let backup = directory.appendingPathComponent("Antennapod.db")
-        let summary = try LargeAndroidLibrary.write(to: backup)
+    /// One library, as large as a heavy listener's: restored as the Database import does (a validated private copy, then
+    /// one install), opened, searched, exported and imported again, changed and refreshed.
+    @Test func aLargeLibraryStaysCompleteAndQuick() async throws {
+        let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
+        let original = directory.appendingPathComponent("Antennapod.db")
+        var shape = LargeAndroidLibrary.Shape()
+        shape.queue = 30 // What a patch reads of the queue follows its length, which is not the library's size.
+        let summary = try LargeAndroidLibrary.write(to: original, shape: shape)
         let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
-        let (_, elapsed) = try await timed {
-            let library = try AndroidDatabaseRestore.read(backup, staging: directory.appendingPathComponent("staging"))
+        let (_, restore) = try await timed {
+            let library = try AndroidDatabaseRestore.read(original, staging: directory.appendingPathComponent("staging"))
             try await store.installRestoredLibrary(library, carrying: try await store.restoreCarryOver())
         }
-        return (summary, store, elapsed)
-    }
-
-    @Test func restoredLargeLibraryListsAndSearchAreCompleteAndQuick() async throws {
-        let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
-        let (summary, store, restore) = try await restored(in: directory)
         #expect(restore < .seconds(20), "restore took \(restore)")
         let (snapshot, load) = try await timed { try await store.snapshot() }
         #expect(load < .seconds(3), "library load took \(load)")
@@ -84,12 +81,24 @@ struct LargeLibraryScaleTests {
         #expect(common.episodes.count == 300, "source cap")
         #expect(rareTime < .seconds(1) && commonTime < .seconds(2), "search took \(rareTime), \(commonTime)")
         print("GAP-ROBUST timing: search rare \(rareTime), common \(commonTime)")
-        try await store.close()
-    }
 
-    @Test func largeLibraryExportsAndRefreshMergeCompleteInSeconds() async throws {
-        let directory = try temp(); defer { try? FileManager.default.removeItem(at: directory) }
-        let (summary, store, _) = try await restored(in: directory)
+        // A search superseded while it scans every episode's text stops at once, and the next one is answered.
+        let bulk = try await store.readers().bulk, token = LibraryReader.Token(), scanning = "e_ a_ o_ i_ n_"
+        let (_, scanTime) = try await timed {
+            try await LibrarySearchMatches.scan(query: scanning, reader: bulk, mirror: mirror, feedID: nil, archived: false)
+        }
+        let superseded = Task {
+            try await LibrarySearchMatches.scan(query: scanning, reader: bulk, mirror: mirror, feedID: nil, archived: false, token: token)
+        }
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !bulk.isRunning(token), ContinuousClock.now < deadline { await Task.yield() }
+        try #require(bulk.isRunning(token), "the scan is running")
+        let (_, stopTime) = await timed {
+            superseded.cancel()
+            await #expect(throws: CancellationError.self) { _ = try await superseded.value }
+        }
+        #expect(stopTime * 4 < scanTime, "the superseded search took \(stopTime) to stop; a whole one takes \(scanTime)")
+        #expect(try await LibrarySearchMatches.scan(query: "episode", reader: bulk, mirror: mirror, feedID: nil, archived: false) != nil)
 
         let (opml, opmlTime) = try await timed { try OPMLExportWriter.data(for: try await store.feeds(), createdAt: Date(), timeZone: .current) }
         #expect(String(decoding: opml, as: UTF8.self).components(separatedBy: "<outline ").count - 1 == summary.subscribedFeedIDs.count)
@@ -106,8 +115,7 @@ struct LargeLibraryScaleTests {
         let again = try AndroidDatabaseRestore.read(exported, staging: directory.appendingPathComponent("again"))
         #expect(again.feeds.count == 500 && again.feeds.reduce(0) { $0 + $1.episodes.count } == 50_000 && again.queue == summary.queue)
 
-        // Refresh merge: the longest-running show gains ten episodes; then every podcast is merged once,
-        // the store work of a full refresh.
+        // Refresh merge: the longest-running show gains ten episodes.
         let largest = try #require(try await store.feed(id: summary.largestFeedID))
         func fetched(_ feed: LibraryFeed, adding: Int) -> FetchedFeed {
             var parsed = ParsedFeed(format: .rss, title: feed.metadata.title)
@@ -119,13 +127,23 @@ struct LargeLibraryScaleTests {
         let (merged, mergeTime) = try await timed { try await store.applyRefresh(fetched(largest, adding: 10), feedID: largest.id) }
         #expect(merged.feed.episodes.count == largest.episodes.count + 10)
         #expect(mergeTime < .seconds(2), "merge took \(mergeTime)")
-        let feeds = try await store.feeds()
-        let (_, fullTime) = try await timed {
-            for feed in feeds { _ = try await store.applyRefresh(fetched(feed, adding: 0), feedID: feed.id) }
+        print("GAP-ROBUST timing: OPML \(opmlTime), HTML \(htmlTime), database \(backupTime), merge largest \(mergeTime)")
+
+        // A routine change (a position save, a mark, the queue, a download, a refreshed podcast) does the same few reads as
+        // in a small library.
+        let world = try await LibraryScreenWorld.World(directory: directory, store: store, server: false, seed: 0xB0D6E7)
+        world.capacity = 256
+        try await world.subscribe(number: 900, count: 60)
+        try await world.open()
+        let work = try await LibraryScreenBudgetTests.measure(world)
+        LibraryScreenBudgetTests.expectAbsolute(work, episodes: 50_000)
+        LibraryScreenOtherScreensTests.expectWithinBudget(try await LibraryScreenOtherScreensTests.measure(world))
+        let smallWorld = try await LibraryScreenBudgetTests.world(episodes: 2_000, feeds: 40)
+        for (name, small) in try await LibraryScreenBudgetTests.measure(smallWorld) {
+            let large = try #require(work[name])
+            #expect(large.pages <= small.pages * 11 / 10 + 16, "\(name): pages read (\(large) vs \(small))")
         }
-        #expect(fullTime < .seconds(60), "merging all 500 podcasts took \(fullTime)")
-        print("GAP-ROBUST timing: OPML \(opmlTime), HTML \(htmlTime), database \(backupTime), merge largest \(mergeTime), merge all \(fullTime)")
-        #expect(try await store.snapshot().feeds.reduce(0) { $0 + $1.episodes.count } == 50_010)
+        await smallWorld.close()
         try await store.close()
     }
 }

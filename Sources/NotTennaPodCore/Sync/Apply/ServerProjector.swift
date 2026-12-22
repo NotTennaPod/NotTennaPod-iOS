@@ -180,35 +180,14 @@ final class ServerProjector {
     private lazy var statisticsResetClock: Int64? = try? ServerStatisticsUnits.pendingResetClock(db, excluding: excludedOps)
     /// Whether the library table holds any unit (most libraries have none: nothing to compare then). A probe, not a count:
     /// routine work must not grow with the library.
-    private lazy var libraryHasStatisticsUnits = countsStatisticsUnits
-        ? ((try? db.scalar("SELECT count(*) FROM statistics_units")) ?? 0) > 0
-        : ((try? db.scalar("SELECT EXISTS (SELECT 1 FROM statistics_units)")) ?? 0) == 1
-#if NTP_TEST_SEAMS
-    /// Only for the budget's performance mutation: the count the probe replaced.
-    var countsStatisticsUnits = false
-    /// Off only for its mutation check: last played and history include this device's unexported listening
-    /// instead of being frozen by its marks.
-    var journalAwareListening = true
-    /// Test-only (a mutation check): this device's unexported listening taken from what the row showed, as the first
-    /// revision did, instead of from the journal.
-    var listeningFromDisplayedRow = false
-
-    /// Test-only: a full projection that drops the device's own resume points (a mutation check).
-    nonisolated(unsafe) static var dropsDevicePositionsForTesting = false
-#else
-    // The mutation checks' switches, fixed at the product's behaviour (test builds only, `NTP_TEST_SEAMS`).
-    var countsStatisticsUnits: Bool { false }
-    var journalAwareListening: Bool { true }
-    var listeningFromDisplayedRow: Bool { false }
-    static var dropsDevicePositionsForTesting: Bool { false }
-#endif
+    private lazy var libraryHasStatisticsUnits = ((try? db.scalar("SELECT EXISTS (SELECT 1 FROM statistics_units)")) ?? 0) == 1
 
     /// In a full projection (Force full synchronization, a recovery's switch), whether the episode's displayed position is
     /// the device's own: nothing pending sets its position (no claim, register or completion overlay), and the base's
     /// position record is exactly the one the live library had, so the live position was never the record's to replace.
     /// An incremental projection reaches the same rule by not projecting the position until its record changes.
     private func keepsDevicePosition(_ episode: String, overlays: [ServerOverlayRow]) throws -> Bool {
-        guard let full = fullBase, !Self.dropsDevicePositionsForTesting,
+        guard let full = fullBase,
               !overlays.contains(where: { $0.property == "position" || $0.kind == "completion" }) else { return false }
         let live = try db.scalar("SELECT count(*) FROM ntp_records WHERE entity = 'episode' AND id = ? AND field_group = 'position'", [.text(episode)])
         let base = try db.scalar("SELECT count(*) FROM \(full).records WHERE entity = 'episode' AND id = ? AND field_group = 'position'", [.text(episode)])
@@ -810,19 +789,10 @@ final class ServerProjector {
         // this device's unexported listening read from its journal (`pendingListening`), never from what the row showed:
         // so other devices' newer listening, normalized times and remote cuts show at once, and this device's own
         // receipt never rolls its unexported listening back.
-        let marked = created ? [] : localPlayback[localID]?.fields ?? []
         if !created, let mark = localPlayback[localID] {
-            fields.subtract(journalAwareListening ? mark.fields.subtracting([.lastPlayed, .history]) : mark.fields)
+            fields.subtract(mark.fields.subtracting([.lastPlayed, .history]))
         }
         try apply(fields, to: &image, episode: episode, localID: localID, occurrence: occurrence)
-        if listeningFromDisplayedRow {
-            if fields.contains(.lastPlayed), marked.contains(.lastPlayed) {
-                image.userState.lastPlayedTimeMilliseconds = max(image.userState.lastPlayedTimeMilliseconds, before.userState.lastPlayedTimeMilliseconds)
-            }
-            if fields.contains(.history), marked.contains(.history), let own = before.userState.lastPlayedHistoryMilliseconds {
-                image.userState.lastPlayedHistoryMilliseconds = max(image.userState.lastPlayedHistoryMilliseconds ?? own, own)
-            }
-        }
         if created || image != before {
             plan.episodes[localID] = (feedID, image)
             if created { plan.createdEpisodes.insert(localID) }
@@ -878,14 +848,14 @@ final class ServerProjector {
         if fields.contains(.lastPlayed) {
             var time = try record("episode", episode, "last_played")?["time"]?.integerValue ?? 0
             for overlay in overlays where overlay.kind == "activity" { time = max(time, overlay.value?.integerValue ?? 0) }
-            if journalAwareListening, !listeningFromDisplayedRow, let pending = try pendingListening(localID).lastPlayed { time = max(time, pending) }
+            if let pending = try pendingListening(localID).lastPlayed { time = max(time, pending) }
             image.userState.lastPlayedTimeMilliseconds = time
         }
         if fields.contains(.history) {
             var history = try displayedHistory(episode: episode, overlays: overlays)
             // This device's unexported entries are never in a cut's causal past (local cuts flush them first; a remote cut
             // cannot depend on them): they are never suppressed.
-            if journalAwareListening, !listeningFromDisplayedRow, let pending = try pendingListening(localID).history { history = max(history ?? pending, pending) }
+            if let pending = try pendingListening(localID).history { history = max(history ?? pending, pending) }
             image.userState.lastPlayedHistoryMilliseconds = history
         }
         if fields.contains(.playedTime) {

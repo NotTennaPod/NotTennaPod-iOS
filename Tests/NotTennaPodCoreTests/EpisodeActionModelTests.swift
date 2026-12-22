@@ -138,7 +138,7 @@ import Testing
             Issue.record("Unavailable capture must never retarget by ID"); return .deleted
         }
         await timer.value
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while failures == 0, ContinuousClock.now < deadline { await Task.yield() }
         #expect(failures == 1 && successes == 0)
         await downloads.stop(); try await store.close()

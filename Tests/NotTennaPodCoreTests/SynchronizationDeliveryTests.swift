@@ -19,7 +19,7 @@ struct SynchronizationDeliveryTests {
               foreground: foreground, episodesChanged: changed)
     }
     private func until(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition())
     }

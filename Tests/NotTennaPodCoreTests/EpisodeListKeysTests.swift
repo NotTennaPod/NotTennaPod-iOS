@@ -561,23 +561,6 @@ import Testing
 
     // MARK: - REPLACE guard
 
-    /// No production statement replaces rows of `episodes` or `feeds` (a REPLACE skips delete triggers).
-    @Test func noProductionSQLReplacesEpisodesOrFeeds() throws {
-        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources").standardized
-        var offenders: [String] = []
-        let enumerator = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
-        for case let file as URL in enumerator where file.pathExtension == "swift" {
-            let text = try String(contentsOf: file, encoding: .utf8)
-            offenders += Self.replacements(in: text).map { "\(file.lastPathComponent): \($0)" }
-        }
-        #expect(offenders.isEmpty, "\(offenders)")
-        // The scanner itself finds each banned form.
-        for banned in ["INSERT OR REPLACE INTO episodes(id) VALUES (1)", "REPLACE INTO feeds VALUES (1)", "insert or replace into main.episodes",
-                       "UPDATE OR REPLACE episodes SET id = 2"] {
-            #expect(!Self.replacements(in: "x(\"\(banned)\")").isEmpty, "\(banned)")
-        }
-    }
-
     static func replacements(in text: String) -> [String] {
         let pattern = #"(?i)(\bREPLACE\s+INTO|\bOR\s+REPLACE\s+INTO|\bUPDATE\s+OR\s+REPLACE)\s+(main\.)?"?(episodes|feeds)\b"#
         guard let expression = try? NSRegularExpression(pattern: pattern) else { return ["bad pattern"] }

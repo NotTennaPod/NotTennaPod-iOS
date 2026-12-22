@@ -12,7 +12,7 @@ struct FeedStatisticsLoaderTests {
             now: clock, timeZone: TimeZone(secondsFromGMT: 0)!))
     }
     private func waitFor(_ count: Int, in gate: StatisticsReadGate) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while await gate.count < count, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         try #require(await gate.count == count)
     }

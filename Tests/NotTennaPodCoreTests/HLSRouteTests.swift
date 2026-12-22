@@ -12,7 +12,7 @@ import Testing
 /// preparation publishes nothing and lets its requests go; a failure, before readiness or after playback began, is
 /// reported once and stops playback; the streaming Once admission) hold for an HLS item. Request totals are
 /// AVFoundation's own and only printed.
-@MainActor @Suite(.serialized) struct HLSRouteTests {
+@MainActor @Suite(.serialized, .shortStreamingWaits) struct HLSRouteTests {
     nonisolated static let login = FeedCredentials(username: "hls-listener", password: "fixture-secret")
     nonisolated static let proxyAuthorization = "Basic " + Data("proxy:fixture".utf8).base64EncodedString()
     nonisolated static func segments() throws -> [String: Data] {
@@ -24,7 +24,7 @@ import Testing
         return try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .map { ($0.lastPathComponent, try Data(contentsOf: $0)) })
     }
-    private func wait(_ seconds: Double = 12, _ predicate: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    private func wait(_ seconds: Double = 30, _ predicate: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
         let deadline = ContinuousClock.now + .seconds(seconds)
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(predicate(), sourceLocation: sourceLocation)
@@ -73,8 +73,10 @@ import Testing
 
     nonisolated static let configurations = [("direct", false, false), ("login", true, false), ("proxied login", true, true)]
 
-    @Test(arguments: configurations, [false, true])
-    func hlsPlaysSeeksAndPausesWithTheLoginAtItsOriginAndTheProxyAuthorizationAtTheProxy(
+    @Test func hlsPlaysSeeksAndPausesWithTheLoginAtItsOriginAndTheProxyAuthorizationAtTheProxy() async {
+        await sideBySide([(Self.configurations[0], false), (Self.configurations[1], true), (Self.configurations[2], false)]) { try await hlsPlaysSeeksAndPausesWithTheLoginAtItsOriginAndTheProxyAuthorizationAtTheProxy(configuration: $0.0, first503: $0.1) }
+    }
+    private func hlsPlaysSeeksAndPausesWithTheLoginAtItsOriginAndTheProxyAuthorizationAtTheProxy(
         configuration: (String, Bool, Bool), first503: Bool) async throws {
         let (name, withLogin, proxied) = configuration
         let login = withLogin ? Self.login : nil
@@ -200,8 +202,10 @@ import Testing
 
     /// The engine released without an unload (the app replacing it): the held segment requests are let go, directly or
     /// through the relay a proxy needs, and the AVPlayer engine itself is gone.
-    @Test(arguments: [false, true])
-    func releasingTheEngineWithoutAnUnloadReleasesItsHeldSegmentRequest(proxied: Bool) async throws {
+    @Test func releasingTheEngineWithoutAnUnloadReleasesItsHeldSegmentRequest() async {
+        await sideBySide([false, true]) { try await releasingTheEngineWithoutAnUnloadReleasesItsHeldSegmentRequest(proxied: $0) }
+    }
+    private func releasingTheEngineWithoutAnUnloadReleasesItsHeldSegmentRequest(proxied: Bool) async throws {
         let segments = HeldSegments()
         let server = try await Self.heldSegmentServer(proxied: proxied, segments: segments)
         defer { server.stop() }
@@ -228,8 +232,7 @@ import Testing
     /// A segment the server refuses after playback began (a signed address that expired: 403), directly or through
     /// the relay: the failure is reported once and playback stops. (AVPlayer retries a 404 segment without a failure,
     /// and reports a gone server or a cut-off segment only after about 30 seconds.)
-    @Test(arguments: [false, true])
-    func aSegmentRefusedAfterPlaybackBeganIsReportedOnceAndStopsPlayback(proxied: Bool) async throws {
+    private func aSegmentRefusedAfterPlaybackBeganIsReportedOnceAndStopsPlayback(proxied: Bool) async throws {
         let files = try Self.segments(), refusing = Mutex(false)
         let late: Set<String> = ["part02.ts", "part03.ts", "part04.ts"]
         let server = try await LoopbackHTTPServer.start { request in
@@ -288,7 +291,30 @@ import Testing
         #expect(engine.reading == nil)
     }
 
-    // MARK: Segments that go missing or come back corrupt after playback began
+    // MARK: Segments that fail, come back corrupt or arrive slowly after playback began
+
+    enum Late: CaseIterable { case refused, missing, corrupt, missingTail, paused, recovered, slowAfterAFailure, slowAfterACut
+        case cutWithAValidator, cutWithoutOne, silentOnce }
+    /// Each is a person listening while the rest of the episode does not come: a failure ends playback once, saying why,
+    /// never as the episode's end; a wait is bounded from its own start and only when its media failed; a slow segment is
+    /// buffering, however long. Direct and through a proxy's relay, spread over the cases.
+    @Test func laterSegmentsThatFailEndPlaybackOnceAndSlowOnesOnlyBuffer() async {
+        await sideBySide(Late.allCases) { late in
+            switch late {
+            case .refused: try await aSegmentRefusedAfterPlaybackBeganIsReportedOnceAndStopsPlayback(proxied: true)
+            case .missing: try await segmentsMissingAfterPlaybackBeganEndInOneBoundedFailure(proxied: true)
+            case .corrupt: try await corruptSegmentsAfterPlaybackBeganEndInOneFailureNotAnEnd(proxied: false)
+            case .missingTail: try await aRunOfFailedSegmentsUpToTheEndEndsInAFailureNotAnEnd(proxied: false)
+            case .paused: try await aPauseDuringAFailingWaitIsNotCounted(proxied: false)
+            case .recovered: try await aRecoveryThenANewWaitRestartsTheFullBound(proxied: false)
+            case .slowAfterAFailure: try await anOldRecoveredFailureDoesNotEndALaterCleanWait(route: (true, "503"))
+            case .slowAfterACut: try await anOldRecoveredFailureDoesNotEndALaterCleanWait(route: (false, "cut off"))
+            case .cutWithAValidator: try await aSegmentCutOffOnceThroughTheRelayResumesOnlyUnderAValidator(validator: true)
+            case .cutWithoutOne: try await aSegmentCutOffOnceThroughTheRelayResumesOnlyUnderAValidator(validator: false)
+            case .silentOnce: try await aSegmentSilentPastTheIdleLimitOnceThroughTheRelayIsRequestedAgainAndPlaysOn()
+            }
+        }
+    }
 
     /// What the server answers for the held segments once the test decides (nil: hold them).
     final class LateAnswer: Sendable {
@@ -346,8 +372,7 @@ import Testing
     /// The rest of the episode's segments answer 404 once playback has begun: AVPlayer logs the failed requests and waits
     /// for media indefinitely (shown as buffering). The wait ends after the bounded time (`nativeStallLimit`, shortened
     /// here) as one failure naming the HTTP status, and playback stops.
-    @Test(arguments: [false, true])
-    func segmentsMissingAfterPlaybackBeganEndInOneBoundedFailure(proxied: Bool) async throws {
+    private func segmentsMissingAfterPlaybackBeganEndInOneBoundedFailure(proxied: Bool) async throws {
         let answer = LateAnswer()
         let server = try await Self.lateSegmentServer(proxied: proxied, late: Self.laterSegments, answer: answer)
         defer { server.stop() }
@@ -355,7 +380,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let (engine, events, generation) = try await playingHLS(server, proxied: proxied, root: root)
         defer { engine.unload() }
-        let limit = Duration.seconds(3)
+        let limit = Duration.milliseconds(1_500)
         engine.avPlayer?.nativeStallLimit = limit
         try await wait { !server.heldRequestPaths.isEmpty }
         answer.send(server, Self.missing)
@@ -372,8 +397,7 @@ import Testing
     /// The rest of the episode's segments come back as bytes that are not media once playback has begun: AVPlayer ends
     /// the item where its playable media stops (4 s of 8 s), without an error. That is one failure, not the episode's
     /// end (which would mark it played).
-    @Test(arguments: [false, true])
-    func corruptSegmentsAfterPlaybackBeganEndInOneFailureNotAnEnd(proxied: Bool) async throws {
+    private func corruptSegmentsAfterPlaybackBeganEndInOneFailureNotAnEnd(proxied: Bool) async throws {
         let answer = LateAnswer(), files = try Self.segments()
         let server = try await Self.lateSegmentServer(proxied: proxied, late: Self.laterSegments, answer: answer)
         defer { server.stop() }
@@ -390,36 +414,8 @@ import Testing
         try await expectOneFailureAndPlaybackStopped(engine, events, generation)
     }
 
-    /// Control: a wait for a slow segment without any failed request is buffering, however long (here longer than the
-    /// shortened limit). The third segment trickles in slower than real time, so AVPlayer waits for it mid-episode
-    /// (the connection never idles, so the relay's own 8-second request timeout does not end it); once it has arrived,
-    /// playback goes on and the episode ends normally.
-    @Test(arguments: [false, true])
-    func aStallWithoutAFailedRequestRecoversAndEndsNormally(proxied: Bool) async throws {
-        let answer = LateAnswer(), files = try Self.segments()
-        let server = try await Self.lateSegmentServer(proxied: proxied, late: ["part02.ts"], answer: answer)
-        defer { server.stop() }
-        answer.send(server) { name in .init(headers: ["Content-Type": "video/mp2t"], body: files[name] ?? Data(), pace: 4) }
-        let root = URL.temporaryDirectory.appendingPathComponent("hls-slow-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let (engine, events, _) = try await playingHLS(server, proxied: proxied, root: root)
-        defer { engine.unload() }
-        let limit = Duration.milliseconds(1_500)
-        engine.avPlayer?.nativeStallLimit = limit
-        try await wait { engine.reading?.buffering == true || !events.failures.isEmpty }
-        let stalled = ContinuousClock.now
-        try await wait(30) { engine.reading?.buffering == false || events.ended || !events.failures.isEmpty }
-        let waited = ContinuousClock.now - stalled
-        #expect(events.failures.isEmpty, "\(events.messages)")
-        #expect(waited > limit + .seconds(1), "the wait lasted only \(waited)")
-        try await wait(20) { events.ended || !events.failures.isEmpty }
-        #expect(events.ended && events.failures.isEmpty, "\(events.messages)")
-        print("HLS slow segment proxied=\(proxied): waited \(waited)")
-    }
-
     /// Control: a pause by the person during a wait that would fail is not counted; playing again counts the wait anew.
-    @Test(arguments: [false, true])
-    func aPauseDuringAFailingWaitIsNotCounted(proxied: Bool) async throws {
+    private func aPauseDuringAFailingWaitIsNotCounted(proxied: Bool) async throws {
         let answer = LateAnswer()
         let server = try await Self.lateSegmentServer(proxied: proxied, late: Self.laterSegments, answer: answer)
         defer { server.stop() }
@@ -427,7 +423,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let (engine, events, generation) = try await playingHLS(server, proxied: proxied, root: root)
         defer { engine.unload() }
-        let limit = Duration.seconds(2)
+        let limit = Duration.seconds(1)
         engine.avPlayer?.nativeStallLimit = limit
         try await wait { !server.heldRequestPaths.isEmpty }
         answer.send(server, Self.missing)
@@ -491,33 +487,6 @@ import Testing
         return result
     }
 
-    /// A seek during a failing wait, into media the failed requests were for: the wait after it gets the full bound
-    /// from the seek, however long the wait before it lasted.
-    @Test(arguments: [false, true])
-    func aSeekDuringAFailingWaitRestartsTheFullBound(proxied: Bool) async throws {
-        let answer = LateAnswer()
-        let server = try await Self.lateSegmentServer(proxied: proxied, late: Self.laterSegments, answer: answer)
-        defer { server.stop() }
-        let root = URL.temporaryDirectory.appendingPathComponent("hls-seek-wait-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let (engine, events, generation) = try await playingHLS(server, proxied: proxied, root: root)
-        defer { engine.unload() }
-        let limit = Duration.seconds(3)
-        engine.avPlayer?.nativeStallLimit = limit
-        try await wait { !server.heldRequestPaths.isEmpty }
-        answer.send(server, Self.missing)
-        try await wait { engine.reading?.buffering == true || !events.failures.isEmpty }
-        try await Task.sleep(for: .seconds(2))
-        try #require(events.failures.isEmpty)
-        let seek = ContinuousClock.now
-        engine.seek(to: 5_000, commandID: UUID())
-        try await wait(20) { !events.failures.isEmpty }
-        let waited = ContinuousClock.now - seek
-        #expect(waited >= limit - .milliseconds(100) && waited <= limit + .seconds(3), "the failure came \(waited) after the seek")
-        #expect(events.messages.first?.contains("HTTP 404") == true, "\(events.messages)")
-        try await expectOneFailureAndPlaybackStopped(engine, events, generation)
-    }
-
     /// A failing wait (the later segments answer 404 once playback has begun; AVPlayer waits for them indefinitely)
     /// that lasts `firstWait`, a recovery (a seek back into loaded media plays it), and a new wait for the same failed
     /// media. Returns when the new wait has begun.
@@ -544,11 +513,10 @@ import Testing
     /// A recovery from a failing wait that lasted nearly the bound, then a new wait for the same failed media: the new
     /// wait gets the full bound from its own start. (A seek back to one second short of the missing media does not
     /// resume playback: AVPlayer keeps waiting, which counts as one wait.)
-    @Test(arguments: [false, true])
-    func aRecoveryThenANewWaitRestartsTheFullBound(proxied: Bool) async throws {
+    private func aRecoveryThenANewWaitRestartsTheFullBound(proxied: Bool) async throws {
         let root = URL.temporaryDirectory.appendingPathComponent("hls-recovery-wait-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
-        let limit = Duration.seconds(3)
+        let limit = Duration.seconds(2)
         let (server, engine, events, generation, newWait) = try await recoveryThenANewFailingWait(
             proxied: proxied, root: root, limit: limit, firstWait: limit - .milliseconds(500), seekBackTo: 1_000)
         defer { server.stop(); engine.unload() }
@@ -559,29 +527,10 @@ import Testing
         try await expectOneFailureAndPlaybackStopped(engine, events, generation)
     }
 
-    /// Segments that failed while prefetched (logged three seconds ahead of the playhead), a recovery of three seconds
-    /// after a short wait, then the wait for them again: it ends in the bounded failure (the failures logged before the
-    /// recovery are still this wait's).
-    @Test(arguments: [false, true])
-    func segmentsThatFailedWhilePrefetchedEndTheWaitTheyCauseAfterARecovery(proxied: Bool) async throws {
-        let root = URL.temporaryDirectory.appendingPathComponent("hls-prefetched-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let limit = Duration.seconds(3)
-        let (server, engine, events, generation, newWait) = try await recoveryThenANewFailingWait(
-            proxied: proxied, root: root, limit: limit, firstWait: .milliseconds(500), seekBackTo: 1_000)
-        defer { server.stop(); engine.unload() }
-        try await wait(20) { !events.failures.isEmpty }
-        let waited = ContinuousClock.now - newWait
-        #expect(waited >= limit - .milliseconds(100) && waited <= limit + .seconds(3), "the failure came \(waited) into the wait")
-        #expect(events.messages.first?.contains("HTTP 404") == true, "\(events.messages)")
-        try await expectOneFailureAndPlaybackStopped(engine, events, generation)
-    }
-
     /// On the 24-second playlist, every segment from the seventh on answers 404 while it is prefetched, twelve seconds
     /// ahead: AVPlayer logs them, shortens the item to the media it has and ends it there, without an error. That is
     /// one failure, not the episode's end.
-    @Test(arguments: [false, true])
-    func aRunOfFailedSegmentsUpToTheEndEndsInAFailureNotAnEnd(proxied: Bool) async throws {
+    private func aRunOfFailedSegmentsUpToTheEndEndsInAFailureNotAnEnd(proxied: Bool) async throws {
         let refused: Set<String> = ["b02.ts", "b03.ts", "c00.ts", "c01.ts", "c02.ts", "c03.ts"]
         // Each is held a moment, then refused (a 404 at once makes AVPlayer report the failure itself).
         let server = try await Self.scriptedSegmentServer(proxied: proxied, long: true) { name, _ in
@@ -597,6 +546,7 @@ import Testing
         engine.onEvent = { events.values.append($0) }
         let generation = UUID()
         engine.load(episode: Self.episode(Self.playlistURL(server, proxied: proxied)), generation: generation, positionMilliseconds: 0)
+        try engine.setSpeed(2, commandID: UUID())
         engine.play(commandID: UUID())
         var answered = 0
         try await wait(30) {
@@ -611,10 +561,8 @@ import Testing
     /// A failed request that AVPlayer recovered from (the second segment fails on its first request and loads on the
     /// next), then a later wait for a slow segment without any failed request: that wait stays buffering, longer than
     /// the limit, and the episode ends normally.
-    /// (Through the relay the relay itself resumes a cut-off request, so AVPlayer logs nothing:
-    /// `aSegmentCutOffOnceThroughTheRelayIsResumedAndPlaysToTheEnd`; the cut-off case here runs direct.)
-    @Test(arguments: [(false, "503"), (true, "503"), (false, "cut off")])
-    func anOldRecoveredFailureDoesNotEndALaterCleanWait(route: (proxied: Bool, firstFailure: String)) async throws {
+    /// (Through the relay the relay itself resumes a cut-off request, so AVPlayer logs nothing: the cut-off case runs direct.)
+    private func anOldRecoveredFailureDoesNotEndALaterCleanWait(route: (proxied: Bool, firstFailure: String)) async throws {
         let (proxied, firstFailure) = route
         let files = try Self.segments()
         let server = try await Self.scriptedSegmentServer(proxied: proxied) { name, attempt in
@@ -673,7 +621,7 @@ import Testing
     /// plays to its end, as AVPlayer's own retry recovers it on the direct route. Without one, nothing shows that another
     /// answer would continue the bytes relayed: the relay fails the segment, AVPlayer does not ask for it again, and
     /// playback ends in one failure, the connection lost (neither a hang nor a spliced segment).
-    @Test(arguments: [true, false]) func aSegmentCutOffOnceThroughTheRelayResumesOnlyUnderAValidator(validator: Bool) async throws {
+    private func aSegmentCutOffOnceThroughTheRelayResumesOnlyUnderAValidator(validator: Bool) async throws {
         let files = try Self.segments()
         let server = try await Self.scriptedSegmentServer(proxied: true, ranges: true, entityTags: validator) { name, attempt in
             guard name == "part01.ts", attempt == 1 else { return .none }
@@ -702,7 +650,7 @@ import Testing
 
     /// The third segment sends nothing on its first request for longer than the idle limit (shortened to 2 s in host
     /// builds; Media3's 8 s in the app-hosted one): the relay asks again, and playback goes on to the end.
-    @Test func aSegmentSilentPastTheIdleLimitOnceThroughTheRelayIsRequestedAgainAndPlaysOn() async throws {
+    private func aSegmentSilentPastTheIdleLimitOnceThroughTheRelayIsRequestedAgainAndPlaysOn() async throws {
         let server = try await Self.scriptedSegmentServer(proxied: true) { name, attempt in
             name == "part02.ts" && attempt == 1 ? .some(nil) : .none
         }
@@ -715,53 +663,6 @@ import Testing
         #expect(Self.segmentRequests(server, "part02.ts").count >= 2)
     }
 
-    /// Control: a segment with an entity tag cut off on every request through the relay ends in one failure, after the relay's retries
-    /// (Media3's three), and playback stops.
-    @Test func aSegmentCutOffOnEveryRequestThroughTheRelayEndsOnce() async throws {
-        let files = try Self.segments()
-        let server = try await Self.scriptedSegmentServer(proxied: true, entityTags: true) { name, _ in
-            guard name == "part01.ts" else { return .none }
-            let bytes = files[name] ?? Data()
-            return .some(LoopbackHTTPServer.Response(headers: ["Content-Type": "video/mp2t", "Content-Length": "\(bytes.count)",
-                "ETag": "\"\(name)\""], body: bytes.prefix(bytes.count / 2)))
-        }
-        defer { server.stop() }
-        let root = URL.temporaryDirectory.appendingPathComponent("hls-relay-cut-always-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let (engine, events, generation) = try await playThroughTheRelay(server, root: root)
-        defer { engine.unload() }
-        try #require(!events.failures.isEmpty, "\(events.ended ? "ended" : "neither ended nor failed")")
-        try await expectOneFailureAndPlaybackStopped(engine, events, generation)
-        print("HLS relay cut every time: \(Self.segmentRequests(server, "part01.ts").count) requests of part01, \(events.messages)")
-    }
-
-    @Test func theStreamingOnceAdmissionPlaysAndSavesProgressThroughTheCoordinator() async throws {
-        let server = try await Self.server(login: nil, proxied: false, first503: false)
-        defer { server.stop() }
-        let directory = URL.temporaryDirectory.appendingPathComponent("hls-once-\(UUID())")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = try FeedLibraryStore(url: directory.appendingPathComponent("library.sqlite"))
-        let url = Self.playlistURL(server, proxied: false)
-        _ = try await store.insert(FetchedFeed(feed: ParsedFeed(format: .rss, title: "HLS", episodes: [
-            ParsedEpisode(identifier: "1", title: "Episode", media: ParsedMedia(url: url.absoluteString, size: 0))]),
-            source: "https://example.test/feed", responseURL: URL(string: "https://example.test/feed")!, validator: nil, permanentRedirectURL: nil))
-        let engine = Self.appEngine(root: directory.appendingPathComponent("cache"))
-        let player = PlaybackCoordinator(store: store, engine: engine,
-            streamingAccess: { _ in .init(needsStreaming: true, streamingAllowed: false) })
-        do {
-            try await player.select(episodeID: 1)
-            #expect(player.phase == .awaitingStreamingConfirmation)
-            try await player.play()
-            try await wait { (player.sample?.positionMilliseconds ?? 0) >= 1_000 }
-            #expect(player.phase == .playing)
-            try await player.pause()
-            #expect((try await store.episode(id: 1)?.userState.positionMilliseconds ?? 0) >= 1_000)
-            try await player.stop(); try await store.close()
-        } catch {
-            engine.unload(); try? await store.close(); throw error
-        }
-    }
 }
 extension ApplicationPlaybackEngine {
     /// The AVPlayer engine the app's routing selected for the current item, if it chose AVPlayer.

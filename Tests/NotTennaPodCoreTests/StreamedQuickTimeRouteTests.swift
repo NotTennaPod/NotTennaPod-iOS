@@ -78,7 +78,7 @@ import Testing
         let generation = UUID()
         engine.load(episode: episode, generation: generation, positionMilliseconds: 0)
         engine.play(commandID: generation)
-        let deadline = ContinuousClock.now + .seconds(15)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !ended, failures.isEmpty, ContinuousClock.now < deadline {
             // Present whatever was written, as the renderer would.
             for transport in transports where transport.playing {

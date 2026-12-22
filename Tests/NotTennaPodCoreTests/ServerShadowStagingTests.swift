@@ -30,7 +30,7 @@ import Testing
     /// switch defers before writing anything, and the publication decides the removal again as a whole from the current
     /// selection: the player's episode stays with its session and selection (a pinned removal, its shared state
     /// cleared), and the podcast leaves every list. A small removal (3 episodes) and a hidden one (300).
-    @Test(arguments: [3, 300]) func thePlayerMovingIntoAPodcastWhoseRemovalIsStagedKeepsItsEpisode(count: Int) async throws {
+    @Test(.changeOracle, arguments: [3, 300]) func thePlayerMovingIntoAPodcastWhoseRemovalIsStagedKeepsItsEpisode(count: Int) async throws {
         let fixture = try await ServerLibraryFixture()
         let store = fixture.store
         let removed = try await fixture.subscribeRegistered(ServerLibraryFixture.fetched("https://example.test/removed.xml", title: "Removed", count: count))

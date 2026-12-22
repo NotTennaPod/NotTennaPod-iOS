@@ -49,8 +49,8 @@ import Testing
     /// same paths in fewer batches) while audio plays and the player exports a checkpoint every minute (here every save,
     /// to cover the staging's every window). It is staged and published while playing; the exports, on another podcast,
     /// never make it stale.
-    @Test(arguments: TestSeeds.pick([20_000], short: [2_000]))
-    func aLargeCatalogAppliesWhilePlayingWithMinuteExports(count: Int) async throws {
+    @Test func aLargeCatalogAppliesWhilePlayingWithMinuteExports() async throws {
+        let count = 1_000
         let (fixture, small, engine) = try await Cutover.arrival(count: count, playing: true)
         await engine.setBudgets(playingInterval: 0.001)
         let player = StorePlayer(fixture.store)

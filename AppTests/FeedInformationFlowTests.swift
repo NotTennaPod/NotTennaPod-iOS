@@ -915,6 +915,8 @@ struct FeedInformationFlowTests {
     @Test func feedSettingsPersistAndReturnToUpdatedHeader() async throws {
         try await run { controller, library, feed, _ in
             try tap("feedSettings", in: controller)
+            var asked = 0
+            controller.askToNotify = { asked += 1 }
             // Source switches change immediately, even before the first save
             // finishes. A pair of rapid taps must persist the original value.
             try tap("feedNotification", in: controller)
@@ -924,6 +926,7 @@ struct FeedInformationFlowTests {
             try tap("feedKeepUpdated", in: controller)
             try await wait { try await library.feed(id: feed.id)?.keepUpdated == false }
             #expect(try await library.feed(id: feed.id)?.showEpisodeNotification == false)
+            try await wait { asked == 1 }  // on, then off: the permission is asked for once
             try await wait { element("feedNotification", in: controller.view, as: UIControl.self)?.isEnabled == false }
             try tap("feedRename", in: controller)
             let dialog = try #require(controller.presentedViewController as? SourceMessageController)

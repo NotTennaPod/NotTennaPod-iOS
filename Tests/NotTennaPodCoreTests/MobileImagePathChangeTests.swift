@@ -23,7 +23,7 @@ import Testing
     }
 
     private func waitForRequest(_ server: LoopbackHTTPServer, count: Int = 1) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while server.requests.count < count, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         try #require(server.requests.count >= count)
     }

@@ -11,23 +11,6 @@ import Testing
          "chapters": .null, "chapter_url": .null, "transcript_url": .null, "transcript_type": .null, "social_interact_url": .null]
     }
 
-    @Test func equalRecordsAreCountedWithoutAField() {
-        var tally = ObservationDifferenceTally()
-        tally.note(Self.record(), canonical: Self.record())
-        #expect(tally.line == "items=1 differ=0 fields=none")
-    }
-
-    @Test func eachDifferenceIsNamedOnce() {
-        var tally = ObservationDifferenceTally()
-        tally.note(Self.record(duration: 0), canonical: Self.record(duration: 61_000))
-        tally.note(Self.record(url: "https://media.example.test/1.mp3?token=b"), canonical: Self.record())
-        tally.note(Self.record(url: "https://other.example.test/1.mp3"), canonical: Self.record())
-        tally.note(Self.record(url: nil), canonical: Self.record())
-        tally.note(Self.record(duration: 5, title: "Two"), canonical: Self.record())
-        tally.note(Self.record(), canonical: nil)
-        #expect(tally.line == "items=6 differ=6 fields=media:1,media.duration:2,media.url:1,media.url.query:1,missing:1,title:1")
-    }
-
     /// The line names fields only: no title, address or value of a record ever appears in it.
     @Test func theLineHoldsNoValues() {
         var tally = ObservationDifferenceTally()

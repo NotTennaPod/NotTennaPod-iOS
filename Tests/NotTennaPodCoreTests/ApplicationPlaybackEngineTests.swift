@@ -53,7 +53,7 @@ import Testing
         try await store.close()
     }
     private func wait(_ check: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !check(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(check())
     }

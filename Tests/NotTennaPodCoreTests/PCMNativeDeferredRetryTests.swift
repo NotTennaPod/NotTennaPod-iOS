@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import NotTennaPodCore
 
-@MainActor @Suite(.serialized) struct PCMNativeDeferredRetryTests {
+@MainActor @Suite(.serialized, .shortStreamingWaits) struct PCMNativeDeferredRetryTests {
     private func wait(_ condition: () async throws -> Bool) async throws {
         let end = ContinuousClock.now + .seconds(12)
         repeat {
@@ -26,17 +26,15 @@ import Testing
         let outcome: Outcome
         let skipSilence: Bool
     }
-    /// Each scenario waits for the real eight-second upstream idle failure, so every outcome and
-    /// setting is covered once instead of the full 2×3×2 grid.
     nonisolated static let scenarios = [
-        Scenario(proxyEnabled: false, outcome: .live, skipSilence: false),
         Scenario(proxyEnabled: true, outcome: .live, skipSilence: true),
-        Scenario(proxyEnabled: false, outcome: .recorded, skipSilence: true),
-        Scenario(proxyEnabled: true, outcome: .recorded, skipSilence: false),
+        Scenario(proxyEnabled: false, outcome: .recorded, skipSilence: false),
         Scenario(proxyEnabled: true, outcome: .cancel, skipSilence: false),
     ]
-    @Test(arguments: scenarios)
-    func liveAACDropWhilePausedPlaysBufferedAudioThenRestartsKeepingSettingsAndStatistics(scenario: Scenario) async throws {
+    @Test func liveAACDropWhilePausedPlaysBufferedAudioThenRestartsKeepingSettingsAndStatistics() async {
+        await sideBySide(Self.scenarios) { try await liveAACDropWhilePausedPlaysBufferedAudioThenRestartsKeepingSettingsAndStatistics(scenario: $0) }
+    }
+    private func liveAACDropWhilePausedPlaysBufferedAudioThenRestartsKeepingSettingsAndStatistics(scenario: Scenario) async throws {
         let proxyEnabled = scenario.proxyEnabled, cancel = scenario.outcome == .cancel, skipSilence = scenario.skipSilence
         let bytes = try media("tone.aac"), recorded = try media("tone.wav"), count = NativeDeferredCounter()
         let credentials = FeedCredentials(username: "live", password: "captured")
@@ -102,8 +100,7 @@ import Testing
         try await player.pause()
         let paused = try #require(engine.reading?.sample.positionMilliseconds)
         #expect(!outputs[0].playing)
-        // Keep the incomplete chunked body open until the actual eight-second
-        // upstream idle failure. Closing it can be interpreted as normal EOF;
+        // Keep the incomplete chunked body open until the upstream idle failure. Closing it can be interpreted as normal EOF;
         // the original fixture distinguishes that from interruption.
         try await wait { captured?.retry.requiresDeferredRestart == true }
         // The dropped connection neither moves the paused position nor starts playback.

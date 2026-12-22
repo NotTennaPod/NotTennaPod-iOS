@@ -57,9 +57,6 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
         guard let library, let manualRefresh else { return nil }
         return OPMLImportFlow(host: self, makeSession: {
             let refresh: @MainActor () async throws -> Void = { _ = try await manualRefresh.runOnce(feedID: nil).value }
-#if DEBUG
-            if let fixture = OPMLJourneyFixture.session(store: library, refresh: refresh) { return fixture }
-#endif
             return OPMLImportSession(store: library, read: { try await OPMLDocumentReader().read($0) }, refresh: refresh)
         }, finished: { [weak self] in
             guard let self else { return }
@@ -115,14 +112,10 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
         if let opmlExportFlowStorage { return opmlExportFlowStorage }
         guard library != nil else { return nil }
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("opml-export", isDirectory: true)
-        var write: DocumentExportOperation.Writer = DocumentExportOperation.coordinatedWrite
-#if DEBUG
-        if let injected = OPMLExportJourneyFixture.writer() { write = injected }
-#endif
         let flow = DocumentExportFlow(host: self, makeOperation: { [weak self] in
             // Fresh transactional read after destination selection; original-title order.
             guard let payload = try self?.exportPayload(.opml) else { throw LibraryExportError.libraryNotFound }
-            return try DocumentExportOperation(stagingRoot: staging, payload: payload, write: write,
+            return try DocumentExportOperation(stagingRoot: staging, payload: payload,
                                                journal: self?.exportEnvironment?.journal, grant: self?.exportEnvironment?.grant)
         })
         opmlExportFlowStorage = flow
@@ -206,8 +199,6 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     var displayedFeedHeaders: [Int64: LibraryFeed] = [:]
     /// What each built row was painted from (`RowPaint`): a patch repaints a row whose inputs differ, whatever its model.
     var rowPaints: [Int64: RowPaint] = [:]
-    /// Queue members a patch looked at to repaint rows (tests: bounded by what the patch named, not the queue's size).
-    var queueMembershipChecks = 0
     /// The covered sequence of the last shown commit of each changed episode (the action fence).
     var coveredEpisodeChanges: [Int64: Int64] = [:]
     /// Whether the open list adds its rows page by page.
@@ -477,6 +468,8 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     var feedInformation: FeedInformationScreenView?
     /// The navigation change at which Feed Information was last shown (a later one is its return).
     var feedInformationAppearance: UInt64?
+    /// Asks for the permission to notify when episode notifications are turned on (replaced in tests).
+    var askToNotify: @MainActor () async -> Void = { await NativeNotificationAuthorization().requestIfNeeded() }
     var feedPreferenceWrite: Task<Void, Never>?
     var feedPreferenceWriteID = UUID()
     var visibleSnackbar: Snackbar?
@@ -578,12 +571,7 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
     var queuedEpisodes: [LibraryEpisode] { mirror.queue }
     /// Whether episode `id` is in the queue, from the kept set (never a walk of the queue). Every membership test of a row,
     /// its model and its paint record goes through here.
-    func isQueued(_ id: Int64) -> Bool {
-        queueEntriesVisited &+= 1
-        return mirror.queuedIDs.contains(id)
-    }
-    /// Queue entries membership tests looked at, for the budgets.
-    var queueEntriesVisited = 0
+    func isQueued(_ id: Int64) -> Bool { mirror.queuedIDs.contains(id) }
     func libraryEpisode(_ id: Int64) -> (feed: LibraryFeed, episode: LibraryEpisode)? { mirror.episode(id) }
     /// Keeps the screens current from committed change sets; nil without a library (a screen fed by snapshots only).
     var screenUpdater: LibraryScreenUpdater?
@@ -1069,14 +1057,16 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
         pan.delegate = self
         surface.addGestureRecognizer(pan)
         if let navigationPreferences {
+            // The first event repeats the preferences the screen opens with: nothing is laid out again for it.
+            let opened = navigationPreferences.value
             navigationEvents = Task { [weak self] in
-                var previous: NavigationPreferences?
+                var previous = opened
                 for await value in navigationPreferences.events() {
                     guard let self, !Task.isCancelled else { return }
-                    let layoutChanged = previous == nil || previous?.bottomNavigation != value.bottomNavigation
-                        || previous?.configuration != value.configuration
-                        || previous?.backButtonOpensDrawer != value.backButtonOpensDrawer
-                    let actionChanged = previous?.streamOverDownload != value.streamOverDownload
+                    let layoutChanged = previous.bottomNavigation != value.bottomNavigation
+                        || previous.configuration != value.configuration
+                        || previous.backButtonOpensDrawer != value.backButtonOpensDrawer
+                    let actionChanged = previous.streamOverDownload != value.streamOverDownload
                     previous = value
                     if actionChanged { updateDownloadRows() }
                     guard layoutChanged else { continue }
@@ -1111,9 +1101,6 @@ final class LibraryViewController: UIViewController, UIGestureRecognizerDelegate
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-#if DEBUG
-        QueueGestureFixture.recordControllerEvent("view-did-appear", controller: self)
-#endif
         if !recordedStartup {
             recordedStartup = true
             if !isPreview { rememberNavigation(rootNavigationTag) }

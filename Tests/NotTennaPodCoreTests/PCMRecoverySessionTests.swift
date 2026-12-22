@@ -192,7 +192,7 @@ import Testing
         try t.buffers.reduce(into: Data()) { $0.append(try #require($1.content.withContiguousStorageIfAvailable { Data($0) })) }
     }
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !condition() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(condition())
     }

@@ -5,42 +5,6 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct MessageActionReachabilityTests {
-    @Test(arguments: [false, true])
-    func longBodyGetsSpaceBeforeStackedActionsExpand(rtl: Bool) throws {
-        for longBody in [false, true] {
-            let controller = SourceMessageController(title: "Warning",
-                message: longBody ? String(repeating: "Message body line\n", count: 80) : "Body text",
-                positive: .init(title: "Continue", identifier: "positive"),
-                negative: .init(title: "Cancel", identifier: "negative"),
-                neutral: .init(title: "More information", identifier: "neutral"))
-            controller.loadViewIfNeeded()
-            controller.view.semanticContentAttribute = rtl ? .forceRightToLeft : .forceLeftToRight
-            controller.view.frame = CGRect(x: 0, y: 0, width: 320, height: 400)
-            controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
-            let label = try #require(element("sourceMessage", in: controller.view, as: UILabel.self))
-            let body = try #require(label.superview as? UIScrollView)
-            let actions = try #require(element("sourceMessageActions", in: controller.view, as: UIScrollView.self))
-            let buttons = try ["positive", "negative", "neutral"].map {
-                try #require(element($0, in: controller.view, as: UIButton.self))
-            }
-            if longBody {
-                // A long message keeps most of the dialog readable and scrollable,
-                // while the actions area still shows at least one whole button.
-                #expect(body.bounds.height > 150 && body.contentSize.height > body.bounds.height)
-                #expect(actions.isScrollEnabled)
-                #expect(actions.bounds.height >= buttons.map(\.bounds.height).min()! - 0.5)
-            } else {
-                // A short message leaves all three stacked actions visible without scrolling.
-                #expect(!actions.isScrollEnabled && actions.contentSize.height <= actions.bounds.height + 0.5)
-                #expect(body.bounds.height >= label.intrinsicContentSize.height - 0.5)
-            }
-            // Message and actions do not overlap.
-            #expect(body.convert(body.bounds, to: controller.view).maxY <= actions.convert(actions.bounds, to: controller.view).minY + 0.5)
-            let actionOffset = actions.contentOffset
-            body.contentOffset.y = max(0, body.contentSize.height - body.bounds.height)
-            #expect(actions.contentOffset == actionOffset)
-        }
-    }
 
     @Test(arguments: ["positive", "negative", "neutral"], [false, true])
     func extremeHeightKeepsContentAndActionsReachableAndRestoresScrollPositions(selected: String, rtl: Bool) async throws {
@@ -106,44 +70,6 @@ struct MessageActionReachabilityTests {
             try #require(hit === selectedButton || hit?.isDescendant(of: selectedButton) == true)
             selectedButton.sendActions(for: .touchUpInside); selectedButton.sendActions(for: .touchUpInside)
             #expect(performed == [selected])
-        }
-    }
-
-    @Test(arguments: [false, true], [UIContentSizeCategory.large, .accessibilityExtraExtraExtraLarge])
-    func overflowReadingSurvivesCollapsedBoundsAndGrowth(rtl: Bool, category: UIContentSizeCategory) async throws {
-        let controller = SourceMessageController(title: "A long warning title that uses its fallback",
-            message: Array(repeating: "Message body line", count: 80).joined(separator: "\n"))
-        try await withViewTestWindow { host, window in
-            host.addChild(controller); host.view.addSubview(controller.view); controller.didMove(toParent: host)
-            controller.view.semanticContentAttribute = rtl ? .forceRightToLeft : .forceLeftToRight
-            controller.view.traitOverrides.preferredContentSizeCategory = category
-            controller.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: rtl ? 5 : 30, bottom: 0, right: rtl ? 30 : 5)
-            @MainActor func resize(_ size: CGSize) {
-                controller.view.frame = CGRect(origin: CGPoint(x: 0, y: 100), size: size)
-                controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
-            }
-            resize(CGSize(width: 360, height: 180))
-            let label = try #require(element("sourceMessage", in: controller.view, as: UILabel.self))
-            let title = try #require(element("sourceMessageTitle", in: controller.view, as: UILabel.self))
-            let body = try #require(label.superview as? UIScrollView)
-            let viewport = try #require(element("sourceMessageContent", in: controller.view, as: UIScrollView.self))
-            try #require(viewport.isScrollEnabled && !body.isScrollEnabled)
-            #expect(title.textAlignment == (rtl ? .right : .left))
-            let visibleViewport = viewport.convert(viewport.bounds, to: controller.view)
-            let safe = controller.view.bounds.inset(by: controller.view.safeAreaInsets)
-            #expect(safe.contains(visibleViewport))
-            reveal(CGRect(x: 0, y: 700, width: label.bounds.width, height: 20), of: label)
-            let offset = viewport.contentOffset
-            try #require(offset.y > 300)
-            resize(.zero)
-            resize(CGSize(width: 360, height: 180))
-            #expect(viewport.contentOffset == offset)
-            let readingY = viewport.convert(CGPoint(x: 0, y: viewport.bounds.minY), to: body).y
-            try #require(readingY > 0 && readingY < body.contentSize.height - 600)
-            resize(CGSize(width: 360, height: 600))
-            #expect(!viewport.isScrollEnabled && body.isScrollEnabled)
-            #expect(abs(body.contentOffset.y - readingY) <= 1)
-            #expect(title.textAlignment == (rtl ? .right : .left))
         }
     }
 

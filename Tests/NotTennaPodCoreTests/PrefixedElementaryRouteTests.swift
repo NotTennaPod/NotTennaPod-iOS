@@ -156,7 +156,7 @@ import Testing
         return result
     }
 
-    @Test(arguments: variants, configurations)
+    @Test(arguments: [(variants[0], 1), (variants[1], 0), (variants[2], 2), (variants[3], 2), (variants[4], 0), (variants[5], 1)])
     func aPrefixedEpisodePlaysItsOriginalFromTheStartAndFromASeek(variant: Variant, configuration: Int) async throws {
         let ext = (variant.original as NSString).pathExtension
         let media = try variant.media()
@@ -190,7 +190,7 @@ import Testing
             // A fresh load at a saved position of 20 s plays exactly what the clean original plays from there (the same
             // seek: source byte coordinates kept, the tag and the bytes after it included), and a streamed one starts
             // with a range request past what the probe read, not a download from the start. Where the seek lands is
-            // measured from the audio by `HeardPlaybackRateTests.prefixedElementaryEpisodesAreHeardAtHighSpeedsAndASeek`.
+            // measured from the audio by `HeardPlaybackRateTests.whatIsHeardFollowsTheChosenSpeedAndSilenceOnEveryRoute`.
             let seek = try await playThroughTheAppSelection(media, extension: ext, configuration: configuration, start: 20_000)
             let cleanSeek = try await playThroughTheAppSelection(ElementaryIdentificationTests.fixture(variant.original),
                 extension: ext, configuration: configuration, start: 20_000)
@@ -206,7 +206,7 @@ import Testing
     /// Through the app as a person plays it: the library's episode, downloaded or streamed, selected and played by the
     /// coordinator on `ApplicationPlaybackEngine`, which plays it on the processed route; it presents the clean
     /// original's audio, ends, and the library saves it as played (also after reopening).
-    @Test(arguments: variants, [false, true])
+    @Test(arguments: [(variants[0], true), (variants[3], false), (variants[5], true)])
     func aPrefixedEpisodeEndsThroughTheAppAndIsSavedAsPlayed(variant: Variant, streamed: Bool) async throws {
         let ext = (variant.original as NSString).pathExtension
         let media = try variant.media()

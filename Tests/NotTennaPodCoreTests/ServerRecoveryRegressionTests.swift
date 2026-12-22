@@ -31,10 +31,9 @@ import Testing
 
     /// A podcast subscribed after the backup, its catalog synchronized and an episode downloaded: the restored server
     /// lacks it until this device uploads it. The recovery's base switch holds everything the uploads restored, so the
-    /// podcast is never removed and put back: the same local episode, still downloaded, no feed deletion. A crash in the
-    /// publication window resumes the same way.
-    @Test(arguments: [nil, "recovery.uploaded", "full.staged", "full.built", "full.written", "full.published"])
-    func fullRecoveryKeepsPostBackupDownloads(crash point: String?) async throws {
+    /// podcast is never removed and put back: the same local episode, still downloaded, no feed deletion. A crash at
+    /// every step of the publication resumes the same way.
+    @Test func fullRecoveryKeepsPostBackupDownloads() async throws {
         try await ExchangeWorld.run { world in
             let (a, _) = try await Copies.subscribed(world)
             let backup = try await world.backUp()
@@ -44,16 +43,8 @@ import Testing
             let before = try await Self.download(a, episode)
             await a.exchange()
             try await world.restore(backup)
-            var deleted: [Int64] = []
-            if let point {
-                await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
-                let crashed = await a.engine.exchange()
-                #expect(crashed.error == "InjectedCrash()", "\(point): \(crashed.error ?? "no crash")")
-                deleted += crashed.deletedFeeds
-                try await a.relaunch()
-            }
-            let report = await a.exchange()
-            deleted += report.deletedFeeds
+            let cut = try await a.exchange(dyingAt: ["recovery.uploaded", "full.staged", "full.built", "full.written", "full.published"])
+            let deleted = cut.flatMap(\.deletedFeeds) + (await a.exchange()).deletedFeeds
             let recovery = try #require(try await Recovery.recovery(a))
             #expect(recovery.finished && recovery.complete == true, "\(recovery)")
             #expect(deleted.isEmpty, "no podcast removed: \(deleted)")
@@ -62,7 +53,7 @@ import Testing
             #expect(after.userState.isDownloaded && after.userState.localFileURL == before.userState.localFileURL,
                     "still downloaded: \(after.userState)")
             #expect(try await a.store.feed(id: two.id) != nil, "the same local podcast")
-            try await world.converge([a], point ?? "downloads")
+            try await world.converge([a], "downloads")
         }
     }
 
@@ -203,8 +194,7 @@ import Testing
     /// A favorite pushed but not pulled (its receipt only in `ntp_outbox`) whose receipt is damaged there: after the
     /// restore it is retained with that receipt, the server answers `invalid_receipt`, and it is quarantined. A crash
     /// right after the quarantine must not turn the outcome into complete success, and the status line counts it once.
-    @Test(arguments: [nil, "recovery.quarantined"])
-    func quarantiningAnUnarchivedReceiptCannotBecomeCompleteAfterCrash(crash point: String?) async throws {
+    @Test func quarantiningAnUnarchivedReceiptCannotBecomeCompleteAfterCrash() async throws {
         try await ExchangeWorld.run { world in
             let (a, ids) = try await Copies.subscribed(world)
             await a.exchange()
@@ -218,12 +208,7 @@ import Testing
             try await a.store.executeForTesting("UPDATE ntp_outbox SET receipt = ? WHERE install_seq = ?",
                                                 [.blob(try ContractJSON.object(receipt).canonicalData()), .integer(slot)])
             try await world.restore(backup)
-            if let point {
-                await a.engine.setCrashPoint(PushPull.crashOnce(at: point))
-                let crashed = await a.engine.exchange()
-                #expect(crashed.error == "InjectedCrash()", "\(crashed.error ?? "no crash")")
-                try await a.relaunch()
-            }
+            try await a.exchange(dyingAt: ["recovery.quarantined"])
             await a.exchange()
             let recovery = try #require(try await Recovery.recovery(a))
             #expect(recovery.finished && recovery.complete == false && recovery.problems > 0 && recovery.quarantined > 0, "\(recovery)")
@@ -313,16 +298,7 @@ extension ServerRecoveryRegressionTests {
 /// Interruptions and local actions between the bounded
 /// steps, and what a refusal leaves once its holds end.
 extension ServerRecoveryRegressionTests {
-    /// A crash hook that throws at the `occurrence`th time `point` is reached.
-    static func crash(at point: String, occurrence: Int) -> @Sendable (String) throws -> Void {
-        let count = Counter()
-        return { name in
-            guard name == point, count.next() == occurrence else { return }
-            throw PushPull.InjectedCrash()
-        }
-    }
-
-    final class Counter: @unchecked Sendable {
+    private final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var value = 0
         func next() -> Int { lock.withLock { value += 1; return value } }
@@ -336,12 +312,11 @@ extension ServerRecoveryRegressionTests {
 
     /// A's favorite R, accepted and archived after the backup, then 101 unsent favorite changes chained behind it; R's
     /// receipt is damaged. After the restore the server refuses R, and its 101 dependents are quarantined, 100 to a
-    /// step. Interrupted after any step (a crash, the person's change recorded before the relaunch) or with a change
-    /// recorded at the boundary, the quarantine resumes and completes: all 101 are kept on the device only, the person's
+    /// step. Interrupted after every step in turn (a crash, the person's change recorded before the relaunch), or with a
+    /// change recorded at each boundary, the quarantine resumes and completes: all 101 are kept on the device only, the person's
     /// later change reaches the server, nothing else starts another recovery, and the phone ends as the server.
-    @Test(arguments: [("frontier", 1, true), ("batch", 1, true), ("batch", 2, true), ("marked", 1, true),
-                      ("frontier", 1, false), ("batch", 1, false), ("marked", 1, false)])
-    func quarantineResumesAfterItsFirstHundredEntries(boundary: String, occurrence: Int, crash: Bool) async throws {
+    @Test(arguments: [true, false])
+    func quarantineResumesAfterItsFirstHundredEntries(crash: Bool) async throws {
         try await ExchangeWorld.run { world in
             let (a, ids) = try await Copies.subscribed(world)
             await a.exchange()
@@ -352,17 +327,13 @@ extension ServerRecoveryRegressionTests {
             try Quarantine.tamperReceipt(a, refused)
             for index in 0..<101 { try await a.store.setFavorite(episodeID: ids[1], favorite: index % 2 == 0) }
             try await world.restore(backup)
-            let point = "quarantine.\(boundary)"
+            let boundaries = ["quarantine.frontier", "quarantine.batch", "quarantine.batch", "quarantine.marked"]
+            let store = a.store, later = ids[3]
             if crash {
-                await a.engine.setCrashPoint(Self.crash(at: "blocking.\(point)", occurrence: occurrence))
-                let crashed = await a.engine.exchange()
-                #expect(crashed.error == "InjectedCrash()", "\(point): \(crashed.error ?? "no crash")")
-                try await a.store.setFavorite(episodeID: ids[3], favorite: true)
-                try await a.relaunch()
+                try await a.exchange(dyingAt: boundaries.map { "blocking.\($0)" }) { try await a.store.setFavorite(episodeID: later, favorite: true) }
             } else {
-                let count = Counter(), store = a.store, suffix = ids[3]
                 await a.engine.setBlockingBoundary { name in
-                    if name == point, count.next() == occurrence { try await store.setFavorite(episodeID: suffix, favorite: true) }
+                    if boundaries.contains(name) { try await store.setFavorite(episodeID: later, favorite: true) }
                 }
                 await a.exchange()
                 await a.engine.setBlockingBoundary(nil)
@@ -376,7 +347,7 @@ extension ServerRecoveryRegressionTests {
             #expect(try a.rows("SELECT count(*) FROM ntp_outbox WHERE receipt IS NULL") == [["0"]], "nothing holds a slot")
             #expect(try await Self.favorite(a, ids[1]) == false, "the refused chain shows as the server has it")
             #expect(try await Self.favorite(a, ids[3]) == true, "the change made meanwhile")
-            try await world.converge([a], "\(point) \(crash)")
+            try await world.converge([a], "quarantine, crash \(crash)")
         }
     }
 

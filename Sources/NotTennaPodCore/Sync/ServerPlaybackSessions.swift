@@ -282,9 +282,9 @@ struct ServerObservedPosition: Codable, Equatable, Sendable {
 
     /// The same position record: lineage, claim and provenance. The episode's last played is a separate record: it is
     /// evidence of listening for another lineage's version, never a change of this one (a non-owning session's activity
-    /// moves it while the position stands). `lastPlayed`: a mutation check's old rule.
-    func sameVersion(as other: ServerObservedPosition, lastPlayed: Bool = false) -> Bool {
-        sameLineage(as: other) && claim == other.claim && provenance == other.provenance && (!lastPlayed || self.lastPlayed == other.lastPlayed)
+    /// moves it while the position stands).
+    func sameVersion(as other: ServerObservedPosition) -> Bool {
+        sameLineage(as: other) && claim == other.claim && provenance == other.provenance
     }
 
     func sameLineage(as other: ServerObservedPosition) -> Bool {
@@ -476,19 +476,14 @@ extension FeedLibraryStore {
         // loaded), and not while a recovery fence shows another image (a held position, a base not installed), unless
         // that image is this version's own claim and position.
         var fromRecord = try !pendingOwnPositionIntent(episodeID)
-#if NTP_TEST_SEAMS
-        let settlesFenced = adoptionFaults.contains(.settleFencedLoad), unsettledListening = adoptionFaults.contains(.highWaterFromUnsettledLoad)
-#else
-        let settlesFenced = false, unsettledListening = false
-#endif
-        if fromRecord, !settlesFenced, let wire = try wireEpisode(local: episodeID), try positionFenced(wire: wire) {
+        if fromRecord, let wire = try wireEpisode(local: episodeID), try positionFenced(wire: wire) {
             let raw = try database.rows("SELECT value FROM ntp_records WHERE entity = 'episode' AND id = ? AND field_group = 'position'", [.text(wire)])
                 .first?.first?.data.map { try ContractJSON.decode($0) }
             fromRecord = raw?["claim_id"]?.stringValue == shown.claim && raw?["position"]?.integerValue == shown.position
         }
         observed?.settled = fromRecord
         // Only a settled version's listening moves the high-water mark; an unsettled one is weighed when it is decided.
-        let recordListening = fromRecord || unsettledListening ? observed?.lastPlayed ?? 0 : 0
+        let recordListening = fromRecord ? observed?.lastPlayed ?? 0 : 0
         let high = max(recordListening, try ownListening(episodeID))
         return .init(id: ContractIdentity.randomUUID(), kind: .leave, episodeID: episodeID, generation: try loadedGeneration(episodeID),
                      claim: shown.claim, claimPosition: shown.position, observed: observed, listenedHighWater: high)
@@ -503,9 +498,6 @@ extension FeedLibraryStore {
     /// Sessions nothing needs any more: ended or closed, nothing due, every export retired and no pending cut. The
     /// server's record then holds what they added, so `others` (PROTOCOL §8.8) counts them exactly as before.
     private func pruneSyncSessions(keeping transitions: ServerTransitionState) throws {
-#if NTP_TEST_SEAMS
-        if adoptionFaults.contains(.keepAcknowledgedSessions) { return }
-#endif
         let kept = Set([transitions.current?.session].compactMap { $0 } + transitions.due.compactMap(\.transition.session))
         for session in try syncSessions("state IN ('sealed', 'closed')") where !kept.contains(session.id) && !session.hasDue {
             guard session.cutPending == nil, session.exportedIndex == session.last?.index ?? 0 else { continue }

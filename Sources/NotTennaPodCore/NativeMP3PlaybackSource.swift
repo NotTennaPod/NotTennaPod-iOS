@@ -208,7 +208,7 @@ actor NativeMP3PlaybackSource {
 /// Conversion and blocking encoded-queue pulls use a dedicated serial queue.
 /// Parsing/loading has its own executor and continues while PCM output is paused.
 /// Cancellation wakes both queues without needing to enter this actor.
-fileprivate actor NativeMP3SourceReader {
+actor NativeMP3SourceReader {
     private nonisolated let executor = BlockingReadExecutor()
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
     private nonisolated let producer: NativeMP3PacketProducer
@@ -329,10 +329,10 @@ actor NativeMP3SourceDecoder: PCMDecoding {
     private var cancelled = false
     private var reading = false
 
-    fileprivate static func open(producer: NativeMP3PacketProducer, start: CMTime,
-                                 prepareSourceTimeline: Bool, ownsProducer: Bool,
-                                 owner: NativeMP3PlaybackSource,
-                                 completed: NativeMP3SourceReader.Prepared? = nil) async throws -> NativeMP3SourceDecoder {
+    static func open(producer: NativeMP3PacketProducer, start: CMTime,
+                     prepareSourceTimeline: Bool, ownsProducer: Bool,
+                     owner: NativeMP3PlaybackSource?,
+                     completed: NativeMP3SourceReader.Prepared? = nil) async throws -> NativeMP3SourceDecoder {
         let reader = NativeMP3SourceReader(producer: producer, ownsProducer: ownsProducer)
         return try await withTaskCancellationHandler {
             do {
@@ -347,7 +347,7 @@ actor NativeMP3SourceDecoder: PCMDecoding {
     }
 
     private init(reader: NativeMP3SourceReader, prepared: NativeMP3SourceReader.Prepared,
-                 prepareSourceTimeline: Bool, owner: NativeMP3PlaybackSource) {
+                 prepareSourceTimeline: Bool, owner: NativeMP3PlaybackSource?) {
         self.reader = reader
         self.owner = owner
         first = prepared.first

@@ -283,7 +283,7 @@ import Testing
             }
         }
         func wait(_ condition: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
             try #require(condition())
         }

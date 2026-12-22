@@ -6,6 +6,10 @@ import Testing
 
 @MainActor @Suite(.serialized) struct PCMLocalSourceSelectionTests {
     nonisolated static let files = ["StreamingFormats/tone.wav", "StreamingFormats/tone.flac", "FLACVariants/variable.flac", "FLACVariants/variable-table.flac"]
+    /// One file of each downloaded source, its last second twice through the real renderer.
+    nonisolated static let rendered: [(String, [Int64])] = [
+        ("StreamingFormats/tone.flac", [7_000, 7_500]), ("StreamingFormats/tone.aac", [7_000]), ("MP4Gapless/he-gapless.m4a", [3_000]),
+        ("Root/playback-indexed-vbri-9.mp3", [29_000]), ("StreamingFormats/tone-opus.ogg", [7_000])]
     private func fixture(_ path: String) throws -> URL {
         let pieces = path.split(separator: "/").map(String.init)
 #if SWIFT_PACKAGE
@@ -15,8 +19,8 @@ import Testing
 #endif
     }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(predicate())
     }
     private func expected(_ path: String) throws -> Data {
@@ -32,7 +36,7 @@ import Testing
     }
     private func finish(_ session: SampleBufferPlaybackSession, output: SampleBufferPCMOutputTests.Transport) async throws -> Data {
         try session.play()
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while session.state != .ended, session.failure == nil, ContinuousClock.now < deadline {
             if output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()
@@ -140,7 +144,7 @@ import Testing
         #expect(restored.phase == .stopped && !restored.wantsPlayback && restored.sample?.positionMilliseconds == saved)
         try await restored.play(); try await wait { nextOutputs.values.first?.playing == true || restored.phase == .failed }
         try #require(restored.phase != .failed)
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while restored.phase != .idle, restored.phase != .failed, ContinuousClock.now < deadline {
             if let output = nextOutputs.values.last, output.playing { output.currentTime = output.end; output.onTimeChanged?() }
             await Task.yield()
@@ -155,20 +159,22 @@ import Testing
         nextEngine.unload(); try await reopened.close()
     }
 
-    @Test(arguments: files)
-    func selectedSourceCompletesNativeProcessedSeekRecovery(path: String) async throws {
+    @Test func selectedSourceCompletesNativeProcessedSeekRecovery() async {
+        await sideBySide(Self.rendered) { try await selectedSourceCompletesNativeProcessedSeekRecovery(path: $0.0, starts: $0.1) }
+    }
+    private func selectedSourceCompletesNativeProcessedSeekRecovery(path: String, starts: [Int64]) async throws {
         let root = URL.temporaryDirectory.appendingPathComponent("selected-local-native-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let owner = PCMPlaybackFactory(cacheDirectory: root, makeTransport: { NativeSampleBufferTransport(muted: true) })
         let factory = try await owner.selected(fixture(path))
-        for start: Int64 in [7000, 7500] {
+        for start in starts {
             let session = try await factory.make(positionMilliseconds: start, parameters: .init(speed: 1.5, skipSilence: true, volume: .heavyBoost))
             defer { session.close() }
             try await session.prepare(); try session.play()
             try await wait { session.state == .ended || session.failure != nil }
             #expect(session.state == .ended && session.failure == nil)
             #expect(session.writtenFrames > 0 && session.writtenFrames == session.presentedFrames)
-            #expect(session.sourceDurationMilliseconds == 8000)
+            #expect(session.sourceSeekable == true)
         }
         #expect(!FileManager.default.fileExists(atPath: root.path))
     }

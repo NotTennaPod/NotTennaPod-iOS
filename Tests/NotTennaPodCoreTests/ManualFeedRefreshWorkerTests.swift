@@ -23,7 +23,7 @@ struct ManualFeedRefreshWorkerTests {
         return result
     }
     private func until(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !(await predicate()) && ContinuousClock.now < deadline { await Task.yield() }
         try #require(await predicate())
     }

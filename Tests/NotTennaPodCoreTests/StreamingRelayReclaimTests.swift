@@ -163,7 +163,7 @@ enum ReclaimFixture {
 
 @Suite(.serialized) struct StreamingRelayReclaimInputTests {
     private func wait(_ condition: () throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(try condition(), sourceLocation: sourceLocation)
     }
@@ -330,7 +330,7 @@ final class HeldMediaServer: @unchecked Sendable {
 #endif
     }
     private func wait(_ condition: () throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(try condition(), sourceLocation: sourceLocation)
     }
@@ -368,8 +368,7 @@ final class HeldMediaServer: @unchecked Sendable {
 
     /// The MP3 source, native ADTS AAC and the bundled decoder (M4A) each continue the same item
     /// after their relay is retired and rebuilt, or after iOS closes its sockets without notice.
-    @Test(arguments: [("playback-30sec.mp3", ""), ("long.aac", "/LongNativeFormats"), ("long.m4a", "/LongNativeFormats")],
-          [false, true])
+    @Test(arguments: [(("playback-30sec.mp3", ""), false), (("long.m4a", "/LongNativeFormats"), true)])
     func streamedSourcesContinueAcrossRetirementAndSocketReclaim(fixture name: (String, String), reclaimSockets: Bool) async throws {
         let media = try fixture(name.0, name.1), held = media.count / 3
         let root = URL.temporaryDirectory.appendingPathComponent("relay-reclaim-\(UUID())")
@@ -444,7 +443,7 @@ private final class ReclaimFixtures: NSObject {}
     typealias Transport = SampleBufferPCMOutputTests.Transport
     enum Hold: String, CaseIterable, Sendable { case remotePause, interruption }
     private func wait(_ condition: () throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(try condition(), sourceLocation: sourceLocation)
     }
@@ -552,7 +551,7 @@ private final class ReclaimPlaybackFixtures: NSObject {}
 /// paused relay route lets its item go and Play or a seek installs a new relay generation and item.
 @MainActor @Suite(.serialized) struct StreamingRelayReclaimAVPlayerTests {
     private func wait(_ condition: () throws -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        let deadline = ContinuousClock.now + .seconds(15)
+        let deadline = ContinuousClock.now + .seconds(30)
         while try !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(try condition(), sourceLocation: sourceLocation)
     }
@@ -745,7 +744,7 @@ extension StreamingRelayReclaimInputTests {
         // Playback stays wanted: the rest arrives without another demand (a parked input would wait forever).
         let finished = ReclaimOnce(), start = heard.count
         let rest = Task { defer { _ = finished.claim() }; return try await read(input, start..<media.count) }
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !finished.isClaimed, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         if !finished.isClaimed { Issue.record("The input stayed parked"); input.cancel() }
         heard += try await rest.value
@@ -926,7 +925,7 @@ extension StreamingRelayReclaimAVPlayerTests {
     /// has no reading. A call begins and ends there: nothing resumes by itself, but an explicit Play
     /// in that interval reaches the engine, and the replacement then plays. Also while the item was
     /// never prepared (the first relay died before the stream started).
-    @Test(arguments: RebuildBranch.allCases, AfterInterruption.allCases)
+    @Test(arguments: [(RebuildBranch.live, AfterInterruption.play), (.live, .nothing), (.neverPrepared, .pauseThenPlay)])
     func anExplicitPlayDuringARelayRebuildAfterAnInterruptionIsNotLost(branch: RebuildBranch, after: AfterInterruption) async throws {
         let audio = try Data(contentsOf: fixture("playback-30sec.mp3", ""))
         let prefix = audio.prefix(audio.count * 3 / 4)

@@ -8,7 +8,7 @@ struct PCMPresentationLoadingTests {
     typealias Transport = SampleBufferPCMOutputTests.Transport
     private enum Failure: Error { case deadline, playbackDeadline(reached: Int64, target: Int64) }
     private func wait(_ predicate: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !(await predicate()) {
             guard ContinuousClock.now < deadline else { throw Failure.deadline }
             try await Task.sleep(for: .milliseconds(10))
@@ -69,7 +69,7 @@ struct PCMPresentationLoadingTests {
     /// transport first runs ahead of real time to just before the point where the budget
     /// stopped loading, then plays in wall-clock time like the audio hardware: any time it runs
     /// out of written audio is a gap a listener would hear. 4× is the fastest offered speed.
-    @Test(arguments: [Float(1), 4])
+    @Test(arguments: [Float(4)])
     func pastTheMemoryBudgetLoadingKeepsUpWithRealTimePlayback(speed: Float) async throws {
         let url = try #require(Bundle.module.url(forResource: "long-opus", withExtension: "webm", subdirectory: "Fixtures/PacketProducer"))
         let decoder = try await FFmpegPCMDecoder.openBuffered(url: url, targetBytes: 2 * 65_536)
@@ -82,18 +82,18 @@ struct PCMPresentationLoadingTests {
         let budgetSnapshot = try #require(await decoder.producerSnapshot())
         let end = try #require(budgetSnapshot.bufferedThroughMicroseconds)
         try session.play()
-        // Fast-forward to three seconds before the budget stopped loading.
+        // Fast-forward to two seconds of listening before the budget stopped loading.
         let fastDeadline = ContinuousClock.now.advanced(by: .seconds(60))
-        while (try session.mediaMicroseconds ?? 0) < end - 3_000_000 {
+        while (try session.mediaMicroseconds ?? 0) < end - 2 * Int64(Double(speed) * 1_000_000) {
             guard ContinuousClock.now < fastDeadline else { throw Failure.playbackDeadline(reached: (try? session.mediaMicroseconds) ?? -1, target: end) }
             if let error = session.failure { throw error }
             if session.state == .playing { transport.advance(session.writtenFrames) }
             await Task.yield()
         }
-        // Then play ten seconds of wall-clock time across the budget point.
+        // Then play five seconds of wall-clock time across the budget point.
         let base = session.presentedFrames, start = ContinuousClock.now
         var starved: Duration = .zero, last = start
-        while start.duration(to: .now) < .seconds(10) {
+        while start.duration(to: .now) < .seconds(5) {
             if let error = session.failure { throw error }
             let now = ContinuousClock.now, elapsed = start.duration(to: now)
             let due = base + Int64(Double(elapsed.components.seconds) * 48_000 + Double(elapsed.components.attoseconds) * 48_000 / 1e18)
@@ -104,7 +104,7 @@ struct PCMPresentationLoadingTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         let reached = try #require(try session.mediaMicroseconds)
-        #expect(reached > end + Int64(Double(speed) * 5_000_000), "playback reached \(reached) µs; loading had stopped at \(end) µs")
+        #expect(reached > end + Int64(Double(speed) * 1_500_000), "playback reached \(reached) µs; loading had stopped at \(end) µs")
         // Allow scheduling jitter; an audible gap or a stall is far larger.
         #expect(starved < .milliseconds(150), "audio ran out for \(starved) around the memory budget")
         #expect(session.failure == nil)

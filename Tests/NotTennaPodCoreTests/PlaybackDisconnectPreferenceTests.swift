@@ -5,7 +5,7 @@ import Testing
 @MainActor struct PlaybackDisconnectPreferenceTests {
     private final class Preference { var enabled = true }
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }

@@ -140,7 +140,7 @@ struct NativeLocalAudioMetadataReaderTests {
                 }
             }
             defer { task.cancel(); release.signal() }
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while !entered.withLock({ $0 }) && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(5))
             }

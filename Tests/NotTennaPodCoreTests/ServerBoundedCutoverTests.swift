@@ -84,7 +84,7 @@ import Testing
 
     /// The player holds an episode of the removed podcast: it stays for the player (its shared state cleared, as in a
     /// pinned removal), everything else goes; once the player leaves it, it goes too, with the podcast.
-    @Test func aLargeRemovalWaitsForThePlayersEpisode() async throws {
+    @Test(.changeOracle) func aLargeRemovalWaitsForThePlayersEpisode() async throws {
         let (fixture, large, podcast, generation, small, applier) = try await Self.library()
         let store = fixture.store
         let playing = large.episodes.map(\.id).sorted()[10]
@@ -221,7 +221,7 @@ import Testing
 
     /// The podcast is staged in bounded transactions while hidden from every list, and its unit reveals it writing
     /// only the rest. A crash after staging leaves it hidden; the next exchange takes the staging out and does it again.
-    @Test func aNewPodcastIsStagedHiddenAndRevealedByASmallUnit() async throws {
+    @Test(.changeOracle) func aNewPodcastIsStagedHiddenAndRevealedByASmallUnit() async throws {
         // In the foreground: its unit is small enough to run while someone uses the app.
         let (fixture, small, engine) = try await Self.arrival(foreground: true)
         let store = fixture.store

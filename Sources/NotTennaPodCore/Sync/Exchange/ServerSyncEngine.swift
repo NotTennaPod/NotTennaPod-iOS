@@ -302,7 +302,7 @@ public actor ServerSyncEngine {
     /// This engine's first push of an exchange (nil: none, every exchange starts at the server's bounds; tests only).
     var pushProbe: Int? = ServerSyncEngine.pushProbeBytes
     /// A push answered within this many seconds lets the next one grow.
-    static let pushQuickAnswer: Duration = .seconds(5)
+    var pushQuickAnswer: Duration = .seconds(5)
     /// Secrets the server named missing, sent with the next push.
     var extraSecrets: Set<String> = []
     /// The last pull view's `install_watermark` (PROTOCOL §6.6).
@@ -335,8 +335,8 @@ public actor ServerSyncEngine {
     private var lastUnit: Date?
     private var listeners: [UUID: AsyncStream<ServerExchangeEvent>.Continuation] = [:]
 
-    // The test seams (test builds only, `NTP_TEST_SEAMS`): in the app each hook is nil and each fault off, constants the
-    // call sites fold away.
+    // The test seams (test builds only, `NTP_TEST_SEAMS`): in the app each hook is nil, a constant the call
+    // sites fold away.
 #if NTP_TEST_SEAMS
     /// Test hooks: called at each named step; throwing simulates a crash there (crash permutations).
     var crashPoint: (@Sendable (String) throws -> Void)?
@@ -351,13 +351,6 @@ public actor ServerSyncEngine {
     /// Test hook: runs after each archived commit is applied and told, before the next is read, with the commit's sequence
     /// number and whether another commit waits in the archive (a read between two commits of one catch-up).
     var afterUnit: (@Sendable (_ seq: Int64, _ more: Bool) async -> Void)?
-    /// Test-only fault (mutation check): the steps' change sets are taken but never told.
-    var skipChangeDelivery = false
-    func setSkipChangeDelivery(_ skip: Bool) { skipChangeDelivery = skip }
-    /// Test-only fault (mutation check): what a step commits is told only at the exchange's end, as the first revision
-    /// did (no telling after each recorded step or the recovery's catch-up, no request barrier).
-    var deferDelivery = false
-    func setDeferDeliveryForTesting(_ defer: Bool) { deferDelivery = `defer` }
     /// Tests only: every change set the engine told, in order (compared with the commits); kept only while recording.
     var recordsPublishedChanges = false
     var publishedChanges: [LibraryChangeSet] = []
@@ -374,8 +367,6 @@ public actor ServerSyncEngine {
     var beforePublish: (@Sendable () async throws -> Void)? { nil }
     var blockingBoundary: (@Sendable (String) async throws -> Void)? { nil }
     var beforeStagingBatch: (@Sendable () async throws -> Void)? { nil }
-    var skipChangeDelivery: Bool { false }
-    var deferDelivery: Bool { false }
     var requestBarrierHook: (@Sendable (String) async -> Void)? { nil }
 #endif
     /// A visible change told since the exchange's report last took it.
@@ -456,7 +447,7 @@ public actor ServerSyncEngine {
         lastWaitLogged = line
     }
 
-    func crash(_ point: String) throws { try stepCrashPoint?(point) }
+    func crash(_ point: String) throws { try crashPoint?(point) }
 
     // MARK: - The exchange (PROTOCOL §6.14 "Synchronize now" pushes, then pulls)
 
@@ -907,7 +898,6 @@ public actor ServerSyncEngine {
     /// paused player adopts a position a recovery or full publication made eligible before the person can press Play.
     func announceCommitted() async {
         let taken = await store.takeSyncChanges()
-        if skipChangeDelivery { return }
         if let set = taken.set, !set.isEmpty {
             toldSinceReport = true
             publish(.libraryChanged(set))
@@ -920,7 +910,7 @@ public actor ServerSyncEngine {
 
     /// The request barrier: what committed is told before a request goes out.
     func beforeRequest(_ path: String) async {
-        if !deferDelivery { await announceCommitted() }
+        await announceCommitted()
         await requestBarrierHook?(path)
     }
 
@@ -977,11 +967,12 @@ public actor ServerSyncEngine {
     public func note(_ kind: String, _ detail: String) { log(kind, detail) }
 
 #if NTP_TEST_SEAMS
-    func setBudgets(direct: Int? = nil, publish: Int? = nil, background: Int? = nil, playingInterval: Double? = nil) {
+    func setBudgets(direct: Int? = nil, publish: Int? = nil, background: Int? = nil, playingInterval: Double? = nil, quickAnswer: Duration? = nil) {
         if let direct { directWorkLimit = direct }
         if let publish { publishWorkLimit = publish }
         if let background { backgroundPublishWorkLimit = background }
         if let playingInterval { playingUnitInterval = playingInterval }
+        if let quickAnswer { pushQuickAnswer = quickAnswer }
     }
 
     func setCrashPoint(_ hook: (@Sendable (String) throws -> Void)?) { crashPoint = hook }
@@ -989,7 +980,6 @@ public actor ServerSyncEngine {
     func staleConsentForTesting() throws -> ServerStaleConsent? { try archive.staleConsent() }
     func syncStampForTesting() throws -> ContractJSON? { try archive.protocol2Value(.syncStamp) }
     func reconnectionForTesting() throws -> ServerPendingReconnection? { try archive.reconnection() }
-    func beginReconnectionForTesting(_ expired: ServerHistoryExpired) throws { try beginReconnection(expired) }
     func setSnapshotTesting(pageLimit: Int? = nil, stagingWhilePlaying: Int? = nil, disk: ServerBulkDiskPolicy? = nil) {
         snapshotPageLimit = pageLimit
         if let stagingWhilePlaying { fullStagingWhilePlaying = stagingWhilePlaying }
@@ -1004,7 +994,7 @@ public actor ServerSyncEngine {
     /// What runs between two bounded steps (`ServerBlockingSteps`): the crash hook (`blocking.<boundary>`), then the
     /// test hook.
     var betweenSteps: @Sendable (String) async throws -> Void {
-        let crash = stepCrashPoint, hook = blockingBoundary
+        let crash = crashPoint, hook = blockingBoundary
         return { name in
             try crash?("blocking.\(name)")
             try await hook?(name)

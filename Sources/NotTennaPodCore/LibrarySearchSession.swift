@@ -73,9 +73,6 @@ import Foundation
         guard var matches = result.matches else { return (previous, false) }
         // Taken out first, so the kept matches change in place rather than as a copy.
         result.matches = nil
-#if DEBUG
-        if otherScreenFaults.contains(.searchPreviousKeepsMatches) { previous.matches = matches }
-#endif
         matches.apply(delta, mirror: mirror, text: textMatches)
         let next = matches.result(mirror: mirror)
         let changed = next != previous

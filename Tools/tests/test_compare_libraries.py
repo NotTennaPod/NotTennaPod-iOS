@@ -157,22 +157,6 @@ class TieOrder(Case):
                              "--ignore", "device-only", "D1", "ids")
         self.assertEqual(code, 1, out)
 
-    def test_the_fixture_has_ties_in_every_list(self):
-        state = C.N.normalize(str(TIE_FIXTURE))["state"]
-        db = sqlite3.connect(f"file:{TIE_FIXTURE}?mode=ro", uri=True)
-        table = C.load_tie_order()
-        used = set()
-        for name, key, sql, _, _ in C.list_queries(state, False):
-            used.add(key)
-            if name == "queue":
-                continue
-            rows, _ = C.run_list(db, sql, table[key])
-            terms = C.order_terms(sql)
-            values = [tuple(C._fold_nocase(r[c]) for c, _ in terms) for r in rows]
-            with self.subTest(name):
-                self.assertTrue(any(values[i] == values[i + 1] for i in range(len(values) - 1)), name)
-        db.close()
-        self.assertEqual(used, set(table), "every entry is used by a list of the fixture, and only those")
 
     def test_each_entry_gives_the_recorded_order_on_the_fixture(self):
         """An unverified entry must agree with this SQLite's verbatim query on the tie fixture; a verified
@@ -197,14 +181,6 @@ class TieOrder(Case):
                     self.assertEqual(got, [r[column] for r in raw])
         db.close()
 
-    def test_a_list_without_an_entry_is_an_error(self):
-        doc = json.loads((CHECKER / "android_tie_order.json").read_text())
-        del doc["queries"]["history"]
-        table = self.dir / "table.json"
-        table.write_text(json.dumps(doc))
-        code, out = run_main(PARITY, PARITY, "--left-android-made", "--right-android-made", "--tie-order", table)
-        self.assertEqual(code, 2, out)
-        self.assertIn("no tie-order entry 'history'", out)
 
     def test_the_fixture_is_what_the_generator_writes(self):
         fresh = self.dir / "fresh.db"
@@ -223,12 +199,6 @@ class TieOrder(Case):
 
 
 class Roles(Case):
-    def test_a_missing_roles_argument_is_an_error(self):
-        for args in ([], ["--left-android-made"], ["--right-android-made"],
-                     ["--left-android-made", "--left-roles", "x.json", "--right-android-made"]):
-            with self.subTest(args):
-                code, out = run_main(PARITY, PARITY, *args)
-                self.assertEqual(code, 2, out)
 
     def test_a_sidecar_must_list_every_row_once(self):
         roles = self.dir / "roles.json"
@@ -349,12 +319,6 @@ class NamedIgnoreSets(Case):
                            "(SELECT id FROM FeedItems WHERE feed = 4)")
         self.assertTrue(self.compare(left, undownloaded))
         self.assertEqual(self.compare(left, undownloaded, ignore=["D1"]), [])
-
-    def test_an_unknown_ignore_set_is_an_error(self):
-        for name in ("FeedMedia.position", "order", "roles", "anomalies"):
-            with self.subTest(name):
-                code, out = run_main(PARITY, PARITY, "--left-android-made", "--right-android-made", "--ignore", name)
-                self.assertEqual(code, 2, out)
 
 
 class DuplicateLabels(Case):

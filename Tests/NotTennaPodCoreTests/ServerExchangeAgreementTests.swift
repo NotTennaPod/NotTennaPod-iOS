@@ -30,7 +30,7 @@ import Testing
                 // Ask for the server's fetch now, as pull to refresh does (PROTOCOL §9), instead of waiting for its schedule.
                 if !requested { _ = try? await phone.transport.server.send("POST", "v1/refresh", body: ["podcast_id": .string(podcast)]); requested = true }
             }
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(10))
         }
         throw HarnessError.server("the server's fetch of feed \(feedID) never arrived")
     }

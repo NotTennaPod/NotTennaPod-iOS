@@ -76,7 +76,7 @@ private actor ChapterTestHTTP: FeedHTTPTransport {
     }
     private func player(in view: UIView) -> PlayerView? { (view as? PlayerView) ?? view.subviews.lazy.compactMap { player(in:$0) }.first }
     private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for:.milliseconds(10)) }
         try #require(condition())
     }
@@ -281,7 +281,7 @@ private actor ChapterTestHTTP: FeedHTTPTransport {
                         #expect(close.title(for:.normal) == "Close" && refresh.title(for:.normal) == "Refresh")
                         #expect(!refresh.accessibilityElementsHidden && refresh.isUserInteractionEnabled)
                         await http.replace([]); await http.arm(); refresh.sendActions(for:.touchUpInside)
-                        let deadline = ContinuousClock.now + .seconds(8)
+                        let deadline = ContinuousClock.now + .seconds(30)
                         while !(await http.isHeld()), ContinuousClock.now < deadline { await Task.yield() }
                         #expect(await http.isHeld())
                         #expect((find("chaptersLoading",in:old.view) as UIActivityIndicatorView?)?.isAnimating == true)
@@ -303,7 +303,7 @@ private actor ChapterTestHTTP: FeedHTTPTransport {
                         try await wait { table.numberOfRows(inSection:0) == 3 }
                         #expect(fresh !== old)
                         await http.release()
-                        let cancelledDeadline = ContinuousClock.now + .seconds(8)
+                        let cancelledDeadline = ContinuousClock.now + .seconds(30)
                         while !(await http.cancelled), ContinuousClock.now < cancelledDeadline { await Task.yield() }
                         #expect(await http.cancelled)
                         #expect(controller.presentedViewController === fresh && table.numberOfRows(inSection:0) == 3)

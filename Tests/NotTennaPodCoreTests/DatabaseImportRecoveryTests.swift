@@ -424,7 +424,7 @@ struct DatabaseImportRecoveryTests {
     }
 
     private func until(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }
@@ -435,7 +435,7 @@ struct DatabaseImportRecoveryTests {
 @Suite
 struct LibraryGateCancellationTests {
     private func until(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }

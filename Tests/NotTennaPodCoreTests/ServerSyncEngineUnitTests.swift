@@ -55,7 +55,7 @@ import Testing
             return [:]
         })
         let exchange = Task { await engine.exchange() }
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !started.value, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         await engine.cancelExchange()
         let report = await exchange.value
@@ -523,10 +523,11 @@ extension ServerSyncEngineUnitTests {
             guard sent > 100_000 else { return }
             switch mode.value {
             case "at once": throw busy
-            case "after working": try await Task.sleep(for: .milliseconds(5_500)); throw busy
+            case "after working": try await Task.sleep(for: .milliseconds(300)); throw busy
             default: return
             }
         }
+        await engine.setBudgets(quickAnswer: .milliseconds(250))
         for _ in 0..<400 { _ = try await Self.appendFact(fixture.store, bytes: 700) }
         _ = await engine.exchange()
         let first = try #require(pushes.of(0).last)

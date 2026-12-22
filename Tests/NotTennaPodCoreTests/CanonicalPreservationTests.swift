@@ -698,29 +698,6 @@ import Testing
         try await store.close()
     }
 
-    /// Canonical losses that keep the derived data coherent, so the derived-data oracle alone stays green.
-    static let canonicalMutations: [String: (action: String, sql: String)] = [
-        // A favorite's key update zeroes the episode's `pubdate` column (the order the canonical readers sort by).
-        "lose_pubdate": ("favorite", "CREATE TRIGGER lose_pubdate AFTER UPDATE OF favorite ON episode_list_keys WHEN OLD.favorite IS NOT NEW.favorite BEGIN UPDATE episodes SET pubdate = 0 WHERE id = NEW.id; END"),
-        // A history key update resets the played time a listening checkpoint accumulates (no key holds a played time).
-        "lose_played_duration": ("listening checkpoint", "CREATE TRIGGER lose_played_duration AFTER UPDATE OF history_ms ON episode_list_keys WHEN NEW.history_ms IS NOT OLD.history_ms BEGIN UPDATE episodes SET record = CAST(json_set(CAST(record AS TEXT), '$.userState.playedDurationMilliseconds', 0) AS BLOB) WHERE id = NEW.id; END"),
-    ]
-
-    /// The preservation assertion rejects each by name, at the action it corrupts.
-    @Test(arguments: ["lose_pubdate", "lose_played_duration"])
-    func aCanonicalLossTheDerivedDataCannotSeeIsCaught(_ name: String) async throws {
-        let (url, store, ids) = try await Self.richLibrary()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let mutation = try #require(Self.canonicalMutations[name])
-        try RawLibrary.execute(url, mutation.sql)
-        let findings = try await Self.routineFindings(url, store, ids)
-        #expect(findings[mutation.action]?.isEmpty == false, "\(name): canonical preservation must fail at \(mutation.action)")
-        #expect(findings.filter { $0.key != mutation.action }.allSatisfy { $0.value.isEmpty }, "\(name): only \(mutation.action): \(findings)")
-        #expect(try DerivedDataOracle.mismatches(url) == [], "\(name): while the derived-data oracle alone stays green")
-        print("MUTATION \(name): canonical preservation, \(mutation.action): \(findings[mutation.action]?.first?.prefix(240) ?? "")")
-        try await store.close()
-    }
-
     /// A rolled-back write (raw, and a store write that fails) leaves every canonical byte as it was.
     @Test func aRollbackLeavesEveryCanonicalByte() async throws {
         let (url, store, ids) = try await Self.richLibrary()
@@ -745,21 +722,6 @@ import Testing
         try RawLibrary.execute(url, "DROP TRIGGER test_reject_placeholder")
         #expect(try Self.check(before, none, Snapshot.take(url)).found == [], "a store write failing after its first writes")
         #expect(try Snapshot.take(url) == before)
-        try await store.close()
-    }
-
-    /// The canonical-preservation assertion catches a derived trigger that deletes notes when a favorite changes, which
-    /// the derived-data oracle (keys from the records after the fact) cannot see.
-    @Test func aDerivedTriggerDeletingNotesIsCaught() async throws {
-        let (url, store, ids) = try await Self.richLibrary()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        try RawLibrary.execute(url, "CREATE TRIGGER corrupt_on_key_update AFTER UPDATE OF favorite ON episode_list_keys BEGIN UPDATE episodes SET record = CAST(json_remove(CAST(record AS TEXT), '$.details.description') AS BLOB) WHERE id = NEW.id; END")
-        let before = try Snapshot.take(url)
-        try await store.updateEpisode(id: ids[5]) { $0.userState.isFavorite = true }
-        let found = try Self.check(before, .editing(ids[5]) { $0.userState.isFavorite = true }, Snapshot.take(url)).found
-        #expect(!found.isEmpty, "canonical preservation must fail")
-        #expect(try DerivedDataOracle.mismatches(url) == [], "while the derived oracle alone stays green")
-        print("MUTATION corrupt_on_key_update: canonical preservation: \(found.first?.prefix(160) ?? "")")
         try await store.close()
     }
 

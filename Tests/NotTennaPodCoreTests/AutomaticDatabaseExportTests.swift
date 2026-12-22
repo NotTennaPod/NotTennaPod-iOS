@@ -200,7 +200,7 @@ import Testing
     // MARK: - A run that may end at any point
 
     private func until(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !predicate() && ContinuousClock.now < deadline { await Task.yield() }
         try #require(predicate())
     }

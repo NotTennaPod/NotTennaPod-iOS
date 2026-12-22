@@ -302,11 +302,7 @@ public struct LibraryScreenMirror: Sendable {
             for (id, change) in set.feeds {
                 request.feeds.insert(id)
                 // A feed entering or leaving carries its episodes, which the set does not list again.
-                var reset = change != .changed || !contains(feed: id)
-#if DEBUG
-                if screenModelFaults.contains(.feedResetIgnored) { reset = false }
-#endif
-                if reset { request.resetFeeds.insert(id) }
+                if change != .changed || !contains(feed: id) { request.resetFeeds.insert(id) }
             }
             for (id, change) in set.episodes {
                 request.episodes.insert(id)
@@ -486,9 +482,6 @@ public struct LibraryScreenMirror: Sendable {
     }
 
     private mutating func count(_ episode: LibraryEpisode, in feed: Int64, sign: Int64, _ delta: inout LibraryMirrorDelta) {
-#if DEBUG
-        if screenModelFaults.contains(.countsNotKept) { return }
-#endif
         let state = episode.userState, media = episode.details.media != nil
         var value = counts[feed] ?? FeedListCounts(feedID: feed)
         value.total += sign

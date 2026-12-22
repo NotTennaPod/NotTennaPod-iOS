@@ -81,9 +81,6 @@ extension FeedLibraryStore {
     /// A paused seek's settlement (PROTOCOL §8.6): the version the paused player could adopt or rebaseline now becomes its
     /// settled baseline, so a later check finds nothing new in it and the person's position stands. Nothing is recorded.
     private func settleChosenVersion(sessionID: UUID, now: Date) throws {
-#if NTP_TEST_SEAMS
-        if adoptionFaults.contains(.ignoreChosenSeek) { return }
-#endif
         guard let local = try playbackSession(), local.id == sessionID else { return }
         let episodeID = local.episodeID
         switch try positionCheck(episodeID: episodeID) {
@@ -155,35 +152,21 @@ extension FeedLibraryStore {
         let sessions = try ServerSyncSession.load(database, episode: episodeID)
         guard let version = try positionVersion(episodeID, wire: wire, record: record, provenance: row[1].text) else { return .none }
         if try pendingOwnPositionIntent(episodeID, wire: wire, sessions: sessions) {
-#if NTP_TEST_SEAMS
-            if adoptionFaults.contains(.rebaselineWhilePending) { return .rebaseline(version) }
-#endif
             return .none
         }
         let transition = try transitionState().current.flatMap { $0.episodeID == episodeID ? $0 : nil }
-#if NTP_TEST_SEAMS
-        let lastPlayedIsVersion = adoptionFaults.contains(.lastPlayedIsVersion)
-#else
-        let lastPlayedIsVersion = false
-#endif
         if try database.scalar("SELECT count(*) FROM ntp_nodes WHERE node_id = ? AND kind IN ('local', 'draft')", [.text(claim)]) > 0
             || sessions.contains(where: { $0.claims.contains(claim) }) {
             // Already the settled baseline: nothing to write again.
             if let observed = transition?.observed, observed.settled,
-               observed.sameVersion(as: version, lastPlayed: lastPlayedIsVersion) { return .none }
+               observed.sameVersion(as: version) { return .none }
             return .rebaseline(version)
         }
         let provenance = (row[1].text.flatMap { try? ContractJSON.decode(Data($0.utf8)).arrayValue } ?? []).compactMap(\.stringValue)
             .filter(ContractIdentity.isUUID)
         let waiting = WaitingPosition(position: max(0, position), claim: claim, provenance: provenance)
         if let observed = transition?.observed {
-#if NTP_TEST_SEAMS
-            var seen = observed
-            if adoptionFaults.contains(.ignoreProvenance) { seen.provenance = version.provenance }
-#else
-            let seen = observed
-#endif
-            if seen.settled, seen.sameVersion(as: version, lastPlayed: lastPlayedIsVersion) { return .none }
+            if observed.settled, observed.sameVersion(as: version) { return .none }
             if observed.sameLineage(as: version) { return .adopt(waiting, version) }
         } else if let transition, let standing = transition.claim {
             // A transition persisted before baselines: the claim the player stood under at the position it took under it is
@@ -192,52 +175,8 @@ extension FeedLibraryStore {
             return .adopt(waiting, version)
         }
         let known = max(transition?.listenedHighWater ?? 0, ownListening(sessions))
-#if NTP_TEST_SEAMS
-        if adoptionFaults.contains(.alwaysAdopt) { return .adopt(waiting, version) }
-        if adoptionFaults.contains(.neverAdopt) { return .rebaseline(version) }
-#endif
         return (version.lastPlayed ?? 0) > known ? .adopt(waiting, version) : .rebaseline(version)
     }
-
-#if NTP_TEST_SEAMS
-    /// Test-only faults in the decision (mutation checks): each must fail a named witness. Test builds only.
-    enum AdoptionFault: Hashable, Sendable {
-        /// A change of the separate last played record alone makes the position record a new version.
-        case lastPlayedIsVersion
-        /// An end (a passive seal's time included) counts as this device's listening.
-        case endsAreListening
-        /// A load under a recovery fence settles the raw base version it did not load.
-        case settleFencedLoad
-        /// A paused seek leaves the version already known undecided.
-        case ignoreChosenSeek
-        /// A load under pending own intent takes the record's last played into the high-water mark.
-        case highWaterFromUnsettledLoad
-        /// Unexported listening taken from what the row showed instead of the journal's entries.
-        case displayedRowListening
-        /// Performance: a unit reads the whole library on a second connection.
-        case unitScansOnSecondConnection
-        /// Performance: a unit decodes every podcast and episode in memory.
-        case unitLoadsFeeds
-        /// Performance: acknowledged sessions are never pruned (an adoption check decodes them all).
-        case keepAcknowledgedSessions
-        /// A version seen while own intent is pending becomes the baseline.
-        case rebaselineWhilePending
-        /// The high-water mark moves on a `none` too.
-        case highWaterOnNone
-        /// A new provenance under the same claim is nothing new.
-        case ignoreProvenance
-        /// Rule 7 replaced: always adopt, or never adopt.
-        case alwaysAdopt, neverAdopt
-        /// A rebaseline is decided but not written.
-        case skipRebaselineWrite
-        /// Last played and history frozen by the marks (records only while marked).
-        case recordsOnlyListening
-        /// Performance: the projection counts the statistics units instead of probing for one.
-        case countStatisticsUnits
-    }
-
-    func setAdoptionFaultsForTesting(_ faults: Set<AdoptionFault>) { adoptionFaults = faults }
-#endif
 
     /// The version of the episode's position record now, settled; nil without a mapping.
     func positionVersion(_ episodeID: Int64) throws -> ServerObservedPosition? {
@@ -288,9 +227,6 @@ extension FeedLibraryStore {
     }
 
     private func ownListening(_ sessions: [ServerSyncSession]) -> Int64 {
-#if NTP_TEST_SEAMS
-        if adoptionFaults.contains(.endsAreListening) { return sessions.reduce(0) { max($0, $1.startTime, $1.last?.time ?? 0, $1.end?.time ?? 0) } }
-#endif
         return sessions.reduce(0) { max($0, $1.startTime, $1.last?.time ?? 0) }
     }
 
@@ -316,9 +252,6 @@ extension FeedLibraryStore {
     @discardableResult
     public func noteAdoptionBaseline(episodeID: Int64, now: Date = Date()) throws -> Bool {
         guard case .rebaseline = try positionCheck(episodeID: episodeID) else { return false }
-#if NTP_TEST_SEAMS
-        if adoptionFaults.contains(.skipRebaselineWrite) { return false }
-#endif
         return try write(.playbackSave, durable: true, now: now) { () throws -> Bool in
             guard case .rebaseline(let version) = try positionCheck(episodeID: episodeID) else { return false }
             var transitions = try transitionState()
@@ -342,17 +275,6 @@ extension FeedLibraryStore {
     public func adoptRemotePosition(episodeID: Int64, now: Date = Date(), stillPaused: @Sendable () -> Bool = { true }) throws -> Int32? {
         switch try positionCheck(episodeID: episodeID) {
         case .none:
-#if NTP_TEST_SEAMS
-            if adoptionFaults.contains(.highWaterOnNone), let version = try positionVersion(episodeID) {
-                try write(.playbackSave, durable: true, now: now) {
-                    var transitions = try transitionState()
-                    guard var transition = transitions.current, transition.episodeID == episodeID else { return }
-                    transition.listenedHighWater = max(transition.listenedHighWater ?? 0, version.lastPlayed ?? 0)
-                    transitions.current = transition
-                    try storeTransitionState(transitions, journal)
-                }
-            }
-#endif
             return nil
         case .rebaseline:
             try noteAdoptionBaseline(episodeID: episodeID, now: now)
